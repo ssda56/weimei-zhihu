@@ -1,4 +1,5 @@
 import { cn } from "@/lib/utils";
+import { motion } from "framer-motion";
 
 /** 1. 微酶结构纹理 (ZFMs porous Fe-MOF lattice background, <=10% opacity). */
 export function NanozymeLatticeBg({ className }: { className?: string }) {
@@ -42,6 +43,47 @@ export function PatchLogoMark({ className = "w-7 h-7" }: { className?: string })
         />
       ))}
     </svg>
+  );
+}
+
+/** 2b. 五层贴片呼吸加载器 (Bottom-to-top gentle isometric breathing loader). */
+export function PatchLayerLoader({
+  className = "w-10 h-10",
+  label,
+}: {
+  className?: string;
+  label?: string;
+}) {
+  const layers = [
+    { dy: 16, stroke: "#047857", delay: 0 },
+    { dy: 12, stroke: "#0D9488", delay: 0.1 },
+    { dy: 8, stroke: "#10B981", delay: 0.2 },
+    { dy: 4, stroke: "#059669", delay: 0.3 },
+    { dy: 0, stroke: "#0EA5A4", delay: 0.4 },
+  ];
+  return (
+    <div className="inline-flex items-center gap-2.5">
+      <svg viewBox="0 0 36 40" fill="none" className={className} aria-label="加载中">
+        {layers.map((layer) => (
+          <motion.path
+            key={layer.dy}
+            d={`M18 ${6 + layer.dy} L31 ${12 + layer.dy} L18 ${18 + layer.dy} L5 ${12 + layer.dy} Z`}
+            stroke={layer.stroke}
+            strokeWidth="1.5"
+            strokeLinejoin="round"
+            fill="rgba(16,185,129,0.08)"
+            animate={{ y: [0, -2.5, 0], opacity: [0.55, 1, 0.55] }}
+            transition={{
+              duration: 1.5,
+              repeat: Infinity,
+              delay: layer.delay,
+              ease: "easeInOut",
+            }}
+          />
+        ))}
+      </svg>
+      {label ? <span className="text-xs text-ink-secondary font-medium">{label}</span> : null}
+    </div>
   );
 }
 

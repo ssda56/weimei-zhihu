@@ -1,0 +1,97 @@
+import { BookOpen, CheckCircle2, FileText } from "lucide-react";
+import type { LiteratureCitation } from "@/api/types";
+import { Sheet } from "@/components/ui/Primitives";
+
+export function CitationDrawer({
+  citation,
+  onClose,
+}: {
+  citation: LiteratureCitation | null;
+  onClose: () => void;
+}) {
+  const renderHighlightedExcerpt = (excerpt: string, highlight: string) => {
+    if (!highlight || !excerpt.includes(highlight)) {
+      return <span>{excerpt}</span>;
+    }
+    const idx = excerpt.indexOf(highlight);
+    const before = excerpt.slice(0, idx);
+    const after = excerpt.slice(idx + highlight.length);
+    return (
+      <>
+        <span>{before}</span>
+        <mark className="bg-emerald-200/80 text-ink-primary px-1 rounded">
+          {highlight}
+        </mark>
+        <span>{after}</span>
+      </>
+    );
+  };
+
+  return (
+    <Sheet
+      open={citation !== null}
+      onClose={onClose}
+      title={citation ? `文献原文溯源 [${citation.id}]` : "文献原文溯源"}
+      description="独立 RAG 模块 Parent-Child 原文片段高亮与证据一致性核验"
+    >
+      {citation ? (
+        <div className="space-y-4 text-xs">
+          <div className="rounded-2xl bg-subtle/70 border border-hairline p-4 space-y-2">
+            <div className="flex items-center gap-2 flex-wrap">
+              <span className="px-2 py-0.5 rounded-full bg-blue-50 text-blue-700 border border-blue-200 font-semibold text-[10px]">
+                {citation.evidenceLevel}
+              </span>
+              <span className="px-2 py-0.5 rounded-full bg-surface border border-hairline text-ink-secondary font-medium text-[10px]">
+                {citation.sourceType}
+              </span>
+              <span className="text-[11px] text-ink-secondary font-mono tabular-nums">
+                {citation.year} · {citation.doiOrRef}
+              </span>
+            </div>
+            <h4 className="text-sm font-bold text-ink-primary leading-snug">
+              {citation.title}
+            </h4>
+            <div className="text-[11px] text-ink-secondary flex items-center gap-2">
+              <BookOpen className="w-3.5 h-3.5 text-brand" />
+              <span>
+                {citation.sectionTitle} ({citation.pageRef})
+              </span>
+            </div>
+          </div>
+
+          <div className="space-y-1.5">
+            <div className="flex items-center justify-between">
+              <span className="font-semibold text-ink-primary inline-flex items-center gap-1.5">
+                <FileText className="w-3.5 h-3.5 text-brand" />
+                Parent 原文摘录（已高亮命中断言）
+              </span>
+              <span className="font-mono text-[11px] text-brand tabular-nums">
+                相关性 {(citation.relevanceScore * 100).toFixed(1)}%
+              </span>
+            </div>
+            <div className="rounded-2xl bg-surface border border-hairline p-4 text-sm text-ink-primary leading-relaxed shadow-sm">
+              {renderHighlightedExcerpt(citation.excerpt, citation.highlightedText)}
+            </div>
+          </div>
+
+          <div className="space-y-1.5">
+            <div className="font-semibold text-ink-primary">
+              第 3 层证据一致性校验支持断言 (`supported_assertions`)
+            </div>
+            <div className="space-y-1.5">
+              {citation.supportedAssertions.map((a, idx) => (
+                <div
+                  key={idx}
+                  className="rounded-xl bg-emerald-50/70 border border-emerald-200 px-3 py-2 text-emerald-900 flex items-center gap-2"
+                >
+                  <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+                  <span>{a}</span>
+                </div>
+              ))}
+            </div>
+          </div>
+        </div>
+      ) : null}
+    </Sheet>
+  );
+}

@@ -1,0 +1,441 @@
+import type { MetricKey } from "@/config/metrics";
+import type { UserRole } from "@/stores/authStore";
+
+export type WoundType =
+  | "DIABETIC_FOOT"
+  | "POST_OP_SSI"
+  | "PRESSURE_ULCER"
+  | "DRUG_RESISTANT";
+
+export type WoundStage =
+  | "INFECTION"
+  | "INFLAMMATION"
+  | "PROLIFERATION"
+  | "REMODELING";
+
+export type CareMode = "CLINICAL" | "HOME_CARE";
+
+export type DataSource =
+  | "HARDWARE_WIFI"
+  | "HARDWARE_BLE"
+  | "SIMULATOR"
+  | "MANUAL";
+
+export type QualityStatus = "VALID" | "SUSPECT" | "INVALID";
+
+export type MetricQualityMap = Record<MetricKey, QualityStatus>;
+
+export type ChargingState = "CHARGING" | "FULL" | "DISCHARGING";
+
+export type CareEventType =
+  | "DEBRIDEMENT"
+  | "PATCH_CHANGE"
+  | "MEDICATION"
+  | "DOCTOR_ORDER"
+  | "PATIENT_SYMPTOM"
+  | "SOS_RESPONSE";
+
+export type AlertType = "THRESHOLD" | "SOS" | "DEVICE_QUALITY";
+export type AlertSeverity = "INFO" | "WARNING" | "CRITICAL";
+export type AlertStatus = "OPEN" | "ACKNOWLEDGED" | "RESOLVED";
+
+export type VerificationStatus =
+  | "passed"
+  | "partial"
+  | "corrected"
+  | "failed"
+  | "insufficient_evidence"
+  | "unverified";
+
+export type SimulatorScenario =
+  | "NORMAL_HEALING"
+  | "MRSA_INFECTION"
+  | "DIABETIC_OXIDATIVE"
+  | "LACS_THERAPY_RESPONSE";
+
+export interface PatientRecord {
+  id: number;
+  patientCode: string;
+  name: string;
+  age: number;
+  gender: "男" | "女";
+  ward: string;
+  bedNo: string;
+  baselineGlucose: number;
+  attendingDoctor: string;
+  careMode: CareMode;
+  departmentPhone: string;
+  emergencyContact: string;
+  status: "ACTIVE" | "DISCHARGED";
+  notes: string;
+}
+
+export interface DeviceRecord {
+  id: number;
+  deviceUid: string;
+  firmwareVersion: string;
+  commMode: "BLE_5_0" | "WIFI_MQTT";
+  batteryPct: number;
+  batteryMv: number;
+  chargingState: ChargingState;
+  muxChannelHealth: {
+    glucose: "OK" | "HIGH_Z" | "OPEN";
+    ros: "OK" | "HIGH_Z" | "OPEN";
+    ph: "OK" | "HIGH_Z" | "OPEN";
+    ide: "OK" | "HIGH_Z" | "OPEN";
+  };
+  sleepDutyCycle: string;
+  paryleneStatus: "INTACT" | "CHECK_REQUIRED";
+  lastSeenAt: string;
+  isOnline: boolean;
+}
+
+export interface PatchRecord {
+  id: number;
+  patchSn: string;
+  batchNo: string;
+  patchModel: "CHRONIC" | "POST_OP" | "DAILY" | "PEDIATRIC";
+  lacsGraftingPct: number;
+  zfmsLoadingUgMl: number;
+  shelfLifeHours: number;
+  status: "UNUSED" | "IN_USE" | "REPLACED" | "EXPIRED";
+  manufacturedAt: string;
+  expiresAt: string;
+}
+
+export interface MonitoringSession {
+  id: number;
+  woundId: number;
+  deviceId: number;
+  patchId: number;
+  status: "ACTIVE" | "CLOSED";
+  startedAt: string;
+  endedAt: string | null;
+  endReason: "PATCH_CHANGE" | "HEALED" | "DEVICE_SWAP" | null;
+  cumulativeLacsReleasePct: number;
+}
+
+export interface SensorReading {
+  id: number;
+  sessionId: number;
+  seqNo: number;
+  recordedAt: string;
+  phValue: number | null;
+  rosUmol: number | null;
+  glucoseMmol: number | null;
+  tempC: number | null;
+  humidityPct: number | null;
+  conductivityMs: number | null;
+  rawPhOcpMv: number;
+  rawGlucoseNa: number;
+  rawRosDpvNa: number;
+  rawIdeImpedanceOhm: number;
+  rawHexFrame: string;
+  /** Unfiltered values for Kalman comparison in Digital Twin */
+  unfilteredRosUmol: number;
+  unfilteredPhValue: number;
+  dataSource: DataSource;
+  calibrationVersion: string;
+  qualityStatus: QualityStatus;
+  metricQuality: MetricQualityMap;
+  qualityFlags: string[];
+}
+
+export interface KineticsAssessment {
+  id: number;
+  readingId: number;
+  sessionId: number;
+  modelVersion: string;
+  lacsReleaseRatePct: number;
+  zfmsPodActivity: number; // 0-100
+  zfmsSodActivity: number; // 0-100
+  woundStage: WoundStage;
+  riskScore: number; // 0-100
+  assessedAt: string;
+}
+
+export interface WoundMeasurement {
+  id: number;
+  woundId: number;
+  measuredAt: string;
+  areaCm2: number;
+  depthMm: number;
+  exudateLevel: "LOW" | "MODERATE" | "HIGH";
+  granulationPct: number;
+  stageLabel: WoundStage;
+  dataSource: "CLINICIAN_ENTRY" | "SIMULATOR";
+  recordedByName: string;
+  notes: string;
+}
+
+export interface CareEvent {
+  id: number;
+  woundId: number;
+  sessionId: number | null;
+  operatorName: string;
+  operatorRole: UserRole;
+  eventType: CareEventType;
+  title: string;
+  detail: string;
+  occurredAt: string;
+}
+
+export interface AlertRecord {
+  id: number;
+  woundId: number;
+  patientName: string;
+  patientCode: string;
+  woundSite: string;
+  sessionId: number;
+  readingId: number | null;
+  alertType: AlertType;
+  severity: AlertSeverity;
+  metricName: MetricKey | "sos" | "device";
+  metricValue: string;
+  thresholdDesc: string;
+  title: string;
+  recommendation: string;
+  status: AlertStatus;
+  symptomTags?: string[];
+  acknowledgedByUserId: number | null;
+  acknowledgedByName: string | null;
+  acknowledgedAt: string | null;
+  createdAt: string;
+  resolvedAt: string | null;
+}
+
+export interface WoundRecord {
+  id: number;
+  patientId: number;
+  woundCode: string;
+  woundType: WoundType;
+  woundSite: string;
+  initialAreaCm2: number;
+  currentStage: WoundStage;
+  nextDressingDueAt: string;
+  status: "ACTIVE" | "HEALED";
+  onsetDate: string;
+  notes: string;
+  /** Daily valid monitoring coverage (0-100), derived from VALID / expected readings */
+  todayValidCoveragePct: number;
+  /** Objective daily summary for patient overview */
+  todayObjectiveSummary: string;
+  /** Whether AI healing forecast is allowed by layer-4 sufficiency */
+  forecastEligible: boolean;
+  predictedHealingDays: number | null;
+  predictedHealingRangeDays: [number, number] | null;
+  modelVersion: string;
+}
+
+export interface VerificationLayerCheck {
+  layer: 1 | 2 | 3 | 4 | 5;
+  name: string;
+  passed: boolean;
+  statusLabel: string;
+  detail: string;
+}
+
+export interface VerificationResult {
+  status: VerificationStatus;
+  headline: string;
+  summaryNote: string;
+  repairRetryCount: number;
+  layers: VerificationLayerCheck[];
+  corrections?: string[];
+  missingDataItems?: string[];
+}
+
+export interface LiteratureCitation {
+  id: number;
+  docId: number;
+  title: string;
+  sourceType: "GUIDELINE" | "SCI_PAPER" | "PROJECT_EXP" | "SOP";
+  evidenceLevel: "LEVEL_1A" | "LEVEL_2" | "PRECLINICAL";
+  year: number;
+  doiOrRef: string;
+  sectionTitle: string;
+  pageRef: string;
+  excerpt: string;
+  highlightedText: string;
+  supportedAssertions: string[];
+  relevanceScore: number;
+}
+
+export interface AiChartSeries {
+  name: string;
+  metricKey?: MetricKey;
+  type: "line" | "bar";
+  dashed?: boolean;
+  color?: string;
+  unit: string;
+  yAxisIndex?: 0 | 1;
+  data: (number | null)[];
+  confidenceLow?: (number | null)[];
+  confidenceHigh?: (number | null)[];
+}
+
+export interface AiChartSpec {
+  id: string;
+  title: string;
+  subtitle?: string;
+  provenance: "LIVE_DEVICE" | "SIMULATED" | "MODEL_INFERENCE" | "MANUAL_ENTRY";
+  modelVersion?: string;
+  xAxis: string[];
+  yAxisLeftName: string;
+  yAxisRightName?: string;
+  series: AiChartSeries[];
+}
+
+export interface AiPipelineStep {
+  key:
+    | "intent"
+    | "parallel_evidence"
+    | "aggregate"
+    | "draft"
+    | "verify"
+    | "emit";
+  label: string;
+  sublabel: string;
+  status: "pending" | "running" | "done" | "warn" | "error";
+  durationMs?: number;
+}
+
+export interface AiMessage {
+  id: string;
+  role: "user" | "assistant";
+  content: string;
+  createdAt: string;
+  verification?: VerificationResult;
+  citations?: LiteratureCitation[];
+  charts?: AiChartSpec[];
+  pipelineSteps?: AiPipelineStep[];
+  totalDurationMs?: number;
+  modelUsed?: string;
+}
+
+export interface AiReport {
+  id: number;
+  woundId: number;
+  sessionId: number;
+  woundStage: WoundStage;
+  infectionRiskScore: number;
+  predictedHealingDays: number | null;
+  lacsReleaseAdvice: string;
+  summaryMd: string;
+  verification: VerificationResult;
+  citations: LiteratureCitation[];
+  charts: AiChartSpec[];
+  modelUsed: string;
+  createdAt: string;
+}
+
+export interface KnowledgeDocument {
+  id: number;
+  fileSha256: string;
+  title: string;
+  sourceType: "GUIDELINE" | "SCI_PAPER" | "PROJECT_EXP" | "SOP";
+  evidenceLevel: "LEVEL_1A" | "LEVEL_2" | "PRECLINICAL";
+  woundTags: string[];
+  year: number;
+  doiOrRef: string;
+  chunkCount: number;
+  status: "INDEXING" | "INDEXED" | "FAILED";
+  createdAt: string;
+}
+
+export interface RagSearchHit {
+  chunkId: number;
+  docId: number;
+  docTitle: string;
+  sourceType: KnowledgeDocument["sourceType"];
+  evidenceLevel: KnowledgeDocument["evidenceLevel"];
+  sectionTitle: string;
+  pageRef: string;
+  childSnippet: string;
+  parentContext: string;
+  rrfScore: number;
+  rerankScore: number;
+}
+
+export interface HexFrameLogEntry {
+  id: string;
+  timestamp: string;
+  deviceUid: string;
+  seqNo: number;
+  hexFrame: string;
+  crcValid: boolean;
+  dedupStatus: "ACCEPTED" | "DUPLICATE_DROPPED" | "CRC_REJECTED_422";
+  qualityStatus: QualityStatus;
+  latencyMs: number;
+  summary: string;
+}
+
+export const WOUND_TYPE_LABELS: Record<WoundType, string> = {
+  DIABETIC_FOOT: "糖尿病足溃疡",
+  POST_OP_SSI: "术后切口",
+  PRESSURE_ULCER: "压疮",
+  DRUG_RESISTANT: "耐药菌感染创面",
+};
+
+export const WOUND_STAGE_LABELS: Record<WoundStage, string> = {
+  INFECTION: "感染期",
+  INFLAMMATION: "炎症期",
+  PROLIFERATION: "增殖期",
+  REMODELING: "重塑期",
+};
+
+export const CARE_EVENT_LABELS: Record<CareEventType, string> = {
+  DEBRIDEMENT: "清创处理",
+  PATCH_CHANGE: "更换智能贴片",
+  MEDICATION: "临床给药",
+  DOCTOR_ORDER: "医嘱记录",
+  PATIENT_SYMPTOM: "患者自报症状",
+  SOS_RESPONSE: "SOS 应急处置",
+};
+
+export const VERIFICATION_META: Record<
+  VerificationStatus,
+  {
+    label: string;
+    shortLabel: string;
+    tone: "emerald" | "amber" | "blue" | "red" | "slate";
+    description: string;
+  }
+> = {
+  passed: {
+    label: "已通过五项内容一致性检查",
+    shortLabel: "一致性校验通过",
+    tone: "emerald",
+    description: "数值/单位/时间窗、引用存在性、证据一致性、数据充分性与临床红线全部通过。",
+  },
+  partial: {
+    label: "部分证据有限",
+    shortLabel: "部分证据有限",
+    tone: "amber",
+    description: "核心趋势与文献引用有效，但部分预测维度存在样本跨度或测量次数局限。",
+  },
+  corrected: {
+    label: "部分内容已修正",
+    shortLabel: "部分内容已修正",
+    tone: "blue",
+    description: "校验器自动修正了轻微舍入偏差或剔除了越界引用编号，已输出修正后正文。",
+  },
+  failed: {
+    label: "校验失败，展示受限摘要",
+    shortLabel: "校验失败 · 受限摘要",
+    tone: "red",
+    description: "模型草稿在静默重试 1 次后仍存在数值冲突或触碰医疗合规红线，已降级为基于 GroundTruth 的受限事实摘要。",
+  },
+  insufficient_evidence: {
+    label: "数据不足，无法判断",
+    shortLabel: "数据不足",
+    tone: "red",
+    description: "当前有效监测条数或创面宏观测量随访次数不足，未达到统计拟合与临床趋势推断门槛。",
+  },
+  unverified: {
+    label: "校验服务暂不可用",
+    shortLabel: "校验暂不可用",
+    tone: "slate",
+    description: "五层校验器服务响应超时或不可用，按安全红线禁止伪装通过并显式降级提示。",
+  },
+};

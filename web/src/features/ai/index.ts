@@ -1,2 +1,6 @@
-/** Verify-Before-Emit AI clinical decision, 6-state badges, citation drawer & RAG management module. */
-export const AI_FEATURE = "ai" as const;
+export { AiAnalysisCenter } from "./AiAnalysisCenter";
+export { AiEmbeddedChart } from "./AiEmbeddedChart";
+export { AiPipelineTracker } from "./AiPipelineTracker";
+export { CitationDrawer } from "./CitationDrawer";
+export { RagKnowledgeTab } from "./RagKnowledgeTab";
+export { VerificationBanner } from "./VerificationBanner";
