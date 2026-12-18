@@ -33,7 +33,14 @@ import type {
   WoundStage,
   WoundType,
 } from "@/api/types";
-import { VERIFICATION_META } from "@/api/types";
+import {
+  CARE_EVENT_LABELS,
+  EVIDENCE_LEVEL_LABELS,
+  SOURCE_TYPE_LABELS,
+  VERIFICATION_META,
+  WOUND_STAGE_LABELS,
+  WOUND_TYPE_LABELS,
+} from "@/api/types";
 import type { MetricKey } from "@/config/metrics";
 import type { AuthUser, UserRole } from "@/stores/authStore";
 
@@ -325,6 +332,30 @@ export function mapEvidenceToRagHit(raw: RawObj): RagSearchHit {
   };
 }
 
+// Localize known codes in server-generated summaries and verification details only.
+const AI_TEXT_LABELS: Record<string, string> = {
+  ...WOUND_STAGE_LABELS,
+  ...WOUND_TYPE_LABELS,
+  ...CARE_EVENT_LABELS,
+  ...EVIDENCE_LEVEL_LABELS,
+  ...SOURCE_TYPE_LABELS,
+  VALID: "有效",
+  SUSPECT: "待核验",
+  INVALID: "无效",
+  GroundTruth: "核对依据",
+  supported_assertions: "支持结论",
+};
+
+export function mapAiText(text: string): string {
+  return text
+    .replaceAll("非 INVALID", "已排除无效读数的")
+    .replace(/lacs-zfms-v([\d.]+)/gi, "LACS / ZFMs 模型 $1 版")
+    .replaceAll("有效 VALID", "有效")
+    .replace(/\b[A-Za-z_][A-Za-z0-9_]*\b/g, (token) =>
+      Object.hasOwn(AI_TEXT_LABELS, token) ? AI_TEXT_LABELS[token] : token,
+    );
+}
+
 const LAYER_META: Record<string, { idx: 1 | 2 | 3 | 4 | 5; name: string }> = {
   numeric_check: { idx: 1, name: "数值 / 单位 / 时间窗绑定" },
   citation_check: { idx: 2, name: "引用编号存在性" },
@@ -334,23 +365,26 @@ const LAYER_META: Record<string, { idx: 1 | 2 | 3 | 4 | 5; name: string }> = {
 };
 
 export function mapVerification(raw: RawObj): VerificationResult {
-  const status = (asStr(raw.status, "passed") as VerificationStatus) || "passed";
-  const meta = VERIFICATION_META[status] ?? VERIFICATION_META.passed;
+  const value = asStr(raw.status);
+  const status: VerificationStatus = Object.hasOwn(VERIFICATION_META, value)
+    ? (value as VerificationStatus)
+    : "unverified";
+  const meta = VERIFICATION_META[status];
   const rawLayers = Array.isArray(raw.layers) ? (raw.layers as RawObj[]) : [];
   const corrections: string[] = [];
   const layers: VerificationLayerCheck[] = rawLayers.map((item, i) => {
     const key = asStr(item.layer);
-    const lm = LAYER_META[key] ?? { idx: ((i % 5) + 1) as 1 | 2 | 3 | 4 | 5, name: key };
+    const lm = LAYER_META[key] ?? { idx: ((i % 5) + 1) as 1 | 2 | 3 | 4 | 5, name: "一致性检查" };
     const passed = Boolean(item.passed);
     if (Array.isArray(item.corrections)) {
-      corrections.push(...item.corrections.map(String));
+      corrections.push(...item.corrections.map((item) => mapAiText(String(item))));
     }
     return {
       layer: lm.idx,
       name: lm.name,
       passed,
       statusLabel: passed ? "通过" : "未通过",
-      detail: asStr(item.message),
+      detail: mapAiText(asStr(item.message)),
     };
   });
 
@@ -359,13 +393,13 @@ export function mapVerification(raw: RawObj): VerificationResult {
     headline: asStr(raw.label, meta.label),
     summaryNote:
       layers.find((l) => !l.passed)?.detail ??
-      "所有关键数值、文献角标及临床安全红线已完成核验。",
+      meta.description,
     repairRetryCount: asNum(raw.repair_retry_count, 0),
     layers,
     corrections: corrections.length > 0 ? corrections : undefined,
     missingDataItems:
       Array.isArray(raw.missing_data) && raw.missing_data.length > 0
-        ? raw.missing_data.map(String)
+        ? raw.missing_data.map((item) => mapAiText(String(item)))
         : undefined,
   };
 }
@@ -403,13 +437,13 @@ export function mapBackendChart(raw: RawObj): AiChartSpec {
 
   return {
     id: asStr(raw.id, `chart-${Date.now()}`),
-    title: asStr(raw.title, "临床监测分析图"),
+    title: mapAiText(asStr(raw.title, "临床监测分析图")),
     subtitle: raw.subtitle ? asStr(raw.subtitle) : undefined,
     provenance,
     modelVersion: raw.modelVersion
-      ? asStr(raw.modelVersion)
+      ? mapAiText(asStr(raw.modelVersion))
       : raw.model_version
-        ? asStr(raw.model_version)
+        ? mapAiText(asStr(raw.model_version))
         : undefined,
     xAxis,
     yAxisLeftName: asStr(raw.yAxisLeftName, "数值"),
@@ -422,7 +456,7 @@ export function mapAiReport(raw: RawObj): AiReport {
   const rawCharts = Array.isArray(raw.charts) ? (raw.charts as RawObj[]) : [];
   const rawCitations = Array.isArray(raw.citations) ? (raw.citations as RawObj[]) : [];
   const rawVer = (raw.verification as RawObj | undefined) ?? {
-    status: raw.verification_status ?? "passed",
+    status: raw.verification_status ?? "unverified",
   };
   return {
     id: asNum(raw.id),
@@ -432,7 +466,7 @@ export function mapAiReport(raw: RawObj): AiReport {
     infectionRiskScore: asNum(raw.infection_risk_score, 30),
     predictedHealingDays: asOptNum(raw.predicted_healing_days),
     lacsReleaseAdvice: asStr(raw.lacs_release_advice),
-    summaryMd: asStr(raw.summary_md),
+    summaryMd: mapAiText(asStr(raw.summary_md)),
     charts: rawCharts.map(mapBackendChart),
     verification: mapVerification(rawVer),
     citations: rawCitations.map(mapEvidenceToCitation),

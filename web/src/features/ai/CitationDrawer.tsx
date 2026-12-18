@@ -1,5 +1,5 @@
 import { BookOpen, CheckCircle2, FileText } from "lucide-react";
-import type { LiteratureCitation } from "@/api/types";
+import { EVIDENCE_LEVEL_LABELS, SOURCE_TYPE_LABELS, type LiteratureCitation } from "@/api/types";
 import { Sheet } from "@/components/ui/Primitives";
 
 export function CitationDrawer({
@@ -32,17 +32,17 @@ export function CitationDrawer({
       open={citation !== null}
       onClose={onClose}
       title={citation ? `文献原文溯源 [${citation.id}]` : "文献原文溯源"}
-      description="独立 RAG 模块 Parent-Child 原文片段高亮与证据一致性核验"
+      description="文献原文片段与支持结论"
     >
       {citation ? (
         <div className="space-y-4 text-xs">
           <div className="rounded-2xl bg-subtle/70 border border-hairline p-4 space-y-2">
             <div className="flex items-center gap-2 flex-wrap">
               <span className="px-2 py-0.5 rounded-full bg-blue-50 text-blue-700 border border-blue-200 font-semibold text-[10px]">
-                {citation.evidenceLevel}
+                {EVIDENCE_LEVEL_LABELS[citation.evidenceLevel] ?? "证据等级未标注"}
               </span>
               <span className="px-2 py-0.5 rounded-full bg-surface border border-hairline text-ink-secondary font-medium text-[10px]">
-                {citation.sourceType}
+                {SOURCE_TYPE_LABELS[citation.sourceType] ?? "其他文献"}
               </span>
               <span className="text-[11px] text-ink-secondary font-mono tabular-nums">
                 {citation.year} · {citation.doiOrRef}
@@ -63,7 +63,7 @@ export function CitationDrawer({
             <div className="flex items-center justify-between">
               <span className="font-semibold text-ink-primary inline-flex items-center gap-1.5">
                 <FileText className="w-3.5 h-3.5 text-brand" />
-                Parent 原文摘录（已高亮命中断言）
+                文献摘录
               </span>
               <span className="font-mono text-[11px] text-brand tabular-nums">
                 相关性 {(citation.relevanceScore * 100).toFixed(1)}%

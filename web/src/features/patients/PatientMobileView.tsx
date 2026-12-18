@@ -13,8 +13,8 @@ import {
   Smartphone,
   Watch,
 } from "lucide-react";
-import { streamAiAnalysis } from "@/api/service";
-import { CARE_EVENT_LABELS, type AiMessage } from "@/api/types";
+import { useWoundAiStream } from "@/features/ai/useWoundAiStream";
+import { CARE_EVENT_LABELS, type AiMessage, type PatientRecord, type WoundRecord } from "@/api/types";
 import { PatchLogoMark } from "@/components/brand/BrandMotifs";
 import { DataProvenanceBadge } from "@/components/shared/DataProvenanceBadge";
 import { SafeMarkdown } from "@/components/shared/SafeMarkdown";
@@ -68,13 +68,46 @@ function getPlainMetricDesc(key: MetricKey, val: number | null | undefined): {
 }
 
 export function PatientMobileView() {
-  const navigate = useNavigate();
+  const [tab, setTab] = useState<PatientTab>("overview");
   const user = useAuthStore((s) => s.user);
-  const logout = useAuthStore((s) => s.logout);
-  const setAlertSheetOpen = useUiStore((s) => s.setAlertSheetOpen);
-
+  const hydrated = useTelemetryStore((s) => s.hydrated);
+  const selectedWoundId = useUiStore((s) => s.selectedWoundId);
   const patients = useTelemetryStore((s) => s.patients);
   const wounds = useTelemetryStore((s) => s.wounds);
+  const isDoctorPreview = user?.role === "DOCTOR";
+  const accessible = isDoctorPreview
+    ? wounds
+    : wounds.filter((w) => w.patientId === user?.linkedPatientId);
+  const wound = accessible.find((w) => w.id === selectedWoundId)
+    ?? (isDoctorPreview ? undefined : accessible[0]);
+  const patient = patients.find((p) => p.id === wound?.patientId);
+  if (!hydrated) return <p>正在获取创面资料…</p>;
+  if (!wound || !patient) return <p>暂无可查看的创面。</p>;
+
+  return (
+    <PatientWoundView
+      key={`${user?.userId}:${patient.id}:${wound.id}:${selectedWoundId}`}
+      wound={wound}
+      patient={patient}
+      isDoctorPreview={isDoctorPreview}
+      tab={tab}
+      setTab={setTab}
+    />
+  );
+}
+
+function PatientWoundView({
+  patient, wound, isDoctorPreview, tab, setTab,
+}: {
+  patient: PatientRecord;
+  wound: WoundRecord;
+  isDoctorPreview: boolean;
+  tab: PatientTab;
+  setTab: (tab: PatientTab) => void;
+}) {
+  const navigate = useNavigate();
+  const logout = useAuthStore((s) => s.logout);
+  const setAlertSheetOpen = useUiStore((s) => s.setAlertSheetOpen);
   const devices = useTelemetryStore((s) => s.devices);
   const patches = useTelemetryStore((s) => s.patches);
   const sessions = useTelemetryStore((s) => s.sessions);
@@ -84,14 +117,6 @@ export function PatientMobileView() {
   const careEventsByWound = useTelemetryStore((s) => s.careEventsByWound);
   const addCareEvent = useTelemetryStore((s) => s.addCareEvent);
 
-  const isDoctorPreview = user?.role === "DOCTOR";
-
-  // PATIENT strictly sees ONLY their linked patient record (id 104 / wound 204)
-  const targetPatientId = user?.linkedPatientId ?? 104;
-  const patient =
-    patients.find((p) => p.id === targetPatientId) ?? patients[3];
-  const wound =
-    wounds.find((w) => w.patientId === patient.id) ?? wounds[3];
   const session = sessions.find(
     (s) => s.woundId === wound.id && s.status === "ACTIVE",
   );
@@ -109,8 +134,6 @@ export function PatientMobileView() {
   const latestMeasurement = measurements[measurements.length - 1];
   const careEvents = careEventsByWound[wound.id] ?? [];
 
-  const [tab, setTab] = useState<PatientTab>("overview");
-
   // Patient self-report symptom state
   const [symptomTitle, setSymptomTitle] = useState("");
   const [symptomDetail, setSymptomDetail] = useState("");
@@ -118,9 +141,11 @@ export function PatientMobileView() {
 
   // Patient AI Care Assistant (strictly Layer-5 protected)
   const [aiInput, setAiInput] = useState("");
-  const [aiBusy, setAiBusy] = useState(false);
+  const { isStreaming: aiBusy, runStream } = useWoundAiStream(wound.id);
+  const context = { woundId: wound.id, woundCode: wound.woundCode, patientName: patient.name };
   const [aiMessages, setAiMessages] = useState<AiMessage[]>([
     {
+      ...context,
       id: "pat-ai-welcome",
       role: "assistant",
       createdAt: new Date().toISOString(),
@@ -162,44 +187,28 @@ export function PatientMobileView() {
   const askPatientAi = async (q: string) => {
     const clean = q.trim();
     if (!clean || aiBusy) return;
-    const uId = `pu-${Date.now()}`;
-    const aId = `pa-${Date.now() + 1}`;
-    setAiMessages((prev) => [
-      ...prev,
-      { id: uId, role: "user", content: clean, createdAt: new Date().toISOString() },
-      { id: aId, role: "assistant", content: "", createdAt: new Date().toISOString() },
-    ]);
-    setAiInput("");
-    setAiBusy(true);
-    try {
-      await streamAiAnalysis(
-        {
-          question: clean,
-          wound,
-          latestReading: latestValid,
-          latestKinetics,
-          patientSafeMode: true,
+    const aId = `pa-${aiMessages.length}`;
+    const updateAnswer = (patch: Partial<AiMessage>) =>
+      setAiMessages((prev) => prev.map((m) =>
+        m.id === aId && m.woundId === context.woundId ? { ...m, ...patch } : m,
+      ));
+    await runStream(
+      { question: clean, wound, latestReading: latestValid, latestKinetics, patientSafeMode: true },
+      {
+        onStart: () => {
+          const base = { ...context, createdAt: new Date().toISOString() };
+          setAiMessages((prev) => [
+            ...prev,
+            { ...base, id: `pu-${prev.length}`, role: "user", content: clean },
+            { ...base, id: aId, role: "assistant", content: "" },
+          ]);
+          setAiInput("");
         },
-        {
-          onStage: () => {},
-          onVerification: (verification) => {
-            setAiMessages((prev) =>
-              prev.map((m) => (m.id === aId ? { ...m, verification } : m)),
-            );
-          },
-          onChunk: (acc) => {
-            setAiMessages((prev) =>
-              prev.map((m) => (m.id === aId ? { ...m, content: acc } : m)),
-            );
-          },
-          onCharts: () => {},
-          onCitations: () => {},
-          onDone: () => {},
-        },
-      );
-    } finally {
-      setAiBusy(false);
-    }
+        onVerification: (verification) => updateAnswer({ verification }),
+        onChunk: (content) => updateAnswer({ content }),
+        onError: () => updateAnswer({ content: "分析未完成，请重试。", verification: undefined }),
+      },
+    );
   };
 
   const phoneBody = (
@@ -523,11 +532,11 @@ export function PatientMobileView() {
           <div className="flex flex-col h-full space-y-3">
             <div className="rounded-xl bg-emerald-50 border border-emerald-200 px-3 py-2 text-[11px] text-emerald-900 flex items-center gap-2">
               <ShieldCheck className="w-4 h-4 text-emerald-600 shrink-0" />
-              <span>已启用患者端第 5 层安全红线：绝不输出处方或确诊诊断</span>
+              <span>护理建议仅供参考，不能替代医生诊断或处方。</span>
             </div>
 
             <div className="space-y-2.5 flex-1">
-              {aiMessages.map((msg) => (
+              {aiMessages.filter((msg) => msg.woundId === wound.id).map((msg) => (
                 <div
                   key={msg.id}
                   className={cn(
@@ -543,12 +552,17 @@ export function PatientMobileView() {
                         : "bg-surface border border-hairline text-ink-primary rounded-tl-sm shadow-sm",
                     )}
                   >
+                    {msg.role === "assistant" && (
+                      <div className="mb-1 text-[11px] text-ink-secondary">
+                        {msg.patientName} · {msg.woundCode}
+                      </div>
+                    )}
                     {msg.role === "user" ? (
                       msg.content
                     ) : msg.content ? (
                       <SafeMarkdown content={msg.content} />
                     ) : (
-                      <span className="text-ink-secondary">正在通过安全红线校验...</span>
+                      <span className="text-ink-secondary">正在核验护理建议…</span>
                     )}
                   </div>
                 </div>

@@ -261,6 +261,19 @@ export interface LiteratureCitation {
   relevanceScore: number;
 }
 
+export const EVIDENCE_LEVEL_LABELS: Record<LiteratureCitation["evidenceLevel"], string> = {
+  LEVEL_1A: "1A 级证据",
+  LEVEL_2: "二级证据",
+  PRECLINICAL: "临床前证据",
+};
+
+export const SOURCE_TYPE_LABELS: Record<LiteratureCitation["sourceType"], string> = {
+  GUIDELINE: "指南",
+  SCI_PAPER: "学术论文",
+  PROJECT_EXP: "项目实验",
+  SOP: "标准操作规程",
+};
+
 export interface AiChartSeries {
   name: string;
   metricKey?: MetricKey;
@@ -301,6 +314,9 @@ export interface AiPipelineStep {
 }
 
 export interface AiMessage {
+  woundId?: number;
+  woundCode?: string;
+  patientName?: string;
   id: string;
   role: "user" | "assistant";
   content: string;
@@ -424,7 +440,7 @@ export const VERIFICATION_META: Record<
     label: "校验失败，展示受限摘要",
     shortLabel: "校验失败 · 受限摘要",
     tone: "red",
-    description: "模型草稿在静默重试 1 次后仍存在数值冲突或触碰医疗合规红线，已降级为基于 GroundTruth 的受限事实摘要。",
+    description: "当前结果未通过一致性校验，仅展示经核对的事实摘要。",
   },
   insufficient_evidence: {
     label: "数据不足，无法判断",
