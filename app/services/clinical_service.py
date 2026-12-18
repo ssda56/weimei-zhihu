@@ -23,7 +23,7 @@ from app.models import (
     Wound,
     WoundMeasurement,
 )
-from app.models.base import now_mysql_naive
+from app.models.base import now_mysql_naive, to_mysql_naive
 from app.schemas.clinical import (
     CareEventCreateRequest,
     CareEventResponse,
@@ -40,7 +40,6 @@ from app.schemas.clinical import (
     WoundMeasurementResponse,
     WoundSummaryResponse,
 )
-from app.schemas.telemetry import normalize_to_naive_utc
 from app.services.telemetry.consumers.analytics import resolve_wound_current_stage
 
 logger = get_logger(__name__)
@@ -389,7 +388,7 @@ async def create_wound_measurement(
     req: WoundMeasurementCreateRequest,
 ) -> WoundMeasurementResponse:
     """Record a clinician wound measurement and resolve authoritative wound stage."""
-    measured_at = normalize_to_naive_utc(req.measured_at) or now_mysql_naive()
+    measured_at = to_mysql_naive(req.measured_at) or now_mysql_naive()
     measurement = WoundMeasurement(
         wound_id=wound.id,
         measured_at=measured_at,

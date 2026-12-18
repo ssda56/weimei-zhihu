@@ -1,6 +1,6 @@
 """Unit tests for P0-05 (time-based LACS integration) & P1-04 (ordering/stage precedence)."""
 
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import pytest
@@ -12,7 +12,7 @@ from app.core.database import DatabaseManager
 from app.core.security import TokenPayload, UserRole
 from app.main import create_app
 from app.models import Alert, Device, KineticsAssessment, MonitoringSession, Patch, Wound
-from app.models.base import now_mysql_naive
+from app.models.base import MYSQL_TZ, now_mysql_naive
 from app.services.seed_service import seed_demo_data_if_empty
 from app.services.telemetry.consumers.analytics import (
     KINETICS_MODEL_VERSION,
@@ -661,3 +661,28 @@ async def test_p1_04_wound_stage_precedence_and_in_order_live_flow(
             assert w_row.current_stage == "INFECTION"
             assert dev_row.battery_pct == 76
             assert dev_row.last_seen_at == t_newer
+
+        # 5. Frontend sends UTC ISO string with trailing 'Z' (new Date().toISOString()) equal to
+        #    t_newer in UTC+08:00 -> must convert to naive UTC+08:00 and win stage precedence!
+        t_newer_utc_z = (
+            t_newer.replace(tzinfo=MYSQL_TZ).astimezone(UTC).isoformat().replace("+00:00", "Z")
+        )
+        assert t_newer_utc_z.endswith("Z")
+        m_utc_z = await client.post(
+            f"/api/v1/wounds/{wound['id']}/measurements",
+            headers=doc_headers,
+            json={
+                "measured_at": t_newer_utc_z,
+                "area_cm2": 3.1,
+                "depth_mm": 1.0,
+                "exudate_level": "LOW",
+                "granulation_pct": 78.0,
+                "stage_label": "REMODELING",
+                "notes": "前端 UTC Z 时间戳实时录入",
+            },
+        )
+        assert m_utc_z.status_code == 201, m_utc_z.text
+        assert m_utc_z.json()["measured_at"] == t_newer.isoformat()
+        async with db_manager.sessionmaker() as session:
+            w_row = await session.scalar(select(Wound).where(Wound.id == wound["id"]))
+            assert w_row is not None and w_row.current_stage == "REMODELING"
