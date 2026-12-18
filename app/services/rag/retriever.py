@@ -7,11 +7,14 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.config import Settings, get_settings
 from app.core.logging import get_logger
 from app.models import KnowledgeChunk
-from app.services.rag.bm25_index import IndexedChildChunk, get_bm25_index
+from app.services.rag.bm25_index import IndexedChildChunk, MedicalBM25Index, get_bm25_index
 from app.services.rag.schemas import LiteratureEvidence
 from app.services.rag.vector_store import LocalQdrantVectorStore
 
 logger = get_logger(__name__)
+
+MIN_RERANK_CONFIDENCE = 0.1
+BM25_SATURATION_K = 2.5
 
 
 async def _optional_rerank(
@@ -49,11 +52,12 @@ async def _optional_rerank(
             if not results:
                 return None
 
+            effective_threshold = max(MIN_RERANK_CONFIDENCE, settings.rerank_refusal_threshold)
             reranked: list[tuple[IndexedChildChunk, float]] = []
             for entry in results:
                 idx = int(entry["index"])
                 score = float(entry.get("relevance_score", 0.0))
-                if 0 <= idx < len(candidates) and score >= settings.rerank_refusal_threshold:
+                if 0 <= idx < len(candidates) and score >= effective_threshold:
                     reranked.append((candidates[idx][0], score))
             reranked.sort(key=lambda x: x[1], reverse=True)
             return reranked
@@ -66,22 +70,45 @@ def _rrf_fuse(
     bm25_hits: list[tuple[IndexedChildChunk, float]],
     dense_hits: list[tuple[int, float]],
     *,
+    index: MedicalBM25Index,
     rrf_k: int = 60,
 ) -> list[tuple[IndexedChildChunk, float]]:
     """Reciprocal Rank Fusion (RRF) combining BM25 and Dense vector candidate lists."""
-    item_by_id = {item.chunk_id: item for item, _ in bm25_hits}
+    item_by_id: dict[int, IndexedChildChunk] = {item.chunk_id: item for item, _ in bm25_hits}
     scores: dict[int, float] = {}
 
     for rank, (item, _score) in enumerate(bm25_hits, start=1):
         scores[item.chunk_id] = scores.get(item.chunk_id, 0.0) + 1.0 / (rrf_k + rank)
 
-    for rank, (chunk_id, _score) in enumerate(dense_hits, start=1):
-        if chunk_id in item_by_id:
+    for rank, (chunk_id, dense_score) in enumerate(dense_hits, start=1):
+        if dense_score <= 0.0:
+            continue
+        dense_item = item_by_id.get(chunk_id) or index.get_item_by_chunk_id(chunk_id)
+        if dense_item is not None:
+            item_by_id[chunk_id] = dense_item
             scores[chunk_id] = scores.get(chunk_id, 0.0) + 1.0 / (rrf_k + rank)
 
     fused = [(item_by_id[cid], score) for cid, score in scores.items() if cid in item_by_id]
     fused.sort(key=lambda pair: pair[1], reverse=True)
     return fused
+
+
+def _normalize_relevance_score(
+    raw_score: float,
+    *,
+    retrieval_mode: str,
+    rrf_k: int,
+) -> float:
+    """Map raw retrieval scores onto an absolute (0..1] scale without inflating weak hits."""
+    if raw_score <= 0.0:
+        return 0.0
+    if "rerank" in retrieval_mode:
+        return round(min(1.0, max(0.0, raw_score)), 4)
+    if retrieval_mode == "hybrid_rrf":
+        max_rrf = 2.0 / (rrf_k + 1)
+        return round(min(0.99, raw_score / max_rrf), 4)
+    # Absolute monotonic saturation for BM25: weak hits stay low, multi-term hits approach 0.99
+    return round(min(0.99, raw_score / (raw_score + BM25_SATURATION_K)), 4)
 
 
 async def retrieve_evidence(
@@ -98,13 +125,11 @@ async def retrieve_evidence(
     active_settings = settings or get_settings()
     bm25 = get_bm25_index()
     total_chunks = await bm25.sync_from_db(session)
-    if total_chunks == 0:
+    if total_chunks == 0 or not query.strip():
         return []
 
     candidate_k = max(top_k * 3, 12)
     bm25_hits = bm25.search(query, wound_type=wound_type, top_k=candidate_k)
-    if not bm25_hits:
-        return []
 
     retrieval_mode = "bm25_offline"
     ranked_candidates = bm25_hits
@@ -116,20 +141,29 @@ async def retrieve_evidence(
         vector_store = LocalQdrantVectorStore(active_settings)
         dense_hits = await vector_store.search(query, top_k=candidate_k, transport=transport)
         if dense_hits:
-            ranked_candidates = _rrf_fuse(bm25_hits, dense_hits, rrf_k=active_settings.rrf_k)
+            ranked_candidates = _rrf_fuse(
+                bm25_hits,
+                dense_hits,
+                index=bm25,
+                rrf_k=active_settings.rrf_k,
+            )
             retrieval_mode = "hybrid_rrf"
 
-        reranked = await _optional_rerank(
-            query,
-            ranked_candidates[: max(top_k * 2, 8)],
-            active_settings,
-            transport=transport,
-        )
-        if reranked is not None:
-            ranked_candidates = reranked
-            retrieval_mode = (
-                "hybrid_rrf_rerank" if retrieval_mode == "hybrid_rrf" else "bm25_rerank"
+        if ranked_candidates:
+            reranked = await _optional_rerank(
+                query,
+                ranked_candidates[: max(top_k * 2, 8)],
+                active_settings,
+                transport=transport,
             )
+            if reranked is not None:
+                ranked_candidates = reranked
+                retrieval_mode = (
+                    "hybrid_rrf_rerank" if retrieval_mode == "hybrid_rrf" else "bm25_rerank"
+                )
+
+    if not ranked_candidates:
+        return []
 
     selected = ranked_candidates[:top_k]
 
@@ -146,14 +180,12 @@ async def retrieve_evidence(
         )
         parent_map = {p.id: p.content for p in parents}
 
-    # Normalize relevance scores into a readable (0..1] scale
-    max_raw = max((score for _, score in selected), default=1.0) or 1.0
     evidences: list[LiteratureEvidence] = []
     for citation_id, (item, raw_score) in enumerate(selected, start=1):
-        norm_score = (
-            round(min(1.0, raw_score), 4)
-            if "rerank" in retrieval_mode
-            else round(min(0.99, max(0.15, raw_score / max_raw)), 4)
+        norm_score = _normalize_relevance_score(
+            raw_score,
+            retrieval_mode=retrieval_mode,
+            rrf_k=active_settings.rrf_k,
         )
         evidences.append(
             LiteratureEvidence(

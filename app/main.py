@@ -12,6 +12,7 @@ from app.api.routes import router as api_router
 from app.core.config import Settings, get_settings
 from app.core.database import DatabaseManager
 from app.core.logging import configure_logging, get_logger
+from app.services.rag.ingestion import rebuild_knowledge_assertions
 from app.services.seed_service import seed_demo_data_if_empty
 from app.services.telemetry.adapters.mqtt_adapter import MqttTelemetryAdapter
 from app.services.telemetry.adapters.sim_adapter import SimulatorAdapter
@@ -47,6 +48,14 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
             await seed_demo_data_if_empty(db, settings)
         except Exception as exc:
             logger.warning("demo_seed_failed", error=str(exc))
+
+    try:
+        async with db.sessionmaker() as rag_session:
+            rebuilt_chunks = await rebuild_knowledge_assertions(rag_session)
+            if rebuilt_chunks > 0:
+                logger.info("startup_rag_assertions_healed", updated_chunks=rebuilt_chunks)
+    except Exception as exc:
+        logger.warning("startup_rag_assertions_rebuild_failed", error=str(exc))
 
     logger.info(
         "weimei_zhihu_started",
