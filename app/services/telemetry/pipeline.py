@@ -1,0 +1,249 @@
+"""Unified hardware & simulator telemetry ingestion pipeline orchestrator."""
+
+import json
+from dataclasses import dataclass
+
+from fastapi import HTTPException, status
+from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.core.logging import get_logger
+from app.models import Alert, KineticsAssessment, MonitoringSession, SensorReading, Wound
+from app.schemas.common import QualityStatus
+from app.schemas.telemetry import (
+    KineticsResponse,
+    SensorReadingResponse,
+    TelemetryIngestResponse,
+)
+from app.services.telemetry.consumers.alert_engine import evaluate_alerts
+from app.services.telemetry.consumers.analytics import run_kinetics_assessment
+from app.services.telemetry.consumers.broker import TelemetryBroker
+from app.services.telemetry.normalizer import DeviceKalmanBank, TelemetryNormalizer
+from app.services.telemetry.parser import TelemetryParseError, parse_envelope
+from app.services.telemetry.persistence import persist_reading
+from app.services.telemetry.schemas import RawTelemetryEnvelope
+from app.services.telemetry.validator import validate_and_deduplicate
+
+logger = get_logger(__name__)
+
+
+def reading_to_response(
+    reading: SensorReading,
+    kinetics: KineticsAssessment | None = None,
+) -> SensorReadingResponse:
+    """Serialize ORM SensorReading (and optional linked KineticsAssessment) to API contract."""
+    try:
+        metric_q = json.loads(reading.metric_quality_json)
+        if not isinstance(metric_q, dict):
+            metric_q = {}
+    except (ValueError, TypeError):
+        metric_q = {}
+    try:
+        flags = json.loads(reading.quality_flags_json)
+        if not isinstance(flags, list):
+            flags = []
+    except (ValueError, TypeError):
+        flags = []
+
+    kin_resp = (
+        KineticsResponse(
+            id=kinetics.id,
+            reading_id=kinetics.reading_id,
+            session_id=kinetics.session_id,
+            model_version=kinetics.model_version,
+            lacs_release_rate_pct=kinetics.lacs_release_rate_pct,
+            zfms_pod_activity=kinetics.zfms_pod_activity,
+            zfms_sod_activity=kinetics.zfms_sod_activity,
+            wound_stage=kinetics.wound_stage,
+            risk_score=kinetics.risk_score,
+            assessed_at=kinetics.assessed_at,
+        )
+        if kinetics is not None
+        else None
+    )
+
+    return SensorReadingResponse(
+        id=reading.id,
+        session_id=reading.session_id,
+        seq_no=reading.seq_no,
+        recorded_at=reading.recorded_at,
+        ph_value=reading.ph_value,
+        ros_umol=reading.ros_umol,
+        glucose_mmol=reading.glucose_mmol,
+        temp_c=reading.temp_c,
+        humidity_pct=reading.humidity_pct,
+        conductivity_ms=reading.conductivity_ms,
+        raw_ph_ocp_mv=reading.raw_ph_ocp_mv,
+        raw_glucose_na=reading.raw_glucose_na,
+        raw_ros_dpv_na=reading.raw_ros_dpv_na,
+        raw_ide_impedance_ohm=reading.raw_ide_impedance_ohm,
+        raw_hex_frame=reading.raw_hex_frame,
+        data_source=reading.data_source,
+        calibration_version=reading.calibration_version,
+        quality_status=reading.quality_status,
+        metric_quality={str(k): str(v) for k, v in metric_q.items()},
+        quality_flags=[str(f) for f in flags],
+        kinetics=kin_resp,
+    )
+
+
+@dataclass(slots=True)
+class _BroadcastPayload:
+    patient_id: int
+    wound_id: int
+    reading_resp: SensorReadingResponse
+    alerts: list[Alert]
+
+
+class TelemetryPipeline:
+    """Single decoupled gateway: Parse -> Validate/Dedup -> Normalize -> Persist -> 3 Consumers."""
+
+    def __init__(
+        self,
+        normalizer: TelemetryNormalizer | None = None,
+        broker: TelemetryBroker | None = None,
+    ) -> None:
+        self.normalizer = normalizer or TelemetryNormalizer(DeviceKalmanBank())
+        self.broker = broker or TelemetryBroker()
+
+    async def ingest(
+        self,
+        session: AsyncSession,
+        envelope: RawTelemetryEnvelope,
+    ) -> TelemetryIngestResponse:
+        """Process a RawTelemetryEnvelope end-to-end and fan out to consumers."""
+        try:
+            frame = parse_envelope(envelope)
+        except TelemetryParseError as exc:
+            logger.warning(
+                "telemetry_parse_rejected",
+                device_uid=envelope.device_uid,
+                payload_format=envelope.payload_format,
+                reason=str(exc),
+            )
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail=str(exc),
+            ) from exc
+
+        validation = await validate_and_deduplicate(session, frame)
+        if validation.is_duplicate and validation.existing_reading is not None:
+            existing = validation.existing_reading
+            logger.info(
+                "telemetry_duplicate_dropped",
+                session_id=existing.session_id,
+                seq_no=existing.seq_no,
+                reading_id=existing.id,
+            )
+            return TelemetryIngestResponse(
+                accepted=True,
+                deduplicated=True,
+                reading_id=existing.id,
+                session_id=existing.session_id,
+                seq_no=existing.seq_no,
+                quality_status=QualityStatus(existing.quality_status),
+                raw_hex_frame=existing.raw_hex_frame,
+                reading=reading_to_response(existing),
+                kinetics=None,
+                alerts_triggered=0,
+            )
+
+        normalized = self.normalizer.normalize(
+            device_id=validation.device.id,
+            session_id=validation.monitoring_session.id,
+            frame=frame,
+            envelope=envelope,
+        )
+
+        try:
+            reading = await persist_reading(session, normalized, validation.device, frame)
+            kinetics = await run_kinetics_assessment(
+                session, reading, validation.monitoring_session, validation.wound
+            )
+            alerts = await evaluate_alerts(session, reading, validation.monitoring_session)
+            await session.commit()
+            await session.refresh(reading)
+            if kinetics is not None:
+                await session.refresh(kinetics)
+        except IntegrityError:
+            await session.rollback()
+            existing_dup = await session.scalar(
+                select(SensorReading).where(
+                    SensorReading.session_id == validation.monitoring_session.id,
+                    SensorReading.seq_no == frame.seq_no,
+                )
+            )
+            if existing_dup is None:
+                raise
+            return TelemetryIngestResponse(
+                accepted=True,
+                deduplicated=True,
+                reading_id=existing_dup.id,
+                session_id=existing_dup.session_id,
+                seq_no=existing_dup.seq_no,
+                quality_status=QualityStatus(existing_dup.quality_status),
+                raw_hex_frame=existing_dup.raw_hex_frame,
+                reading=reading_to_response(existing_dup),
+                kinetics=None,
+                alerts_triggered=0,
+            )
+
+        reading_resp = reading_to_response(reading, kinetics)
+        await self._broadcast_post_commit(
+            _BroadcastPayload(
+                patient_id=validation.wound.patient_id,
+                wound_id=validation.wound.id,
+                reading_resp=reading_resp,
+                alerts=alerts,
+            ),
+            validation.monitoring_session,
+            validation.wound,
+        )
+
+        return TelemetryIngestResponse(
+            accepted=True,
+            deduplicated=False,
+            reading_id=reading.id,
+            session_id=reading.session_id,
+            seq_no=reading.seq_no,
+            quality_status=QualityStatus(reading.quality_status),
+            raw_hex_frame=reading.raw_hex_frame,
+            reading=reading_resp,
+            kinetics=reading_resp.kinetics,
+            alerts_triggered=len(alerts),
+        )
+
+    async def _broadcast_post_commit(
+        self,
+        bundle: _BroadcastPayload,
+        monitoring_session: MonitoringSession,
+        wound: Wound,
+    ) -> None:
+        await self.broker.broadcast_event(
+            event_type="telemetry",
+            patient_id=bundle.patient_id,
+            wound_id=bundle.wound_id,
+            payload={
+                "reading": bundle.reading_resp.model_dump(mode="json"),
+                "cumulative_lacs_release_pct": monitoring_session.cumulative_lacs_release_pct,
+                "wound_stage": wound.current_stage,
+            },
+        )
+        for alert in bundle.alerts:
+            await self.broker.broadcast_event(
+                event_type="alert",
+                patient_id=bundle.patient_id,
+                wound_id=bundle.wound_id,
+                payload={
+                    "alert_id": alert.id,
+                    "session_id": alert.session_id,
+                    "alert_type": alert.alert_type,
+                    "severity": alert.severity,
+                    "metric_name": alert.metric_name,
+                    "metric_value": alert.metric_value,
+                    "title": alert.title,
+                    "status": alert.status,
+                    "created_at": alert.created_at.isoformat(),
+                },
+            )

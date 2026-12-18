@@ -1,0 +1,299 @@
+"""ESP32-S3 4-scenario clinical simulator adapter + 3-second automated background stream."""
+
+import asyncio
+import contextlib
+import random
+from dataclasses import dataclass
+
+from fastapi import HTTPException, status
+from sqlalchemy import desc, select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.core.database import DatabaseManager
+from app.core.logging import get_logger
+from app.models import Device, MonitoringSession, SensorReading
+from app.models.base import now_mysql_naive
+from app.schemas.common import DataSource
+from app.schemas.telemetry import (
+    SimulatorInjectRequest,
+    SimulatorStreamStatusResponse,
+    TelemetryIngestResponse,
+)
+from app.services.telemetry.parser import encode_hex20_frame, physical_to_raw_signals
+from app.services.telemetry.pipeline import TelemetryPipeline
+from app.services.telemetry.schemas import RawTelemetryEnvelope
+
+logger = get_logger(__name__)
+
+# Canonical 4 clinical scenarios (plus frontend alias mapping).
+SCENARIO_ALIASES: dict[str, str] = {
+    "NORMAL_HEALING": "NORMAL_HEALING",
+    "BACTERIAL_INFECTION": "BACTERIAL_INFECTION",
+    "MRSA_INFECTION": "BACTERIAL_INFECTION",
+    "HYPERGLYCEMIA_STRESS": "HYPERGLYCEMIA_STRESS",
+    "DIABETIC_OXIDATIVE": "HYPERGLYCEMIA_STRESS",
+    "PATCH_THERAPY_RESPONSE": "PATCH_THERAPY_RESPONSE",
+    "LACS_THERAPY_RESPONSE": "PATCH_THERAPY_RESPONSE",
+}
+
+SCENARIO_PROFILES: dict[str, dict[str, float]] = {
+    "NORMAL_HEALING": {
+        "ph": 6.72,
+        "ros": 32.0,
+        "glucose": 5.6,
+        "temp": 36.45,
+        "humidity": 66.0,
+        "conductivity": 5.8,
+    },
+    "BACTERIAL_INFECTION": {
+        "ph": 8.28,
+        "ros": 420.0,
+        "glucose": 9.8,
+        "temp": 38.45,
+        "humidity": 87.0,
+        "conductivity": 15.8,
+    },
+    "HYPERGLYCEMIA_STRESS": {
+        "ph": 7.68,
+        "ros": 265.0,
+        "glucose": 18.4,
+        "temp": 37.65,
+        "humidity": 78.0,
+        "conductivity": 11.4,
+    },
+    "PATCH_THERAPY_RESPONSE": {
+        "ph": 7.05,
+        "ros": 95.0,
+        "glucose": 7.2,
+        "temp": 36.85,
+        "humidity": 68.0,
+        "conductivity": 7.1,
+    },
+}
+
+
+@dataclass(slots=True)
+class _StreamEntry:
+    device_uid: str
+    scenario: str
+    interval_seconds: float
+    task: asyncio.Task[None]
+
+
+class SimulatorAdapter:
+    """Generates Schematic V1.0 20B Hex CRC-16 frames and manages background 3s streaming."""
+
+    def __init__(self, pipeline: TelemetryPipeline) -> None:
+        self._pipeline = pipeline
+        self._streams: dict[str, _StreamEntry] = {}
+        self._rng = random.Random(2026)
+
+    async def _resolve_device_uid(
+        self,
+        session: AsyncSession,
+        device_uid: str | None,
+        wound_id: int | None,
+    ) -> tuple[str, int]:
+        """Resolve `(device_uid, active_session_id)` by device_uid, wound_id, or first ACTIVE."""
+        if device_uid:
+            device = await session.scalar(select(Device).where(Device.device_uid == device_uid))
+            if device is None:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail=f"Device '{device_uid}' not found",
+                )
+            active = await session.scalar(
+                select(MonitoringSession)
+                .where(
+                    MonitoringSession.device_id == device.id,
+                    MonitoringSession.status == "ACTIVE",
+                )
+                .limit(1)
+            )
+            if active is None:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail=f"Device '{device_uid}' has no ACTIVE session",
+                )
+            return device.device_uid, active.id
+
+        stmt = select(MonitoringSession).where(MonitoringSession.status == "ACTIVE")
+        if wound_id is not None:
+            stmt = stmt.where(MonitoringSession.wound_id == wound_id)
+        active = await session.scalar(stmt.order_by(MonitoringSession.id).limit(1))
+        if active is None:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="No ACTIVE monitoring session available for simulator injection",
+            )
+        device = await session.scalar(select(Device).where(Device.id == active.device_id))
+        if device is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Device not found")
+        return device.device_uid, active.id
+
+    async def _next_seq_no(self, session: AsyncSession, session_id: int) -> int:
+        last_seq = await session.scalar(
+            select(SensorReading.seq_no)
+            .where(SensorReading.session_id == session_id)
+            .order_by(desc(SensorReading.seq_no))
+            .limit(1)
+        )
+        return (int(last_seq) + 1) & 0xFFFF if last_seq is not None else 1
+
+    async def inject_once(
+        self,
+        session: AsyncSession,
+        req: SimulatorInjectRequest,
+        *,
+        add_jitter: bool = True,
+    ) -> TelemetryIngestResponse:
+        """Encode a simulated 20B Hex frame and feed it through TelemetryPipeline."""
+        device_uid, active_session_id = await self._resolve_device_uid(
+            session, req.device_uid, req.wound_id
+        )
+        seq_no = await self._next_seq_no(session, active_session_id)
+
+        canonical = SCENARIO_ALIASES.get(req.scenario, "NORMAL_HEALING")
+        profile = dict(SCENARIO_PROFILES[canonical])
+        if add_jitter and not req.custom_metrics:
+            profile["ph"] += self._rng.uniform(-0.06, 0.06)
+            profile["ros"] = max(5.0, profile["ros"] + self._rng.uniform(-12.0, 12.0))
+            profile["glucose"] = max(2.0, profile["glucose"] + self._rng.uniform(-0.25, 0.25))
+            profile["temp"] += self._rng.uniform(-0.08, 0.08)
+            profile["conductivity"] = max(
+                0.8, profile["conductivity"] + self._rng.uniform(-0.2, 0.2)
+            )
+
+        if req.custom_metrics:
+            for key in ("ph", "ros", "glucose", "temp", "humidity", "conductivity"):
+                if key in req.custom_metrics:
+                    profile[key] = float(req.custom_metrics[key])
+
+        raw_ph, raw_glu, raw_ros, raw_ide = physical_to_raw_signals(
+            ph_value=profile["ph"],
+            ros_umol=profile["ros"],
+            glucose_mmol=profile["glucose"],
+            conductivity_ms=profile["conductivity"],
+            humidity_pct=profile["humidity"],
+        )
+
+        battery_pct = 89
+        battery_mv = 4040
+        mux_health = {"glucose": "OK", "ros": "OK", "ph": "OK", "ide": "OK"}
+
+        if req.inject_suspect:
+            battery_pct = 11
+            battery_mv = 3390
+            mux_health["ros"] = "HIGH_Z"
+
+        if req.inject_invalid:
+            mux_health["ph"] = "OPEN"
+            raw_ide = 62000.0
+
+        raw_hex = encode_hex20_frame(
+            seq_no=seq_no,
+            raw_ph_ocp_mv=raw_ph,
+            raw_glucose_na=raw_glu,
+            raw_ros_dpv_na=raw_ros,
+            raw_ide_impedance_ohm=raw_ide,
+            temp_c=profile["temp"],
+            battery_pct=battery_pct,
+            battery_mv=battery_mv,
+            charging_state="DISCHARGING",
+            mux_channel_health=mux_health,
+            corrupt_crc=req.inject_bad_crc,
+        )
+
+        envelope = RawTelemetryEnvelope(
+            device_uid=device_uid,
+            data_source=DataSource.SIMULATOR,
+            payload_format="hex20",
+            raw_hex=raw_hex,
+            received_at=now_mysql_naive(),
+        )
+        return await self._pipeline.ingest(session, envelope)
+
+    async def start_stream(
+        self,
+        db: DatabaseManager,
+        session: AsyncSession,
+        *,
+        device_uid: str | None,
+        wound_id: int | None,
+        scenario: str,
+        interval_seconds: float = 3.0,
+    ) -> SimulatorStreamStatusResponse:
+        """Start (or restart) a background streaming loop for a target device."""
+        resolved_uid, _ = await self._resolve_device_uid(session, device_uid, wound_id)
+        await self.stop_stream(resolved_uid)
+
+        canonical = SCENARIO_ALIASES.get(scenario, "NORMAL_HEALING")
+
+        async def _loop() -> None:
+            logger.info(
+                "simulator_stream_started",
+                device_uid=resolved_uid,
+                scenario=canonical,
+                interval_seconds=interval_seconds,
+            )
+            try:
+                while True:
+                    async with db.sessionmaker() as loop_session:
+                        try:
+                            await self.inject_once(
+                                loop_session,
+                                SimulatorInjectRequest(
+                                    device_uid=resolved_uid,
+                                    scenario=canonical,  # type: ignore[arg-type]
+                                ),
+                                add_jitter=True,
+                            )
+                        except Exception as exc:
+                            logger.warning(
+                                "simulator_stream_tick_failed",
+                                device_uid=resolved_uid,
+                                error=str(exc),
+                            )
+                    await asyncio.sleep(interval_seconds)
+            except asyncio.CancelledError:
+                logger.info("simulator_stream_cancelled", device_uid=resolved_uid)
+                raise
+
+        task = asyncio.create_task(_loop(), name=f"sim-stream-{resolved_uid}")
+        self._streams[resolved_uid] = _StreamEntry(
+            device_uid=resolved_uid,
+            scenario=canonical,
+            interval_seconds=interval_seconds,
+            task=task,
+        )
+        return self.status()
+
+    async def stop_stream(self, device_uid: str | None = None) -> SimulatorStreamStatusResponse:
+        """Stop a specific device's stream or all active simulator streams."""
+        targets = (
+            [device_uid]
+            if device_uid and device_uid in self._streams
+            else ([] if device_uid else list(self._streams.keys()))
+        )
+        for uid in targets:
+            entry = self._streams.pop(uid, None)
+            if entry is not None:
+                entry.task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await entry.task
+        return self.status()
+
+    async def shutdown_all(self) -> None:
+        """Gracefully cancel all background simulator streams during lifespan shutdown."""
+        await self.stop_stream(None)
+
+    def status(self) -> SimulatorStreamStatusResponse:
+        """Return active simulator stream snapshot."""
+        active_uids = list(self._streams.keys())
+        first = next(iter(self._streams.values()), None)
+        return SimulatorStreamStatusResponse(
+            running=bool(active_uids),
+            active_devices=active_uids,
+            scenario=first.scenario if first else None,
+            interval_seconds=first.interval_seconds if first else 3.0,
+        )
