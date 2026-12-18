@@ -40,6 +40,8 @@ from app.schemas.clinical import (
     WoundMeasurementResponse,
     WoundSummaryResponse,
 )
+from app.schemas.telemetry import normalize_to_naive_utc
+from app.services.telemetry.consumers.analytics import resolve_wound_current_stage
 
 logger = get_logger(__name__)
 
@@ -386,10 +388,11 @@ async def create_wound_measurement(
     current_user: TokenPayload,
     req: WoundMeasurementCreateRequest,
 ) -> WoundMeasurementResponse:
-    """Record a clinician wound measurement and update current wound stage."""
+    """Record a clinician wound measurement and resolve authoritative wound stage."""
+    measured_at = normalize_to_naive_utc(req.measured_at) or now_mysql_naive()
     measurement = WoundMeasurement(
         wound_id=wound.id,
-        measured_at=req.measured_at or now_mysql_naive(),
+        measured_at=measured_at,
         area_cm2=req.area_cm2,
         depth_mm=req.depth_mm,
         exudate_level=req.exudate_level,
@@ -399,8 +402,9 @@ async def create_wound_measurement(
         recorded_by_user_id=current_user.user_id,
         notes=req.notes,
     )
-    wound.current_stage = req.stage_label
     session.add(measurement)
+    await session.flush()
+    await resolve_wound_current_stage(session, wound)
     await session.commit()
     await session.refresh(measurement)
     logger.info(

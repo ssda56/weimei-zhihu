@@ -1,10 +1,11 @@
-"""Immutable persistence for `t_sensor_reading` and live `t_device` hardware state update."""
+"""Immutable `t_sensor_reading` persistence and monotonic `t_device` hardware snapshot update."""
 
 import json
 
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.models import Device, SensorReading
+from app.models import Device, MonitoringSession, SensorReading
 from app.services.telemetry.schemas import NormalizedReading, ParsedFrame
 
 
@@ -16,7 +17,26 @@ async def persist_reading(
     *,
     update_device_state: bool = True,
 ) -> SensorReading:
-    """Immutably insert a new `SensorReading` row and optionally refresh live `t_device` state."""
+    """Immutably insert a new `SensorReading` row and monotonically refresh `t_device` snapshot.
+
+    `Device.last_seen_at` represents the latest persisted observation capture time for this device,
+    coupled with its battery and MUX health snapshot; older/out-of-order frames never regress it.
+    """
+    should_update_device = False
+    if update_device_state:
+        latest_device_recorded_at = await session.scalar(
+            select(func.max(SensorReading.recorded_at))
+            .join(MonitoringSession, SensorReading.session_id == MonitoringSession.id)
+            .where(MonitoringSession.device_id == device.id)
+        )
+        not_older_than_device = (
+            device.last_seen_at is None or normalized.recorded_at >= device.last_seen_at
+        )
+        not_older_than_readings = (
+            latest_device_recorded_at is None or normalized.recorded_at >= latest_device_recorded_at
+        )
+        should_update_device = not_older_than_device and not_older_than_readings
+
     metric_quality_payload = {k: v.value for k, v in normalized.metric_quality.items()}
     reading = SensorReading(
         session_id=normalized.session_id,
@@ -41,7 +61,7 @@ async def persist_reading(
     )
     session.add(reading)
 
-    if update_device_state:
+    if should_update_device:
         device.battery_pct = frame.battery_pct
         device.battery_mv = frame.battery_mv
         device.charging_state = frame.charging_state
