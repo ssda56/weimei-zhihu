@@ -476,7 +476,7 @@ export function DigitalTwinPage() {
         <SignalChainView readings={readings} device={device} />
       ) : null}
 
-      {subView === "simulator" ? <HardwareSimulatorView /> : null}
+      {subView === "simulator" ? <HardwareSimulatorView key={selectedWoundId} /> : null}
     </div>
   );
 }

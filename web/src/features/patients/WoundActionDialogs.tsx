@@ -7,6 +7,7 @@ import {
   type WoundStage,
 } from "@/api/types";
 import { Button, Dialog } from "@/components/ui/Primitives";
+import { formatDateOnly } from "@/lib/formatters";
 import { useAuthStore } from "@/stores/authStore";
 import { useTelemetryStore } from "@/stores/telemetryStore";
 import { useClinicalSave } from "./useClinicalSave";
@@ -311,60 +312,99 @@ export function ReplacePatchDialog({
   onClose: () => void;
   woundId: number;
 }) {
-  const user = useAuthStore((s) => s.user);
-  const replacePatchSession = useTelemetryStore((s) => s.replacePatchSession);
+  const patches = useTelemetryStore((s) => s.patches);
+  const session = useTelemetryStore((s) =>
+    s.sessions.find((item) => item.woundId === woundId && item.status === "ACTIVE"),
+  );
+  const replace = useTelemetryStore((s) => s.replacePatchSession);
+  const refreshEvents = useTelemetryStore((s) => s.refreshPatchEvents);
+  const { saving, error, setError, save } = useClinicalSave(
+    "未能确认贴片更换结果，请检查网络连接并核对库存及当前贴片后重试。",
+  );
+  const [patchId, setPatchId] = useState<number | null>(null);
+  const [detail, setDetail] = useState("");
+  const available = patches.filter((p) => p.status === "UNUSED");
+  const selected = available.find((p) => p.id === patchId);
+  const changed = session && session.patchId === patchId;
 
-  const [patchSn, setPatchSn] = useState(`PATCH-2612-${Math.floor(100 + Math.random() * 899)}`);
-  const [batchNo, setBatchNo] = useState("ISO13485-B2612D");
-
-  const handleSubmit = (e: FormEvent) => {
-    e.preventDefault();
-    replacePatchSession(
-      woundId,
-      patchSn.trim(),
-      batchNo.trim(),
-      user?.fullName ?? "林舒言 副主任医师",
-    );
+  const close = () => {
+    if (saving) return;
+    setPatchId(null);
+    setDetail("");
+    setError("");
     onClose();
+  };
+
+  const handleSubmit = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!session || saving) return;
+    if (changed) {
+      if (await save(() => refreshEvents(woundId, session.id))) close();
+    } else if (selected && await save(() => replace(woundId, selected.id, detail.trim()))) {
+      close();
+    }
   };
 
   return (
     <Dialog
       open={open}
-      onClose={onClose}
-      title="更换智能贴片 · 原子开启新监测会话"
-      description="遵循单一活跃会话不变量：自动关闭旧会话、标记旧贴片为 REPLACED、启用新贴片并写入 PATCH_CHANGE 事件"
+      onClose={close}
+      title="更换智能贴片"
+      description="请核对实物序列号和批次。确认后将结束原监测会话，启用所选贴片并记录更换事件。"
     >
       <form onSubmit={handleSubmit} className="space-y-3.5 text-xs">
-        <div className="space-y-1">
-          <label className="font-medium text-ink-primary">新贴片序列号 (patch_sn)</label>
-          <input
-            type="text"
-            required
-            value={patchSn}
-            onChange={(e) => setPatchSn(e.target.value)}
-            className="w-full px-3 py-2 rounded-xl bg-subtle border border-hairline font-mono"
-          />
-        </div>
-        <div className="space-y-1">
-          <label className="font-medium text-ink-primary">ISO13485 追溯批次 (batch_no)</label>
-          <input
-            type="text"
-            required
-            value={batchNo}
-            onChange={(e) => setBatchNo(e.target.value)}
-            className="w-full px-3 py-2 rounded-xl bg-subtle border border-hairline font-mono"
-          />
-        </div>
-        <div className="rounded-xl bg-brand-soft/60 border border-brand/20 p-3 text-[11px] text-ink-secondary">
-          新贴片规格：4.0% 接枝率 LACS 动态共价水凝胶 · 150 μg/mL ZFMs 纳米酶 · 参考佩戴上限 72h。
-        </div>
+        {changed ? (
+          <p role={error ? "alert" : "status"}>
+            贴片已更换。{error ? "护理记录加载失败，请重新加载，无需再次更换。" : "正在同步护理记录…"}
+          </p>
+        ) : !session ? (
+          <p role="alert">当前创面没有进行中的监测会话，无法更换贴片。</p>
+        ) : !available.length ? (
+          <p role="alert">当前库存无未拆封可用贴片，请先完成耗材入库登记后再更换。</p>
+        ) : (
+          <>
+            <fieldset disabled={saving} className="space-y-2">
+              <legend className="font-semibold text-ink-primary">选择未使用的贴片</legend>
+              {available.map((patch) => (
+                <label
+                  key={patch.id}
+                  className="flex gap-2 rounded-xl border border-hairline p-3 cursor-pointer has-[:checked]:border-brand has-[:checked]:bg-brand-soft"
+                >
+                  <input
+                    type="radio"
+                    name="patch"
+                    required
+                    value={patch.id}
+                    checked={patchId === patch.id}
+                    onChange={() => { setPatchId(patch.id); setError(""); }}
+                  />
+                  <span className="space-y-1 tabular-nums">
+                    <strong className="block">{patch.patchSn} · 批次 {patch.batchNo}</strong>
+                    <span className="block">{patch.lacsGraftingPct}% LACS / {patch.zfmsLoadingUgMl} μg/mL ZFMs</span>
+                    <span className="block">有效期至 {patch.expiresAt ? formatDateOnly(patch.expiresAt) : "未登记"}</span>
+                  </span>
+                </label>
+              ))}
+            </fieldset>
+            <label className="block space-y-1">
+              <span>更换说明（选填）</span>
+              <textarea
+                rows={2}
+                value={detail}
+                disabled={saving}
+                onChange={(e) => setDetail(e.target.value)}
+                className="w-full px-3 py-2 rounded-xl bg-subtle border border-hairline"
+              />
+            </label>
+            {error && <p role="alert" className="text-red-700">{error}</p>}
+          </>
+        )}
         <div className="flex justify-end gap-2 pt-2">
-          <Button type="button" variant="outline" size="sm" onClick={onClose}>
-            取消
+          <Button type="button" variant="outline" size="sm" disabled={saving} onClick={close}>
+            {changed ? "关闭" : "取消"}
           </Button>
-          <Button type="submit" size="sm">
-            确认更换并开启新会话
+          <Button type="submit" size="sm" disabled={saving || !session || (!selected && !changed)}>
+            {saving ? "正在保存…" : changed ? "重新加载护理记录" : "确认更换并开启新会话"}
           </Button>
         </div>
       </form>

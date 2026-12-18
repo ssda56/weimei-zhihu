@@ -10,6 +10,7 @@ import {
   createMeasurementApi,
   createMonitoringSessionApi,
   fetchBootstrapData,
+  fetchCareEventsApi,
   injectSimulatorApi,
   toggleSimulatorStreamApi,
   triggerSosApi,
@@ -50,7 +51,7 @@ import type {
   WoundMeasurement,
   WoundRecord,
 } from "@/api/types";
-import type { UserRole } from "@/stores/authStore";
+import { useAuthStore, type UserRole } from "@/stores/authStore";
 
 const SCENARIO_PRESETS: Record<
   SimulatorScenario,
@@ -115,10 +116,22 @@ export interface InjectReadingInput {
   scenarioLabel?: string;
 }
 
+interface InjectionResult {
+  accepted: boolean;
+  reason: string;
+  hexEntry?: HexFrameLogEntry;
+}
+
 interface TelemetryState {
   wsConnected: boolean;
   hydrated: boolean;
+  hydrating: boolean;
+  hydrateError: string | null;
+  resetClinicalData: () => void;
   autoStreamEnabled: boolean;
+  streamDevices: string[];
+  streamBusy: boolean;
+  pendingAlerts: Record<number, "ACKNOWLEDGED" | "RESOLVED">;
   patients: PatientRecord[];
   wounds: WoundRecord[];
   devices: DeviceRecord[];
@@ -141,25 +154,16 @@ interface TelemetryState {
   disconnectWebSocket: () => void;
 
   // Actions
-  setAutoStreamEnabled: (enabled: boolean) => void;
+  setAutoStreamEnabled: (enabled: boolean) => Promise<void>;
   tickLiveTelemetry: () => void;
-  injectSimulatedReading: (input: InjectReadingInput) => {
-    accepted: boolean;
-    reason: string;
-    hexEntry: HexFrameLogEntry;
-  };
-  injectScenario: (woundId: number, scenario: SimulatorScenario) => {
-    accepted: boolean;
-    reason: string;
-    hexEntry: HexFrameLogEntry;
-  };
-  acknowledgeAlert: (alertId: number, operatorUserId: number, operatorName: string) => void;
-  resolveAlert: (alertId: number) => void;
+  injectSimulatedReading: (input: InjectReadingInput) => Promise<InjectionResult>;
+  injectScenario: (woundId: number, scenario: SimulatorScenario) => Promise<InjectionResult>;
+  acknowledgeAlert: (alertId: number) => Promise<void>;
+  resolveAlert: (alertId: number) => Promise<void>;
   submitPatientSos: (params: {
     woundId: number;
     symptomTags: string[];
     note?: string;
-    simulateFailure?: boolean;
   }) => Promise<AlertRecord>;
   addWoundMeasurement: (
     woundId: number,
@@ -175,53 +179,112 @@ interface TelemetryState {
       operatorRole: UserRole;
     },
   ) => Promise<void>;
-  replacePatchSession: (
-    woundId: number,
-    patchSn: string,
-    batchNo: string,
-    operatorName: string,
-  ) => void;
+  replacePatchSession: (woundId: number, patchId: number, detail?: string) => Promise<void>;
+  refreshPatchEvents: (woundId: number, sessionId: number) => Promise<void>;
   addAiReport: (woundId: number, report: AiReport) => void;
   addKnowledgeDoc: (doc: KnowledgeDocument) => void;
 }
 
-const seed = generateInitialSeries();
-const initialAiReports = generateInitialAiReports(seed.readingsByWound, seed.kineticsByWound);
+function initialClinicalData() {
+  const seed = USE_MOCK_DATA ? generateInitialSeries() : null;
+  return {
+    hydrated: USE_MOCK_DATA,
+    hydrating: false,
+    hydrateError: null,
+    autoStreamEnabled: USE_MOCK_DATA,
+    streamDevices: [],
+    streamBusy: false,
+    pendingAlerts: {},
+    patients: USE_MOCK_DATA ? INITIAL_PATIENTS : [],
+    wounds: USE_MOCK_DATA ? INITIAL_WOUNDS : [],
+    devices: USE_MOCK_DATA ? INITIAL_DEVICES : [],
+    patches: USE_MOCK_DATA ? INITIAL_PATCHES : [],
+    sessions: USE_MOCK_DATA ? INITIAL_SESSIONS : [],
+    readingsByWound: seed?.readingsByWound ?? {},
+    kineticsByWound: seed?.kineticsByWound ?? {},
+    measurementsByWound: USE_MOCK_DATA ? INITIAL_MEASUREMENTS : {},
+    careEventsByWound: USE_MOCK_DATA ? INITIAL_CARE_EVENTS : {},
+    aiReportsByWound: seed ? generateInitialAiReports(seed.readingsByWound, seed.kineticsByWound) : {},
+    alerts: USE_MOCK_DATA ? INITIAL_ALERTS : [],
+    knowledgeDocs: USE_MOCK_DATA ? INITIAL_KNOWLEDGE_DOCS : [],
+    hexLogs: seed?.hexLogs ?? [],
+    liveTick: 0,
+  };
+}
 
+// A superseded load must never restore a previous account's data or error.
+let loadVersion = 0;
 let nextReadingId = 9000;
 let nextKineticsId = 19000;
 let nextAlertId = 1200;
 let nextCareEventId = 2000;
 let nextMeasurementId = 1500;
-let nextSessionId = 600;
-let nextPatchId = 500;
 
 let activeWs: WebSocket | null = null;
 let wsPingTimer: number | null = null;
 
+// HTTP and WebSocket may deliver the same persisted observation in either order.
+function appendReading(
+  state: TelemetryState,
+  wid: number,
+  mapped: ReturnType<typeof mapReading>,
+  deviceUid: string,
+): Partial<TelemetryState> {
+  if (!state.wounds.some((w) => w.id === wid) || !mapped.reading.id) return state;
+  const prevList = state.readingsByWound[wid] ?? [];
+  if (prevList.some((r) => r.id === mapped.reading.id)) return state;
+  const prevKin = state.kineticsByWound[wid] ?? [];
+  const nextKinList = mapped.kinetics ? [...prevKin.slice(-119), mapped.kinetics] : prevKin;
+  const hexEntry: HexFrameLogEntry | null = mapped.reading.rawHexFrame
+    ? {
+        id: `hex-${mapped.reading.id}`,
+        timestamp: mapped.reading.recordedAt,
+        deviceUid,
+        seqNo: mapped.reading.seqNo,
+        hexFrame: mapped.reading.rawHexFrame,
+        crcValid: true,
+        dedupStatus: "ACCEPTED",
+        qualityStatus: mapped.reading.qualityStatus,
+        summary: `pH ${mapped.reading.phValue?.toFixed(2) ?? "--"} | ROS ${mapped.reading.rosUmol?.toFixed(1) ?? "--"}`,
+      }
+    : null;
+  return {
+    readingsByWound: {
+      ...state.readingsByWound,
+      [wid]: [...prevList.slice(-119), mapped.reading],
+    },
+    kineticsByWound: {
+      ...state.kineticsByWound,
+      [wid]: nextKinList,
+    },
+    wounds: mapped.kinetics
+      ? state.wounds.map((w) =>
+          w.id === wid ? { ...w, currentStage: mapped.kinetics!.woundStage } : w,
+        )
+      : state.wounds,
+    hexLogs: hexEntry ? [hexEntry, ...state.hexLogs].slice(0, 40) : state.hexLogs,
+    liveTick: state.liveTick + 1,
+  };
+}
+
 export const useTelemetryStore = create<TelemetryState>((set, get) => ({
   wsConnected: USE_MOCK_DATA,
-  hydrated: USE_MOCK_DATA,
-  autoStreamEnabled: USE_MOCK_DATA,
-  patients: INITIAL_PATIENTS,
-  wounds: INITIAL_WOUNDS,
-  devices: INITIAL_DEVICES,
-  patches: INITIAL_PATCHES,
-  sessions: INITIAL_SESSIONS,
-  readingsByWound: seed.readingsByWound,
-  kineticsByWound: seed.kineticsByWound,
-  measurementsByWound: INITIAL_MEASUREMENTS,
-  careEventsByWound: INITIAL_CARE_EVENTS,
-  aiReportsByWound: initialAiReports,
-  alerts: INITIAL_ALERTS,
-  knowledgeDocs: INITIAL_KNOWLEDGE_DOCS,
-  hexLogs: seed.hexLogs,
-  liveTick: 0,
+  ...initialClinicalData(),
+
+  resetClinicalData: () => {
+    loadVersion++;
+    get().disconnectWebSocket();
+    set(initialClinicalData());
+    useUiStore.setState({ selectedWoundId: USE_MOCK_DATA ? 201 : 0, alertSheetOpen: false });
+  },
 
   hydrateFromBackend: async (token, role) => {
     if (USE_MOCK_DATA) return;
+    const version = ++loadVersion;
+    set({ hydrating: true, hydrated: false, hydrateError: null });
     try {
       const bundle = await fetchBootstrapData(token, role);
+      if (version !== loadVersion) return;
       const hexLogs: HexFrameLogEntry[] = [];
       for (const w of bundle.wounds) {
         const list = bundle.readingsByWound[w.id] ?? [];
@@ -232,13 +295,12 @@ export const useTelemetryStore = create<TelemetryState>((set, get) => ({
           hexLogs.push({
             id: `hex-db-${r.id}`,
             timestamp: r.recordedAt,
-            deviceUid: device?.deviceUid ?? `DEV-${session?.deviceId ?? w.id}`,
+            deviceUid: device?.deviceUid ?? "设备编号未提供",
             seqNo: r.seqNo,
             hexFrame: r.rawHexFrame,
             crcValid: true,
             dedupStatus: "ACCEPTED",
             qualityStatus: r.qualityStatus,
-            latencyMs: 14,
             summary: `pH ${r.phValue?.toFixed(2) ?? "--"} | ROS ${r.rosUmol?.toFixed(1) ?? "--"}`,
           });
         }
@@ -248,6 +310,7 @@ export const useTelemetryStore = create<TelemetryState>((set, get) => ({
         ...bundle,
         hexLogs: hexLogs.slice(0, 40),
         hydrated: true,
+        hydrating: false,
         liveTick: get().liveTick + 1,
       });
       if (bundle.wounds.length > 0) {
@@ -257,7 +320,11 @@ export const useTelemetryStore = create<TelemetryState>((set, get) => ({
         }
       }
     } catch {
-      // Keep current store state if network is momentarily unavailable
+      if (version !== loadVersion) return;
+      set({
+        ...initialClinicalData(),
+        hydrateError: "临床监测数据加载失败，请检查网络连接后重试。",
+      });
     }
   },
 
@@ -270,20 +337,25 @@ export const useTelemetryStore = create<TelemetryState>((set, get) => ({
       const ws = new WebSocket(url);
       activeWs = ws;
       ws.onopen = () => {
+        if (activeWs !== ws) return;
         set({ wsConnected: true });
         wsPingTimer = window.setInterval(() => {
           if (ws.readyState === WebSocket.OPEN) ws.send("ping");
         }, 25000);
       };
       ws.onclose = () => {
+        if (activeWs !== ws) return;
         set({ wsConnected: false });
         if (wsPingTimer !== null) {
           window.clearInterval(wsPingTimer);
           wsPingTimer = null;
         }
       };
-      ws.onerror = () => set({ wsConnected: false });
+      ws.onerror = () => {
+        if (activeWs === ws) set({ wsConnected: false });
+      };
       ws.onmessage = (evt) => {
+        if (activeWs !== ws || !get().hydrated) return;
         try {
           const msg = JSON.parse(String(evt.data)) as {
             event?: string;
@@ -296,43 +368,8 @@ export const useTelemetryStore = create<TelemetryState>((set, get) => ({
             const wid = Number(msg.wound_id);
             const rawReading = (msg.data.reading as Record<string, unknown> | undefined) ?? msg.data;
             const mapped = mapReading({ ...rawReading, kinetics: msg.data.kinetics ?? rawReading.kinetics });
-            set((state) => {
-              const prevList = state.readingsByWound[wid] ?? [];
-              if (prevList.some((r) => r.id === mapped.reading.id)) return state;
-              const prevKin = state.kineticsByWound[wid] ?? [];
-              const nextKinList = mapped.kinetics ? [...prevKin.slice(-119), mapped.kinetics] : prevKin;
-              const hexEntry: HexFrameLogEntry | null = mapped.reading.rawHexFrame
-                ? {
-                    id: `hex-ws-${mapped.reading.id}`,
-                    timestamp: mapped.reading.recordedAt,
-                    deviceUid: String(msg.data?.device_uid ?? `DEV-${wid}`),
-                    seqNo: mapped.reading.seqNo,
-                    hexFrame: mapped.reading.rawHexFrame,
-                    crcValid: true,
-                    dedupStatus: "ACCEPTED",
-                    qualityStatus: mapped.reading.qualityStatus,
-                    latencyMs: 12,
-                    summary: `pH ${mapped.reading.phValue?.toFixed(2) ?? "--"} | ROS ${mapped.reading.rosUmol?.toFixed(1) ?? "--"}`,
-                  }
-                : null;
-              return {
-                readingsByWound: {
-                  ...state.readingsByWound,
-                  [wid]: [...prevList.slice(-119), mapped.reading],
-                },
-                kineticsByWound: {
-                  ...state.kineticsByWound,
-                  [wid]: nextKinList,
-                },
-                wounds: mapped.kinetics
-                  ? state.wounds.map((w) =>
-                      w.id === wid ? { ...w, currentStage: mapped.kinetics!.woundStage } : w,
-                    )
-                  : state.wounds,
-                hexLogs: hexEntry ? [hexEntry, ...state.hexLogs].slice(0, 40) : state.hexLogs,
-                liveTick: state.liveTick + 1,
-              };
-            });
+            const deviceUid = String(msg.data.device_uid ?? "设备编号未提供");
+            set((state) => appendReading(state, wid, mapped, deviceUid));
           } else if (msg.event === "alert" || msg.event === "sos") {
             const alert = mapAlert(msg.data);
             set((state) => ({
@@ -341,8 +378,13 @@ export const useTelemetryStore = create<TelemetryState>((set, get) => ({
             }));
           } else if (msg.event === "alert_updated") {
             const updated = mapAlert(msg.data);
+            // The broker can echo our own update before the PATCH response arrives.
+            if (get().pendingAlerts[updated.id] === updated.status) return;
             set((state) => ({
-              alerts: state.alerts.map((a) => (a.id === updated.id ? updated : a)),
+              alerts: state.alerts.map((a) =>
+                a.id === updated.id && a.woundId === updated.woundId && a.status !== "RESOLVED"
+                  ? updated : a,
+              ),
               liveTick: state.liveTick + 1,
             }));
           }
@@ -367,15 +409,28 @@ export const useTelemetryStore = create<TelemetryState>((set, get) => ({
     set({ wsConnected: false });
   },
 
-  setAutoStreamEnabled: (enabled) => {
-    set({ autoStreamEnabled: enabled });
-    if (!USE_MOCK_DATA) {
-      const wid = useUiStore.getState().selectedWoundId;
-      void toggleSimulatorStreamApi(enabled ? "start" : "stop", wid).catch(() => {});
+  setAutoStreamEnabled: async (enabled) => {
+    if (USE_MOCK_DATA) {
+      set({ autoStreamEnabled: enabled });
+      return;
+    }
+    const state = get();
+    const woundId = useUiStore.getState().selectedWoundId;
+    const session = state.sessions.find((s) => s.woundId === woundId && s.status === "ACTIVE");
+    const device = state.devices.find((d) => d.id === session?.deviceId);
+    if (state.streamBusy || !device?.deviceUid) throw new Error("无法切换当前设备的推送状态");
+    const version = loadVersion;
+    set({ streamBusy: true });
+    try {
+      const streamDevices = await toggleSimulatorStreamApi(enabled ? "start" : "stop", woundId, device.deviceUid);
+      if (version === loadVersion) set({ streamDevices, autoStreamEnabled: streamDevices.length > 0 });
+    } finally {
+      if (version === loadVersion) set({ streamBusy: false });
     }
   },
 
   tickLiveTelemetry: () => {
+    if (!USE_MOCK_DATA) return;
     const state = get();
     const nextReadings = { ...state.readingsByWound };
     const nextKinetics = { ...state.kineticsByWound };
@@ -503,15 +558,31 @@ export const useTelemetryStore = create<TelemetryState>((set, get) => ({
     });
   },
 
-  injectSimulatedReading: (input) => {
+  injectSimulatedReading: async (input) => {
     const state = get();
-    const wound = state.wounds.find((w) => w.id === input.woundId) ?? state.wounds[0];
+    const wound = state.wounds.find((w) => w.id === input.woundId);
+    if (!wound) throw new Error("请选择创面");
     const patient = state.patients.find((p) => p.id === wound.patientId);
-    const session = state.sessions.find(
-      (s) => s.woundId === wound.id && s.status === "ACTIVE",
-    );
-    const device =
-      state.devices.find((d) => d.id === session?.deviceId) ?? state.devices[0];
+    const session = state.sessions.find((s) => s.woundId === wound.id && s.status === "ACTIVE");
+    const device = state.devices.find((d) => d.id === session?.deviceId);
+    if (!session || !device) throw new Error("当前创面没有可用的监测设备");
+    if (!USE_MOCK_DATA) {
+      const { ph, ros, glucose, temp, humidity, conductivity } = input;
+      const result = await injectSimulatorApi({
+        woundId: wound.id,
+        customMetrics: { ph, ros, glucose, temp, humidity, conductivity },
+        injectSuspect: input.faultSuspect,
+        injectBadCrc: input.faultCrcFail,
+      });
+      if (result.deduplicated) return { accepted: false, reason: "重复数据，未新增记录。" };
+      const { reading, kinetics } = result;
+      if (!result.accepted || !reading?.id || reading.sessionId !== session.id) {
+        throw new Error("无法确认仿真数据");
+      }
+      set((current) => appendReading(current, wound.id, { reading, kinetics }, device.deviceUid));
+      return { accepted: true, reason: "仿真数据已由服务器接收。" };
+    }
+
     const list = state.readingsByWound[wound.id] ?? [];
     const seqNo = (list[list.length - 1]?.seqNo ?? 200) + 1;
     const nowIso = new Date().toISOString();
@@ -669,23 +740,6 @@ export const useTelemetryStore = create<TelemetryState>((set, get) => ({
       liveTick: state.liveTick + 1,
     });
 
-    if (!USE_MOCK_DATA) {
-      void injectSimulatorApi({
-        woundId: wound.id,
-        deviceUid: device.deviceUid,
-        customMetrics: {
-          ph: input.ph,
-          ros: input.ros,
-          glucose: input.glucose,
-          temp: input.temp,
-          humidity: input.humidity,
-          conductivity: input.conductivity,
-        },
-        injectSuspect: input.faultSuspect,
-        injectBadCrc: input.faultCrcFail,
-      }).catch(() => {});
-    }
-
     return {
       accepted: true,
       reason: `帧 #${seqNo} CRC-16 通过，已入库并完成 Kalman + LACS/ZFMs 推演`,
@@ -707,63 +761,15 @@ export const useTelemetryStore = create<TelemetryState>((set, get) => ({
     });
   },
 
-  acknowledgeAlert: (alertId, operatorUserId, operatorName) => {
-    const nowIso = new Date().toISOString();
-    set((state) => ({
-      alerts: state.alerts.map((a) =>
-        a.id === alertId
-          ? {
-              ...a,
-              status: "ACKNOWLEDGED",
-              acknowledgedByUserId: operatorUserId,
-              acknowledgedByName: operatorName,
-              acknowledgedAt: nowIso,
-            }
-          : a,
-      ),
-    }));
-    if (!USE_MOCK_DATA) {
-      void updateAlertStatusApi(alertId, "ACKNOWLEDGED")
-        .then((updated) =>
-          set((state) => ({
-            alerts: state.alerts.map((a) => (a.id === updated.id ? updated : a)),
-          })),
-        )
-        .catch(() => {});
-    }
-  },
+  acknowledgeAlert: (alertId) => changeAlertStatus(alertId, "ACKNOWLEDGED"),
+  resolveAlert: (alertId) => changeAlertStatus(alertId, "RESOLVED"),
 
-  resolveAlert: (alertId) => {
-    const nowIso = new Date().toISOString();
-    set((state) => ({
-      alerts: state.alerts.map((a) =>
-        a.id === alertId
-          ? {
-              ...a,
-              status: "RESOLVED",
-              resolvedAt: nowIso,
-            }
-          : a,
-      ),
-    }));
-    if (!USE_MOCK_DATA) {
-      void updateAlertStatusApi(alertId, "RESOLVED")
-        .then((updated) =>
-          set((state) => ({
-            alerts: state.alerts.map((a) => (a.id === updated.id ? updated : a)),
-          })),
-        )
-        .catch(() => {});
-    }
-  },
-
-  submitPatientSos: async ({ woundId, symptomTags, note, simulateFailure }) => {
-    if (simulateFailure) {
-      await new Promise((r) => setTimeout(r, 450));
-      throw new Error("网络连接中断，未能将 SOS 求助送达值班站，请重试或直接拨打科室电话。");
-    }
+  submitPatientSos: async ({ woundId, symptomTags, note }) => {
     if (!USE_MOCK_DATA) {
       const alert = await triggerSosApi(woundId, symptomTags, note);
+      if (!alert.id || alert.woundId !== woundId || alert.alertType !== "SOS") {
+        throw new Error("求助回执不匹配");
+      }
       set((state) => ({
         alerts: [alert, ...state.alerts.filter((a) => a.id !== alert.id)],
       }));
@@ -862,84 +868,50 @@ export const useTelemetryStore = create<TelemetryState>((set, get) => ({
     }));
   },
 
-  replacePatchSession: (woundId, patchSn, batchNo, operatorName) => {
-    const state = get();
-    const nowIso = new Date().toISOString();
-    const oldSession = state.sessions.find(
-      (s) => s.woundId === woundId && s.status === "ACTIVE",
-    );
-    if (!USE_MOCK_DATA && oldSession) {
-      const unusedPatch = state.patches.find((p) => p.status === "UNUSED");
-      if (unusedPatch) {
-        void createMonitoringSessionApi({
-          woundId,
-          deviceId: oldSession.deviceId,
-          patchId: unusedPatch.id,
-          detail: `更换贴片 ${unusedPatch.patchSn}（批次 ${unusedPatch.batchNo}）`,
-        }).catch(() => {});
-      }
+  replacePatchSession: async (woundId, patchId, detail) => {
+    const { sessions, patches } = get();
+    const old = sessions.find((s) => s.woundId === woundId && s.status === "ACTIVE");
+    const patch = patches.find((p) => p.id === patchId && p.status === "UNUSED");
+    if (USE_MOCK_DATA || !old || !patch || old.patchId === patchId) {
+      throw new Error("请核对当前监测会话与贴片库存");
     }
 
-    nextPatchId += 1;
-    const newPatch: PatchRecord = {
-      id: nextPatchId,
-      patchSn,
-      batchNo,
-      patchModel: "CHRONIC",
-      lacsGraftingPct: 4.0,
-      zfmsLoadingUgMl: 150.0,
-      shelfLifeHours: 72,
-      status: "IN_USE",
-      manufacturedAt: nowIso.slice(0, 10),
-      expiresAt: "2027-06-18",
-    };
-
-    nextSessionId += 1;
-    const newSession: MonitoringSession = {
-      id: nextSessionId,
-      woundId,
-      deviceId: oldSession?.deviceId ?? 301,
-      patchId: newPatch.id,
-      status: "ACTIVE",
-      startedAt: nowIso,
-      endedAt: null,
-      endReason: null,
-      cumulativeLacsReleasePct: 0.0,
-    };
-
-    nextCareEventId += 1;
-    const changeEvent: CareEvent = {
-      id: nextCareEventId,
-      woundId,
-      sessionId: newSession.id,
-      operatorName,
-      operatorRole: "DOCTOR",
-      eventType: "PATCH_CHANGE",
-      title: `更换智能贴片 ${patchSn}（开启新会话 #${newSession.id}）`,
-      detail: `已原子关闭旧会话 #${oldSession?.id ?? "-"}，旧贴片置为 REPLACED，启用批次 ${batchNo} 新贴片。`,
-      occurredAt: nowIso,
-    };
-
-    set({
-      patches: [
-        ...state.patches.map((p) =>
-          p.id === oldSession?.patchId ? { ...p, status: "REPLACED" as const } : p,
-        ),
-        newPatch,
-      ],
-      sessions: [
-        ...state.sessions.map((s) =>
-          s.id === oldSession?.id
-            ? { ...s, status: "CLOSED" as const, endedAt: nowIso, endReason: "PATCH_CHANGE" as const }
-            : s,
-        ),
-        newSession,
-      ],
-      careEventsByWound: {
-        ...state.careEventsByWound,
-        [woundId]: [changeEvent, ...(state.careEventsByWound[woundId] ?? [])],
-      },
+    const session = await createMonitoringSessionApi({
+      woundId, deviceId: old.deviceId, patchId, detail,
     });
+    if (
+      !session.id || session.id === old.id || session.status !== "ACTIVE" ||
+      session.woundId !== woundId || session.deviceId !== old.deviceId ||
+      session.patchId !== patchId || session.patchSn !== patch.patchSn
+    ) throw new Error("返回的监测会话与所选贴片不一致");
+
+    // The POST has committed. A failed timeline refresh must never repeat the replacement.
+    set((state) => ({
+      sessions: [
+        ...state.sessions.map((s) => s.id === old.id
+          ? { ...s, status: "CLOSED" as const, endedAt: session.startedAt, endReason: "PATCH_CHANGE" as const }
+          : s),
+        session,
+      ],
+      patches: state.patches.map((p) => {
+        if (p.id === old.patchId) return { ...p, status: "REPLACED" as const };
+        if (p.id === patchId) return { ...p, status: "IN_USE" as const };
+        return p;
+      }),
+    }));
+    await get().refreshPatchEvents(woundId, session.id);
+  },
+
+  refreshPatchEvents: async (woundId, sessionId) => {
+    const events = await fetchCareEventsApi(woundId);
+    if (
+      events.some((event) => event.woundId !== woundId) ||
+      !events.some((event) => event.sessionId === sessionId && event.eventType === "PATCH_CHANGE")
+    ) throw new Error("尚未取得本次更换记录");
+    if (!get().sessions.some((s) => s.id === sessionId && s.status === "ACTIVE")) return;
+    set((state) => ({
+      careEventsByWound: { ...state.careEventsByWound, [woundId]: events },
+    }));
   },
 
   addAiReport: (woundId, report) => {
@@ -957,3 +929,48 @@ export const useTelemetryStore = create<TelemetryState>((set, get) => ({
     }));
   },
 }));
+
+async function changeAlertStatus(alertId: number, status: "ACKNOWLEDGED" | "RESOLVED") {
+  const { getState, setState } = useTelemetryStore;
+  const { alerts, pendingAlerts } = getState();
+  const current = alerts.find((a) => a.id === alertId);
+  const user = useAuthStore.getState().user;
+  if (!current || current.status === "RESOLVED" || pendingAlerts[alertId] || user?.role !== "DOCTOR") {
+    throw new Error("当前无法处理此告警");
+  }
+
+  const version = loadVersion;
+  setState({ pendingAlerts: { ...pendingAlerts, [alertId]: status } });
+  try {
+    const updated = USE_MOCK_DATA
+      ? {
+          ...current,
+          status,
+          acknowledgedByUserId: current.acknowledgedByUserId ?? user.userId,
+          acknowledgedByName: current.acknowledgedByName ?? user.fullName,
+          acknowledgedAt: current.acknowledgedAt ?? new Date().toISOString(),
+          resolvedAt: status === "RESOLVED" ? new Date().toISOString() : null,
+        }
+      : await updateAlertStatusApi(alertId, status);
+    if (updated.id !== alertId || updated.woundId !== current.woundId || updated.status !== status) {
+      throw new Error("告警状态未确认");
+    }
+    if (version !== loadVersion) return;
+    setState((state) => ({
+      alerts: state.alerts.map((a) => a.id === alertId && a.status !== "RESOLVED" ? updated : a),
+    }));
+  } finally {
+    if (version === loadVersion) {
+      const pending = { ...getState().pendingAlerts };
+      delete pending[alertId];
+      setState({ pendingAlerts: pending });
+    }
+  }
+}
+
+// Reset synchronously, before React can render a new account with the old records.
+useAuthStore.subscribe((next, previous) => {
+  if (next.user !== previous.user || next.token !== previous.token) {
+    useTelemetryStore.getState().resetClinicalData();
+  }
+});

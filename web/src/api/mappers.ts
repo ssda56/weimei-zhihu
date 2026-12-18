@@ -111,28 +111,36 @@ export function mapDevice(raw: RawObj): DeviceRecord {
 }
 
 export function mapPatch(raw: RawObj): PatchRecord {
+  if (
+    !Number.isInteger(raw.id) || !asStr(raw.patch_sn).trim() || !asStr(raw.batch_no).trim() ||
+    !["UNUSED", "IN_USE", "REPLACED", "EXPIRED"].includes(asStr(raw.status)) ||
+    !Number.isFinite(raw.lacs_grafting_pct) || !Number.isFinite(raw.zfms_loading_ug_ml) ||
+    !Number.isFinite(raw.shelf_life_hours)
+  ) throw new Error("贴片库存资料不完整");
   return {
     id: asNum(raw.id),
     patchSn: asStr(raw.patch_sn),
     batchNo: asStr(raw.batch_no),
-    patchModel:
-      (asStr(raw.patch_model, "CHRONIC") as PatchRecord["patchModel"]) || "CHRONIC",
-    lacsGraftingPct: asNum(raw.lacs_grafting_pct, 4.0),
-    zfmsLoadingUgMl: asNum(raw.zfms_loading_ug_ml, 150),
-    shelfLifeHours: asNum(raw.shelf_life_hours, 72),
-    status: (asStr(raw.status, "UNUSED") as PatchRecord["status"]) || "UNUSED",
-    manufacturedAt: asIso(raw.manufactured_at),
-    expiresAt: asOptIso(raw.expires_at) ?? "2027-06-30",
+    patchModel: asStr(raw.patch_model) as PatchRecord["patchModel"],
+    lacsGraftingPct: Number(raw.lacs_grafting_pct),
+    zfmsLoadingUgMl: Number(raw.zfms_loading_ug_ml),
+    shelfLifeHours: Number(raw.shelf_life_hours),
+    status: raw.status as PatchRecord["status"],
+    manufacturedAt: asStr(raw.manufactured_at),
+    expiresAt: asOptIso(raw.expires_at),
   };
 }
 
 export function mapSession(raw: RawObj): MonitoringSession {
+  if ((raw.status !== "ACTIVE" && raw.status !== "CLOSED") || !raw.started_at) {
+    throw new Error("无法核实监测会话状态");
+  }
   return {
     id: asNum(raw.id),
     woundId: asNum(raw.wound_id),
     deviceId: asNum(raw.device_id),
     patchId: asNum(raw.patch_id),
-    status: asStr(raw.status, "ACTIVE") === "CLOSED" ? "CLOSED" : "ACTIVE",
+    status: raw.status,
     startedAt: asIso(raw.started_at),
     endedAt: asOptIso(raw.ended_at),
     endReason: raw.end_reason ? (asStr(raw.end_reason) as MonitoringSession["endReason"]) : null,
@@ -496,8 +504,8 @@ export function mapPatientsPayload(rawPatients: RawObj[]): {
       bedNo: asStr(p.ward).split(" ").pop() || "住院部",
       baselineGlucose: asNum(p.baseline_glucose, 6.2),
       attendingDoctor: asStr(p.attending_doctor),
-      departmentPhone: "0532-8291-1208",
-      emergencyContact: "家属联系人 138-0532-8816",
+      departmentPhone: asStr(p.department_phone),
+      emergencyContact: asStr(p.emergency_contact),
       careMode: asStr(p.care_mode) === "HOME_CARE" ? "HOME_CARE" : "CLINICAL",
       status: asStr(p.status) === "DISCHARGED" ? "DISCHARGED" : "ACTIVE",
       notes: asStr(p.notes),
@@ -520,7 +528,7 @@ export function mapPatientsPayload(rawPatients: RawObj[]): {
         woundSite: asStr(w.wound_site),
         initialAreaCm2: asNum(w.initial_area_cm2, 6.5),
         currentStage: (asStr(w.current_stage, "INFLAMMATION") as WoundStage) || "INFLAMMATION",
-        nextDressingDueAt: asOptIso(w.next_dressing_due_at) ?? new Date(Date.now() + 86400_000).toISOString(),
+        nextDressingDueAt: asOptIso(w.next_dressing_due_at),
         status: asStr(w.status) === "HEALED" ? "HEALED" : "ACTIVE",
         onsetDate: asIso(w.onset_date),
         notes: asStr(w.notes),

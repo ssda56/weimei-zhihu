@@ -15,7 +15,9 @@ import {
   Sparkles,
 } from "lucide-react";
 import {
+  type WoundRecord,
   CARE_EVENT_LABELS,
+  CHARGING_LABELS,
   EXUDATE_LEVEL_LABELS,
   VERIFICATION_META,
   WOUND_STAGE_LABELS,
@@ -77,11 +79,15 @@ const METRIC_FIELD_GETTER: Record<
 };
 
 export function WoundDetailView() {
-  const { woundId: woundIdParam } = useParams();
-  const navigate = useNavigate();
+  const { woundId } = useParams();
+  const wound = useTelemetryStore((s) => s.wounds.find((w) => w.id === Number(woundId)));
+  if (!wound) return <p>未找到该创面，请重新选择患者。</p>;
+  return <WoundDetail key={wound.id} wound={wound} />;
+}
 
+function WoundDetail({ wound }: { wound: WoundRecord }) {
+  const navigate = useNavigate();
   const patients = useTelemetryStore((s) => s.patients);
-  const wounds = useTelemetryStore((s) => s.wounds);
   const devices = useTelemetryStore((s) => s.devices);
   const patches = useTelemetryStore((s) => s.patches);
   const sessions = useTelemetryStore((s) => s.sessions);
@@ -93,8 +99,6 @@ export function WoundDetailView() {
   const liveTick = useTelemetryStore((s) => s.liveTick);
   const setSelectedWoundId = useUiStore((s) => s.setSelectedWoundId);
 
-  const woundId = Number(woundIdParam) || 201;
-  const wound = wounds.find((w) => w.id === woundId) ?? wounds[0];
   const patient = patients.find((p) => p.id === wound.patientId);
 
   useEffect(() => {
@@ -105,10 +109,9 @@ export function WoundDetailView() {
     () => sessions.filter((s) => s.woundId === wound.id),
     [sessions, wound.id],
   );
-  const activeSession =
-    woundSessions.find((s) => s.status === "ACTIVE") ?? woundSessions[0];
+  const activeSession = woundSessions.find((s) => s.status === "ACTIVE");
   const [selectedSessionId, setSelectedSessionId] = useState<number>(
-    activeSession?.id ?? 501,
+    activeSession?.id ?? 0,
   );
 
   useEffect(() => {
@@ -426,10 +429,10 @@ export function WoundDetailView() {
               <DataProvenanceBadge kind={provenance} />
             </div>
             <p className="text-xs text-ink-secondary mt-1">
-              创面部位：{wound.woundSite} · 活跃会话 #{activeSession?.id ?? "--"} · 主控板{" "}
+              创面部位：{wound.woundSite} · {activeSession ? "监测中" : "暂无监测会话"} · 主控板{" "}
               <span className="font-mono">{device?.deviceUid ?? "--"}</span> · 贴片{" "}
               <span className="font-mono">{patch?.patchSn ?? "--"}</span>（已佩戴{" "}
-              <span className="tabular-nums font-medium">{elapsedHours}h</span> / 参考上限 72h）
+              <span className="tabular-nums font-medium">{elapsedHours}h</span> / 参考上限 {patch?.shelfLifeHours ?? "--"}h）
             </p>
           </div>
         </div>
@@ -710,7 +713,7 @@ export function WoundDetailView() {
                 <div className="flex justify-between">
                   <span className="text-ink-secondary">固件 / 通信</span>
                   <span className="font-mono">
-                    {device?.firmwareVersion} · {device?.commMode}
+                    {device?.firmwareVersion} · {device?.commMode === "BLE_5_0" ? "蓝牙" : device ? "无线网络" : "--"}
                   </span>
                 </div>
                 <div className="flex justify-between items-center">
@@ -722,7 +725,7 @@ export function WoundDetailView() {
                 </div>
                 <div className="flex justify-between">
                   <span className="text-ink-secondary">TP4056 充电状态</span>
-                  <span className="font-mono">{device?.chargingState}</span>
+                  <span className="font-mono">{device ? CHARGING_LABELS[device.chargingState] : "--"}</span>
                 </div>
               </div>
 
@@ -730,12 +733,12 @@ export function WoundDetailView() {
                 <div className="font-semibold text-ink-primary">一次性智能贴片</div>
                 <div className="flex justify-between">
                   <span className="text-ink-secondary">序列号 / 批次</span>
-                  <span className="font-mono">{patch?.batchNo}</span>
+                  <span className="font-mono">{patch?.patchSn ?? "--"} / {patch?.batchNo ?? "--"}</span>
                 </div>
                 <div className="flex justify-between">
                   <span className="text-ink-secondary">已佩戴 / 参考上限</span>
                   <span className="font-semibold tabular-nums">
-                    {elapsedHours}h / {patch?.shelfLifeHours ?? 72}h
+                    {elapsedHours}h / {patch?.shelfLifeHours ?? "--"}h
                   </span>
                 </div>
                 <div className="w-full h-2 rounded-full bg-surface overflow-hidden border border-hairline">
@@ -958,7 +961,7 @@ export function WoundDetailView() {
               >
                 {woundSessions.map((s) => (
                   <option key={s.id} value={s.id}>
-                    会话 #{s.id} ({s.status === "ACTIVE" ? "进行中" : "已结束 · 历史"})
+                    {patches.find((p) => p.id === s.patchId)?.patchSn ?? "贴片编号未登记"}（{s.status === "ACTIVE" ? "进行中" : "已结束"}）
                   </option>
                 ))}
               </select>
@@ -982,7 +985,7 @@ export function WoundDetailView() {
                 </tr>
               </thead>
               <tbody className="divide-y divide-hairline">
-                {[...allReadings]
+                {allReadings.filter((r) => r.sessionId === viewedSession?.id)
                   .reverse()
                   .slice(0, 12)
                   .map((r) => (

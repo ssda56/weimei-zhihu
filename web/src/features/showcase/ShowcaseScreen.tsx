@@ -1,3 +1,4 @@
+import { ClinicalDataStatus } from "@/components/shared/ClinicalDataStatus";
 import { useEffect, useMemo, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import type { EChartsOption } from "echarts";
@@ -17,9 +18,11 @@ import {
   ShieldAlert,
   Sun,
 } from "lucide-react";
+import { USE_MOCK_DATA } from "@/api/service";
 import { MODEL_VERSION } from "@/api/mockData";
 import { useWoundAiStream } from "@/features/ai/useWoundAiStream";
 import {
+  CHARGING_LABELS,
   VERIFICATION_META,
   type AiPipelineStep,
   type AiChartSpec,
@@ -84,8 +87,8 @@ export function ShowcaseScreen() {
   const selectedWoundId = useUiStore((s) => s.selectedWoundId);
   const wound = useTelemetryStore((s) => s.wounds.find((w) => w.id === selectedWoundId));
   const [activeTab, setActiveTab] = useState<StageTab>(1);
-  if (!hydrated) return <p>正在获取创面资料…</p>;
-  if (!wound) return <p>请先选择患者和创面。</p>;
+  const hasPatient = useTelemetryStore((s) => s.patients.some((p) => p.id === wound?.patientId));
+  if (!hydrated || !wound || !hasPatient) return <ClinicalDataStatus />;
   return (
     <WoundShowcase
       key={`${wound.patientId}:${wound.id}`}
@@ -153,7 +156,7 @@ function WoundShowcase({
   }, []);
 
   useEffect(() => {
-    if (!autoStreamEnabled) return;
+    if (!USE_MOCK_DATA || !autoStreamEnabled) return;
     const tId = window.setInterval(() => {
       tickLiveTelemetry();
     }, 3000);
@@ -358,16 +361,16 @@ function WoundShowcase({
           data: [
             { value: 26.2, itemStyle: { color: "#94A3B8", borderRadius: [6, 6, 0, 0] } },
             {
-              value: latestKinetics?.lacsReleaseRatePct ?? 58,
+              value: latestKinetics?.lacsReleaseRatePct ?? "-",
               itemStyle: { color: "#4F46E5", borderRadius: [6, 6, 0, 0] },
             },
             { value: 86.3, itemStyle: { color: "#0EA5A4", borderRadius: [6, 6, 0, 0] } },
             {
-              value: latestKinetics?.zfmsPodActivity ?? 65,
+              value: latestKinetics?.zfmsPodActivity ?? "-",
               itemStyle: { color: "#D97706", borderRadius: [6, 6, 0, 0] },
             },
             {
-              value: latestKinetics?.zfmsSodActivity ?? 55,
+              value: latestKinetics?.zfmsSodActivity ?? "-",
               itemStyle: { color: "#10B981", borderRadius: [6, 6, 0, 0] },
             },
           ],
@@ -546,7 +549,7 @@ function WoundShowcase({
                 <BatteryCharging className="w-3 h-3 text-teal-clinical" />
                 MAX17048 {device?.batteryPct ?? "--"}% ({device?.batteryMv ?? "--"}mV)
               </span>
-              <span className="font-mono text-[10px]">{device?.chargingState}</span>
+              <span className="font-mono text-[10px]">{device ? CHARGING_LABELS[device.chargingState] : "--"}</span>
             </div>
           </div>
         </section>
@@ -604,7 +607,7 @@ function WoundShowcase({
               {latestValid?.rawRosDpvNa ?? "--"}nA) → 20B Hex+CRC16 → Kalman 滤波
             </span>
             <span className="px-1.5 py-0.2 rounded bg-brand-soft text-brand font-semibold shrink-0">
-              CRC OK
+              {latestValid?.rawHexFrame ? "已接收数据帧" : "暂无数据帧"}
             </span>
           </div>
         </SpotlightCard>
@@ -846,7 +849,7 @@ function WoundShowcase({
               </div>
               <div className="col-span-5 rounded-xl bg-[#071A16] border border-emerald-500/25 p-2.5 font-mono text-[10px] text-emerald-200 overflow-y-auto space-y-1.5">
                 <div className="text-emerald-400 font-bold">
-                  LIVE 20B 0xAA55 CRC16-MODBUS HEX STREAM
+                  实时遥测数据帧
                 </div>
                 {hexLogs.slice(0, 6).map((log) => (
                   <div
@@ -855,7 +858,7 @@ function WoundShowcase({
                   >
                     <div className="flex justify-between text-emerald-400/90 tabular-nums">
                       <span>{log.deviceUid} #{log.seqNo}</span>
-                      <span>{log.crcValid ? "CRC OK" : "422 FAIL"}</span>
+                      <span>{log.crcValid ? "校验通过" : "校验失败"}</span>
                     </div>
                     <div className="truncate text-emerald-200">{log.hexFrame}</div>
                   </div>
