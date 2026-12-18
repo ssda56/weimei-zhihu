@@ -1,0 +1,39 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root {
+  --bg-canvas: #F4F9F7;
+  --bg-surface: #FFFFFF;
+  --bg-subtle: #ECF4F1;
+  --border-hairline: #E1ECE7;
+  --ink-primary: #0F2922;
+  --ink-secondary: #4A655D;
+  --brand-emerald: #059669;
+  --brand-emerald-bright: #10B981;
+  --brand-emerald-soft: #ECFDF5;
+  --accent-teal: #0EA5A4;
+  --status-warning: #D97706;
+  --status-warning-soft: #FFFBEB;
+  --status-critical: #DC2626;
+  --status-critical-soft: #FEF2F2;
+  --status-info: #2563EB;
+  --status-info-soft: #EFF6FF;
+}
+
+[data-theme="roadshow-dark"] {
+  --bg-canvas: #061613;
+  --bg-surface: rgba(13, 40, 34, 0.84);
+  --bg-subtle: rgba(16, 52, 44, 0.72);
+  --border-hairline: rgba(52, 211, 153, 0.22);
+  --ink-primary: #ECFDF5;
+  --ink-secondary: #9CC7B8;
+  --brand-emerald: #34D399;
+  --brand-emerald-bright: #2DD4BF;
+  --brand-emerald-soft: rgba(16, 185, 129, 0.16);
+  --accent-teal: #2DD4BF;
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}

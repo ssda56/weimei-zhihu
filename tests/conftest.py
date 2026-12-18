@@ -1,0 +1,40 @@
+"""Shared pytest fixtures using real in-memory aiosqlite SQLAlchemy tables."""
+
+from collections.abc import AsyncIterator
+
+import pytest
+from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
+
+from app.core.config import Settings
+from app.core.database import DatabaseManager
+from app.models import Base
+
+
+@pytest.fixture
+async def sqlite_engine() -> AsyncIterator[AsyncEngine]:
+    """Create all 16 ORM tables in an isolated in-memory SQLite database."""
+    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    try:
+        yield engine
+    finally:
+        await engine.dispose()
+
+
+@pytest.fixture
+def test_settings() -> Settings:
+    """Isolated offline settings for unit tests."""
+    return Settings(
+        app_env="test",
+        db_backend="sqlite",
+        jwt_secret_key="test-secret-key-with-sufficient-length-32-chars",
+        ai_api_key=None,
+        embedding_api_key=None,
+    )
+
+
+@pytest.fixture
+def db_manager(test_settings: Settings, sqlite_engine: AsyncEngine) -> DatabaseManager:
+    """DatabaseManager backed by the in-memory SQLite engine."""
+    return DatabaseManager(settings=test_settings, engine=sqlite_engine)
