@@ -16,6 +16,7 @@ import {
 } from "lucide-react";
 import {
   CARE_EVENT_LABELS,
+  EXUDATE_LEVEL_LABELS,
   VERIFICATION_META,
   WOUND_STAGE_LABELS,
   WOUND_TYPE_LABELS,
@@ -302,13 +303,14 @@ export function WoundDetailView() {
     };
   }, [windowedReadings, activeMetrics, smoothCurve]);
 
-  // Swift Medical longitudinal wound measurement dual-axis chart
+  // Do not project a positive area from a zero-area measurement.
+  const hasForecast = wound.forecastEligible && measurements.length >= 2
+    && measurements[measurements.length - 1].areaCm2 > 0;
   const measurementChartOption: EChartsOption = useMemo(() => {
     const dates = measurements.map((m) => formatDateOnly(m.measuredAt));
     const areas = measurements.map((m) => m.areaCm2);
     const granulations = measurements.map((m) => m.granulationPct);
 
-    const hasForecast = wound.forecastEligible && measurements.length >= 2;
     const xDates = hasForecast ? [...dates, "推演 +7d", "推演 +14d"] : dates;
     const measuredSeriesData: (number | null)[] = hasForecast
       ? [...areas, null, null]
@@ -385,7 +387,7 @@ export function WoundDetailView() {
           : []),
       ],
     };
-  }, [measurements, wound.forecastEligible, wound.initialAreaCm2]);
+  }, [measurements, hasForecast, wound.initialAreaCm2]);
 
   const provenance = resolveSourceProvenance(
     latestValid?.dataSource,
@@ -1059,7 +1061,7 @@ export function WoundDetailView() {
                 option={measurementChartOption}
                 height={260}
                 provenance="MANUAL_ENTRY"
-                modelVersion={wound.forecastEligible ? MODEL_VERSION : undefined}
+                modelVersion={hasForecast ? MODEL_VERSION : undefined}
                 exportUnits="面积(cm²), 肉芽(%)"
               />
             </div>
@@ -1084,7 +1086,7 @@ export function WoundDetailView() {
                     >
                       <div className="flex items-center justify-between">
                         <span className="font-semibold text-ink-primary tabular-nums">
-                          {formatDateOnly(m.measuredAt)} · 面积 {m.areaCm2.toFixed(1)} cm²
+                          {formatDateOnly(m.measuredAt)} · 面积 {m.areaCm2} cm²
                           <span
                             className={cn(
                               "ml-1.5 text-[11px]",
@@ -1097,7 +1099,7 @@ export function WoundDetailView() {
                         <DataProvenanceBadge kind="MANUAL_ENTRY" />
                       </div>
                       <div className="text-[11px] text-ink-secondary tabular-nums">
-                        深度 {m.depthMm} mm · 肉芽 {m.granulationPct}% · 渗出 {m.exudateLevel} ·{" "}
+                        深度 {m.depthMm} mm · 肉芽 {m.granulationPct}% · 渗出 {EXUDATE_LEVEL_LABELS[m.exudateLevel] ?? "未标注"} ·{" "}
                         {m.recordedByName}
                       </div>
                       <p className="text-[11px] text-ink-secondary">{m.notes}</p>
@@ -1221,11 +1223,13 @@ export function WoundDetailView() {
 
       {/* Clinical Action Dialogs */}
       <AddMeasurementDialog
+        key={`measurement-${wound.id}`}
         open={measureOpen}
         onClose={() => setMeasureOpen(false)}
         woundId={wound.id}
       />
       <AddCareEventDialog
+        key={`care-${wound.id}`}
         open={eventOpen}
         onClose={() => setEventOpen(false)}
         woundId={wound.id}

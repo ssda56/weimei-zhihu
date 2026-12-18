@@ -164,7 +164,7 @@ interface TelemetryState {
   addWoundMeasurement: (
     woundId: number,
     entry: Omit<WoundMeasurement, "id" | "woundId">,
-  ) => void;
+  ) => Promise<void>;
   addCareEvent: (
     woundId: number,
     entry: {
@@ -174,7 +174,7 @@ interface TelemetryState {
       operatorName: string;
       operatorRole: UserRole;
     },
-  ) => void;
+  ) => Promise<void>;
   replacePatchSession: (
     woundId: number,
     patchSn: string,
@@ -827,78 +827,39 @@ export const useTelemetryStore = create<TelemetryState>((set, get) => ({
     return alert;
   },
 
-  addWoundMeasurement: (woundId, entry) => {
-    nextMeasurementId += 1;
-    const tempId = nextMeasurementId;
-    const item: WoundMeasurement = {
-      ...entry,
-      id: tempId,
-      woundId,
-    };
+  addWoundMeasurement: async (woundId, entry) => {
+    // Only confirmed measurements belong on the clinical timeline.
+    const item = USE_MOCK_DATA
+      ? { ...entry, id: ++nextMeasurementId, woundId }
+      : await createMeasurementApi(woundId, entry);
+    if (!item.id || item.woundId !== woundId) throw new Error("无法确认测量记录归属");
     set((state) => ({
       measurementsByWound: {
         ...state.measurementsByWound,
         [woundId]: [...(state.measurementsByWound[woundId] ?? []), item],
       },
     }));
-    if (!USE_MOCK_DATA) {
-      void createMeasurementApi(woundId, entry)
-        .then((saved) =>
-          set((state) => ({
-            measurementsByWound: {
-              ...state.measurementsByWound,
-              [woundId]: (state.measurementsByWound[woundId] ?? []).map((m) =>
-                m.id === tempId ? saved : m,
-              ),
-            },
-          })),
-        )
-        .catch(() => {});
-    }
   },
 
-  addCareEvent: (woundId, entry) => {
-    const state = get();
-    const session = state.sessions.find(
-      (s) => s.woundId === woundId && s.status === "ACTIVE",
-    );
-    nextCareEventId += 1;
-    const tempId = nextCareEventId;
-    const item: CareEvent = {
-      id: tempId,
-      woundId,
-      sessionId: session?.id ?? null,
-      operatorName: entry.operatorName,
-      operatorRole: entry.operatorRole,
-      eventType: entry.eventType,
-      title: entry.title,
-      detail: entry.detail,
-      occurredAt: new Date().toISOString(),
-    };
-    set({
+  addCareEvent: async (woundId, entry) => {
+    const item = USE_MOCK_DATA
+      ? {
+          ...entry,
+          id: ++nextCareEventId,
+          woundId,
+          sessionId: get().sessions.find(
+            (s) => s.woundId === woundId && s.status === "ACTIVE",
+          )?.id ?? null,
+          occurredAt: new Date().toISOString(),
+        }
+      : await createCareEventApi(woundId, entry);
+    if (!item.id || item.woundId !== woundId) throw new Error("无法确认护理记录归属");
+    set((state) => ({
       careEventsByWound: {
         ...state.careEventsByWound,
         [woundId]: [item, ...(state.careEventsByWound[woundId] ?? [])],
       },
-    });
-    if (!USE_MOCK_DATA) {
-      void createCareEventApi(woundId, {
-        eventType: entry.eventType,
-        title: entry.title,
-        detail: entry.detail,
-      })
-        .then((saved) =>
-          set((cur) => ({
-            careEventsByWound: {
-              ...cur.careEventsByWound,
-              [woundId]: (cur.careEventsByWound[woundId] ?? []).map((ev) =>
-                ev.id === tempId ? saved : ev,
-              ),
-            },
-          })),
-        )
-        .catch(() => {});
-    }
+    }));
   },
 
   replacePatchSession: (woundId, patchSn, batchNo, operatorName) => {
