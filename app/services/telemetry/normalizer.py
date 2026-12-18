@@ -59,26 +59,51 @@ class DeviceKalmanBank:
         """Return number of active `(session_id, metric_key)` states currently tracked."""
         return len(self._states)
 
-    def filter_value(self, session_id: int, metric_key: str, measurement: float) -> float:
-        """Apply one 1D Kalman predict-update step for `(session_id, metric_key)`."""
+    def compute_candidate(
+        self,
+        session_id: int,
+        metric_key: str,
+        measurement: float,
+    ) -> tuple[float, ScalarKalmanState]:
+        """Compute a side-effect-free candidate 1D Kalman update for `(session_id, metric_key)`.
+
+        Reads the current committed state without modifying `self._states` or LRU ordering.
+        """
         key = (session_id, metric_key)
         state = self._states.get(key)
         q_var, r_var = KALMAN_PARAMS.get(metric_key, (0.05, 0.1))
 
         if state is None:
-            self._states[key] = ScalarKalmanState(x_hat=measurement, p_cov=r_var)
-            self._states.move_to_end(key)
-            while len(self._states) > self._max_entries:
-                self._states.popitem(last=False)
-            return measurement
+            return measurement, ScalarKalmanState(x_hat=measurement, p_cov=r_var)
 
-        self._states.move_to_end(key)
         p_pred = state.p_cov + q_var
         gain = p_pred / (p_pred + r_var)
         x_new = state.x_hat + gain * (measurement - state.x_hat)
         p_new = (1.0 - gain) * p_pred
-        state.x_hat = x_new
-        state.p_cov = p_new
+        return x_new, ScalarKalmanState(x_hat=x_new, p_cov=p_new)
+
+    def commit_candidate(
+        self,
+        session_id: int,
+        candidates: dict[str, ScalarKalmanState],
+    ) -> None:
+        """Publish computed candidate states into formal LRU-bounded Kalman storage."""
+        if not candidates:
+            return
+        for metric_key, next_state in candidates.items():
+            key = (session_id, metric_key)
+            self._states[key] = ScalarKalmanState(
+                x_hat=next_state.x_hat,
+                p_cov=next_state.p_cov,
+            )
+            self._states.move_to_end(key)
+            while len(self._states) > self._max_entries:
+                self._states.popitem(last=False)
+
+    def filter_value(self, session_id: int, metric_key: str, measurement: float) -> float:
+        """Apply and immediately commit one 1D Kalman step for `(session_id, metric_key)`."""
+        x_new, candidate = self.compute_candidate(session_id, metric_key, measurement)
+        self.commit_candidate(session_id, {metric_key: candidate})
         return x_new
 
     def reset_session(self, session_id: int) -> None:
@@ -197,32 +222,43 @@ class TelemetryNormalizer:
     def __init__(self, kalman_bank: DeviceKalmanBank | None = None) -> None:
         self.kalman_bank = kalman_bank or DeviceKalmanBank()
 
-    def normalize(
+    def normalize_with_candidate(
         self,
         *,
         session_id: int,
         frame: ParsedFrame,
         envelope: RawTelemetryEnvelope,
         device_id: int | None = None,
-    ) -> NormalizedReading:
-        """Transform a ParsedFrame into a calibrated, filtered, quality-tagged NormalizedReading."""
+    ) -> tuple[NormalizedReading, dict[str, ScalarKalmanState]]:
+        """Normalize a frame and return `(NormalizedReading, kalman_candidates)` without mutation.
+
+        When `overall_quality == QualityStatus.INVALID`, `kalman_candidates` is guaranteed empty
+        and all 6 biomarkers retain their calibrated raw values.
+        """
         _ = device_id  # Retained as optional parameter for caller compatibility; keyed by session.
         calibrated = calibrate_frame(frame)
         overall_quality, metric_quality, flags = evaluate_quality(frame, calibrated)
 
-        # Only feed non-INVALID metric values into the session's Kalman filter to prevent poisoning.
         filtered: dict[str, float] = {}
-        for key, spec in METRIC_REGISTRY.items():
-            raw_phys = calibrated[key]
-            if metric_quality[key] == QualityStatus.INVALID:
-                filtered[key] = round(raw_phys, spec.precision)
-            else:
-                smoothed = self.kalman_bank.filter_value(session_id, key, raw_phys)
-                filtered[key] = round(smoothed, spec.precision)
+        candidates: dict[str, ScalarKalmanState] = {}
+        if overall_quality == QualityStatus.INVALID:
+            for key, spec in METRIC_REGISTRY.items():
+                filtered[key] = round(calibrated[key], spec.precision)
+        else:
+            for key, spec in METRIC_REGISTRY.items():
+                raw_phys = calibrated[key]
+                if metric_quality[key] == QualityStatus.INVALID:
+                    filtered[key] = round(raw_phys, spec.precision)
+                else:
+                    smoothed, candidate = self.kalman_bank.compute_candidate(
+                        session_id, key, raw_phys
+                    )
+                    filtered[key] = round(smoothed, spec.precision)
+                    candidates[key] = candidate
 
         recorded_at = frame.captured_at or envelope.captured_at or envelope.received_at
 
-        return NormalizedReading(
+        reading = NormalizedReading(
             session_id=session_id,
             seq_no=frame.seq_no,
             recorded_at=recorded_at,
@@ -243,3 +279,23 @@ class TelemetryNormalizer:
             metric_quality=metric_quality,
             quality_flags=flags,
         )
+        return reading, candidates
+
+    def normalize(
+        self,
+        *,
+        session_id: int,
+        frame: ParsedFrame,
+        envelope: RawTelemetryEnvelope,
+        device_id: int | None = None,
+    ) -> NormalizedReading:
+        """Transform a ParsedFrame and immediately commit Kalman candidates (standalone helper)."""
+        reading, candidates = self.normalize_with_candidate(
+            session_id=session_id,
+            frame=frame,
+            envelope=envelope,
+            device_id=device_id,
+        )
+        if candidates:
+            self.kalman_bank.commit_candidate(session_id, candidates)
+        return reading

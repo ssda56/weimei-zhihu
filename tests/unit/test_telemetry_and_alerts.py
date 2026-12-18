@@ -1,27 +1,43 @@
 """Unit tests for 20B Hex CRC-16 parser, dedup, Kalman isolation, backfill, INVALID gate & SOS."""
 
+import asyncio
 from datetime import UTC, timedelta
+from pathlib import Path
 from typing import Any
 
 import pytest
 from fastapi import HTTPException
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy import func, select
+from sqlalchemy.ext.asyncio import create_async_engine
 
 from app.core.config import Settings
 from app.core.database import DatabaseManager
 from app.main import create_app
-from app.models import Alert, Device, KineticsAssessment, MonitoringSession, SensorReading, Wound
+from app.models import (
+    Alert,
+    Base,
+    Device,
+    KineticsAssessment,
+    MonitoringSession,
+    Patch,
+    SensorReading,
+    Wound,
+)
+from app.schemas.common import DataSource, QualityStatus
 from app.services.seed_service import seed_demo_data_if_empty
+from app.services.telemetry import pipeline as pipeline_module
 from app.services.telemetry.adapters.ble_adapter import ingest_ble_relay
-from app.services.telemetry.normalizer import DeviceKalmanBank
+from app.services.telemetry.normalizer import DeviceKalmanBank, TelemetryNormalizer
 from app.services.telemetry.parser import (
     FRAME_SIZE,
     encode_hex20_frame,
+    parse_envelope,
     parse_hex20_frame,
     physical_to_raw_signals,
 )
 from app.services.telemetry.pipeline import TelemetryPipeline
+from app.services.telemetry.schemas import RawTelemetryEnvelope
 
 
 async def _auth_headers(client: AsyncClient, username: str, password: str) -> dict[str, str]:
@@ -727,3 +743,654 @@ async def test_offline_backfill_attribution_isolation_and_compat(
             },
         )
         assert r_missing_sess.status_code == 404
+
+
+async def test_p0_03_whole_frame_invalid_zero_kalman_pollution(
+    test_settings: Settings,
+    db_manager: DatabaseManager,
+) -> None:
+    """P0-03: Whole-frame INVALID must never initialize or update any metric's Kalman state."""
+    await seed_demo_data_if_empty(db_manager, test_settings)
+    app = create_app(settings=test_settings, db=db_manager)
+    pipeline = TelemetryPipeline()
+    app.state.telemetry_pipeline = pipeline
+
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        doc_headers = await _auth_headers(client, "dr.lin", "WeimeiDoctor#2026")
+
+        # 1. First frame on a fresh session is INVALID (pH OPEN) with in-range spike ROS=1000.
+        raw_ph_ok, raw_glu_ok, raw_ros_spike, raw_ide_ok = physical_to_raw_signals(
+            ph_value=6.80,
+            ros_umol=1000.0,
+            glucose_mmol=5.5,
+            conductivity_ms=5.8,
+        )
+        invalid_spike_hex = encode_hex20_frame(
+            seq_no=4001,
+            raw_ph_ocp_mv=raw_ph_ok,
+            raw_glucose_na=raw_glu_ok,
+            raw_ros_dpv_na=raw_ros_spike,
+            raw_ide_impedance_ohm=raw_ide_ok,
+            temp_c=36.5,
+            mux_channel_health={"glucose": "OK", "ros": "OK", "ph": "OPEN", "ide": "OK"},
+        )
+        resp_inv = await client.post(
+            "/api/v1/telemetry/ingest",
+            headers=doc_headers,
+            json={
+                "device_uid": "ESP32-WM-104",
+                "data_source": "HARDWARE_WIFI",
+                "payload_format": "hex20",
+                "raw_hex": invalid_spike_hex,
+            },
+        )
+        assert resp_inv.status_code == 200, resp_inv.text
+        inv_body = resp_inv.json()
+        session_id: int = inv_body["session_id"]
+        assert inv_body["quality_status"] == "INVALID"
+        assert inv_body["alerts_triggered"] == 0
+        assert inv_body["kinetics"] is None
+        # Immutable DB row preserves raw ROS=1000.0 and independent 6-metric quality tags
+        assert inv_body["reading"]["ros_umol"] == 1000.0
+        assert inv_body["reading"]["metric_quality"]["ph"] == "INVALID"
+        assert inv_body["reading"]["metric_quality"]["ros"] == "VALID"
+        assert inv_body["reading"]["metric_quality"]["glucose"] == "VALID"
+        # No Kalman state may have been initialized by the INVALID frame
+        assert pipeline.normalizer.kalman_bank.snapshot_session(session_id) == {}
+
+        # 2. Next normal frame with ROS=30.0 must initialize cleanly to 30.0 with zero alerts
+        _, _, raw_ros_norm, _ = physical_to_raw_signals(
+            ph_value=6.80,
+            ros_umol=30.0,
+            glucose_mmol=5.5,
+            conductivity_ms=5.8,
+        )
+        normal_hex = encode_hex20_frame(
+            seq_no=4002,
+            raw_ph_ocp_mv=raw_ph_ok,
+            raw_glucose_na=raw_glu_ok,
+            raw_ros_dpv_na=raw_ros_norm,
+            raw_ide_impedance_ohm=raw_ide_ok,
+            temp_c=36.5,
+        )
+        resp_norm = await client.post(
+            "/api/v1/telemetry/ingest",
+            headers=doc_headers,
+            json={
+                "device_uid": "ESP32-WM-104",
+                "data_source": "HARDWARE_WIFI",
+                "payload_format": "hex20",
+                "raw_hex": normal_hex,
+            },
+        )
+        assert resp_norm.status_code == 200, resp_norm.text
+        norm_body = resp_norm.json()
+        assert norm_body["quality_status"] == "VALID"
+        assert norm_body["reading"]["ros_umol"] == 30.0
+        assert norm_body["alerts_triggered"] == 0
+
+    # 3. Deterministic sequence equivalence: VALID -> INVALID -> VALID == VALID -> VALID
+    from app.models.base import now_mysql_naive
+
+    now = now_mysql_naive()
+    norm_with_inv = TelemetryNormalizer(DeviceKalmanBank())
+    norm_clean = TelemetryNormalizer(DeviceKalmanBank())
+
+    def _make_env(seq_no: int, hex_str: str) -> RawTelemetryEnvelope:
+        return RawTelemetryEnvelope(
+            device_uid="ESP32-WM-104",
+            data_source=DataSource.HARDWARE_WIFI,
+            payload_format="hex20",
+            raw_hex=hex_str,
+            received_at=now,
+        )
+
+    v1_hex = encode_hex20_frame(
+        seq_no=1,
+        raw_ph_ocp_mv=raw_ph_ok,
+        raw_glucose_na=raw_glu_ok,
+        raw_ros_dpv_na=raw_ros_norm,
+        raw_ide_impedance_ohm=raw_ide_ok,
+        temp_c=36.5,
+    )
+    _, _, raw_ros_v2, _ = physical_to_raw_signals(
+        ph_value=6.92,
+        ros_umol=48.0,
+        glucose_mmol=6.2,
+        conductivity_ms=6.4,
+    )
+    raw_ph_v2, raw_glu_v2, _, raw_ide_v2 = physical_to_raw_signals(
+        ph_value=6.92,
+        ros_umol=48.0,
+        glucose_mmol=6.2,
+        conductivity_ms=6.4,
+    )
+    v2_hex = encode_hex20_frame(
+        seq_no=3,
+        raw_ph_ocp_mv=raw_ph_v2,
+        raw_glucose_na=raw_glu_v2,
+        raw_ros_dpv_na=raw_ros_v2,
+        raw_ide_impedance_ohm=raw_ide_v2,
+        temp_c=36.8,
+    )
+
+    # Sequence A: VALID(v1) -> INVALID(spike) -> VALID(v2)
+    env_v1 = _make_env(1, v1_hex)
+    env_inv = _make_env(2, invalid_spike_hex)
+    env_v2 = _make_env(3, v2_hex)
+    norm_with_inv.normalize(session_id=77, frame=parse_envelope(env_v1), envelope=env_v1)
+    inv_reading, inv_candidates = norm_with_inv.normalize_with_candidate(
+        session_id=77, frame=parse_envelope(env_inv), envelope=env_inv
+    )
+    assert inv_reading.quality_status == QualityStatus.INVALID
+    assert inv_candidates == {}
+    res_a = norm_with_inv.normalize(session_id=77, frame=parse_envelope(env_v2), envelope=env_v2)
+
+    # Sequence B: VALID(v1) -> VALID(v2)
+    norm_clean.normalize(session_id=77, frame=parse_envelope(env_v1), envelope=env_v1)
+    res_b = norm_clean.normalize(session_id=77, frame=parse_envelope(env_v2), envelope=env_v2)
+
+    assert res_a.ph_value == res_b.ph_value
+    assert res_a.ros_umol == res_b.ros_umol
+    assert res_a.glucose_mmol == res_b.glucose_mmol
+    assert res_a.temp_c == res_b.temp_c
+    assert res_a.humidity_pct == res_b.humidity_pct
+    assert res_a.conductivity_ms == res_b.conductivity_ms
+    snap_with_inv = norm_with_inv.kalman_bank.snapshot_session(77)
+    snap_clean = norm_clean.kalman_bank.snapshot_session(77)
+    assert snap_with_inv == snap_clean
+
+
+async def test_p0_04_session_cleanup_cross_wound_rollback_and_multi_device_isolation(
+    test_settings: Settings,
+    db_manager: DatabaseManager,
+) -> None:
+    """P0-04: Verify post-commit session reset, cross-wound reuse, 409 retention & isolation."""
+    await seed_demo_data_if_empty(db_manager, test_settings)
+    async with db_manager.sessionmaker() as session:
+        session.add_all(
+            [
+                Patch(
+                    patch_sn=f"WM-P004-2026-{i:03d}",
+                    batch_no="B2026-P004",
+                    patch_model="CHRONIC",
+                    status="UNUSED",
+                )
+                for i in range(1, 4)
+            ]
+        )
+        await session.commit()
+
+    app = create_app(settings=test_settings, db=db_manager)
+    pipeline = TelemetryPipeline()
+    app.state.telemetry_pipeline = pipeline
+
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        doc_headers = await _auth_headers(client, "dr.lin", "WeimeiDoctor#2026")
+        patients = (await client.get("/api/v1/patients", headers=doc_headers)).json()
+        wound1 = patients[0]["wounds"][0]
+        wound2 = patients[1]["wounds"][0]
+        s1_info = wound1["active_session"]
+        w2_sess_info = wound2["active_session"]
+        assert s1_info is not None and w2_sess_info is not None
+        s1_id: int = s1_info["id"]
+        dev1_uid: str = s1_info["device_uid"]
+        dev1_id: int = s1_info["device_id"]
+        dev2_uid: str = w2_sess_info["device_uid"]
+        in_use_patch_id: int = w2_sess_info["patch_id"]
+
+        # 1. Record high pH=9.0 in S1
+        raw_ph_9, raw_glu_ok, raw_ros_ok, raw_ide_ok = physical_to_raw_signals(
+            ph_value=9.0,
+            ros_umol=35.0,
+            glucose_mmol=5.6,
+            conductivity_ms=5.8,
+        )
+        s1_hex = encode_hex20_frame(
+            seq_no=5001,
+            raw_ph_ocp_mv=raw_ph_9,
+            raw_glucose_na=raw_glu_ok,
+            raw_ros_dpv_na=raw_ros_ok,
+            raw_ide_impedance_ohm=raw_ide_ok,
+            temp_c=36.6,
+        )
+        r_s1 = await client.post(
+            "/api/v1/telemetry/ingest",
+            headers=doc_headers,
+            json={
+                "device_uid": dev1_uid,
+                "data_source": "HARDWARE_WIFI",
+                "payload_format": "hex20",
+                "raw_hex": s1_hex,
+            },
+        )
+        assert r_s1.status_code == 200 and r_s1.json()["session_id"] == s1_id
+        s1_snapshot_before = pipeline.normalizer.kalman_bank.snapshot_session(s1_id)
+        assert s1_snapshot_before["ph"] == pytest.approx(9.0, abs=0.05)
+
+        # 2. Failed patch swap (already IN_USE patch -> 409) MUST NOT clear S1 Kalman state!
+        failed_swap = await client.post(
+            "/api/v1/monitoring-sessions",
+            headers=doc_headers,
+            json={
+                "wound_id": wound1["id"],
+                "device_id": dev1_id,
+                "patch_id": in_use_patch_id,
+                "end_reason": "PATCH_CHANGE",
+            },
+        )
+        assert failed_swap.status_code == 409
+        assert pipeline.normalizer.kalman_bank.snapshot_session(s1_id) == s1_snapshot_before
+
+        # 3. Successful patch swap S1 -> S2 clears S1 state and initializes S2 cleanly at pH=7.00
+        unused_patches = (
+            await client.get("/api/v1/patches?status=UNUSED", headers=doc_headers)
+        ).json()
+        assert len(unused_patches) >= 2
+        swap_s2 = await client.post(
+            "/api/v1/monitoring-sessions",
+            headers=doc_headers,
+            json={
+                "wound_id": wound1["id"],
+                "device_id": dev1_id,
+                "patch_id": unused_patches[0]["id"],
+                "end_reason": "PATCH_CHANGE",
+                "detail": "更换新贴片进入 S2",
+            },
+        )
+        assert swap_s2.status_code == 201, swap_s2.text
+        s2_id: int = swap_s2.json()["id"]
+        assert pipeline.normalizer.kalman_bank.snapshot_session(s1_id) == {}
+
+        raw_ph_7, _, _, _ = physical_to_raw_signals(
+            ph_value=7.0,
+            ros_umol=35.0,
+            glucose_mmol=5.6,
+            conductivity_ms=5.8,
+        )
+        s2_hex = encode_hex20_frame(
+            seq_no=5002,
+            raw_ph_ocp_mv=raw_ph_7,
+            raw_glucose_na=raw_glu_ok,
+            raw_ros_dpv_na=raw_ros_ok,
+            raw_ide_impedance_ohm=raw_ide_ok,
+            temp_c=36.5,
+        )
+        r_s2 = await client.post(
+            "/api/v1/telemetry/ingest",
+            headers=doc_headers,
+            json={
+                "device_uid": dev1_uid,
+                "data_source": "HARDWARE_WIFI",
+                "payload_format": "hex20",
+                "raw_hex": s2_hex,
+            },
+        )
+        assert r_s2.status_code == 200, r_s2.text
+        assert r_s2.json()["session_id"] == s2_id
+        assert r_s2.json()["reading"]["ph_value"] == 7.0
+        assert r_s2.json()["alerts_triggered"] == 0
+
+        # 4. Re-bind same reusable device dev1 to wound2 (new session S3) -> S2 cleared, no bleed
+        #    Prime S2 with pH=9.0 first, then move dev1 to wound2.
+        s2_spike_hex = encode_hex20_frame(
+            seq_no=5003,
+            raw_ph_ocp_mv=raw_ph_9,
+            raw_glucose_na=raw_glu_ok,
+            raw_ros_dpv_na=raw_ros_ok,
+            raw_ide_impedance_ohm=raw_ide_ok,
+            temp_c=36.6,
+        )
+        assert (
+            await client.post(
+                "/api/v1/telemetry/ingest",
+                headers=doc_headers,
+                json={
+                    "device_uid": dev1_uid,
+                    "data_source": "HARDWARE_WIFI",
+                    "payload_format": "hex20",
+                    "raw_hex": s2_spike_hex,
+                },
+            )
+        ).status_code == 200
+
+        swap_s3 = await client.post(
+            "/api/v1/monitoring-sessions",
+            headers=doc_headers,
+            json={
+                "wound_id": wound2["id"],
+                "device_id": dev1_id,
+                "patch_id": unused_patches[1]["id"],
+                "end_reason": "DEVICE_SWAP",
+                "detail": "主控板换绑至创面 2",
+            },
+        )
+        assert swap_s3.status_code == 201, swap_s3.text
+        s3_id: int = swap_s3.json()["id"]
+        assert pipeline.normalizer.kalman_bank.snapshot_session(s2_id) == {}
+
+        s3_hex = encode_hex20_frame(
+            seq_no=5004,
+            raw_ph_ocp_mv=raw_ph_7,
+            raw_glucose_na=raw_glu_ok,
+            raw_ros_dpv_na=raw_ros_ok,
+            raw_ide_impedance_ohm=raw_ide_ok,
+            temp_c=36.5,
+        )
+        r_s3 = await client.post(
+            "/api/v1/telemetry/ingest",
+            headers=doc_headers,
+            json={
+                "device_uid": dev1_uid,
+                "data_source": "HARDWARE_WIFI",
+                "payload_format": "hex20",
+                "raw_hex": s3_hex,
+            },
+        )
+        assert r_s3.status_code == 200 and r_s3.json()["session_id"] == s3_id
+        assert r_s3.json()["reading"]["ph_value"] == 7.0
+
+        # 5. Parallel multi-device ingest stays strictly isolated across different devices/sessions
+        dev3_uid = patients[2]["wounds"][0]["active_session"]["device_uid"]
+        dev4_uid = patients[3]["wounds"][0]["active_session"]["device_uid"]
+        assert len({dev1_uid, dev2_uid, dev3_uid, dev4_uid}) == 4
+
+        raw_ph_65, _, raw_ros_25, _ = physical_to_raw_signals(
+            ph_value=6.5,
+            ros_umol=25.0,
+            glucose_mmol=5.2,
+            conductivity_ms=5.5,
+        )
+        hex_dev3 = encode_hex20_frame(
+            seq_no=5101,
+            raw_ph_ocp_mv=raw_ph_9,
+            raw_glucose_na=raw_glu_ok,
+            raw_ros_dpv_na=raw_ros_ok,
+            raw_ide_impedance_ohm=raw_ide_ok,
+            temp_c=37.0,
+        )
+        hex_dev4 = encode_hex20_frame(
+            seq_no=5101,
+            raw_ph_ocp_mv=raw_ph_65,
+            raw_glucose_na=raw_glu_ok,
+            raw_ros_dpv_na=raw_ros_25,
+            raw_ide_impedance_ohm=raw_ide_ok,
+            temp_c=36.4,
+        )
+        r_d3, r_d4 = await asyncio.gather(
+            client.post(
+                "/api/v1/telemetry/ingest",
+                headers=doc_headers,
+                json={
+                    "device_uid": dev3_uid,
+                    "data_source": "HARDWARE_WIFI",
+                    "payload_format": "hex20",
+                    "raw_hex": hex_dev3,
+                },
+            ),
+            client.post(
+                "/api/v1/telemetry/ingest",
+                headers=doc_headers,
+                json={
+                    "device_uid": dev4_uid,
+                    "data_source": "HARDWARE_WIFI",
+                    "payload_format": "hex20",
+                    "raw_hex": hex_dev4,
+                },
+            ),
+        )
+        assert r_d3.status_code == 200 and r_d4.status_code == 200
+        assert r_d3.json()["reading"]["ph_value"] == pytest.approx(9.0, abs=0.05)
+        assert r_d4.json()["reading"]["ph_value"] == pytest.approx(6.5, abs=0.05)
+
+    # 6. In-flight session lock defers reset safely until lock release without leaking lock entries
+    pipeline.normalizer.kalman_bank.filter_value(session_id=999, metric_key="ph", measurement=8.8)
+    async with pipeline._acquire_session_lock(999):
+        pipeline.reset_closed_sessions([999])
+        # Deferred while lock is held
+        assert 999 in pipeline._pending_resets
+    # Automatically flushed and lock table cleaned up on release
+    assert pipeline.normalizer.kalman_bank.snapshot_session(999) == {}
+    assert 999 not in pipeline._session_locks
+    assert 999 not in pipeline._pending_resets
+
+
+async def test_p1_02_tx_rollback_concurrent_dedup_and_broadcast_isolation(
+    tmp_path: Path,
+    test_settings: Settings,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """P1-02: Verify DB rollback discards Kalman candidates, dedup updates once & WS error safe."""
+    db_file = tmp_path / "p1_02_tx_consistency.db"
+    engine = create_async_engine(
+        f"sqlite+aiosqlite:///{db_file.as_posix()}",
+        connect_args={"timeout": 10},
+    )
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+
+    file_db = DatabaseManager(settings=test_settings, engine=engine)
+    try:
+        await seed_demo_data_if_empty(file_db, test_settings)
+        app = create_app(settings=test_settings, db=file_db)
+        pipeline = TelemetryPipeline()
+        app.state.telemetry_pipeline = pipeline
+
+        raw_ph_ok, raw_glu_ok, raw_ros_30, raw_ide_ok = physical_to_raw_signals(
+            ph_value=6.80,
+            ros_umol=30.0,
+            glucose_mmol=5.5,
+            conductivity_ms=5.8,
+        )
+        _, _, raw_ros_1000, _ = physical_to_raw_signals(
+            ph_value=6.80,
+            ros_umol=1000.0,
+            glucose_mmol=5.5,
+            conductivity_ms=5.8,
+        )
+
+        def _hex_for(seq_no: int, raw_ros: float) -> str:
+            return encode_hex20_frame(
+                seq_no=seq_no,
+                raw_ph_ocp_mv=raw_ph_ok,
+                raw_glucose_na=raw_glu_ok,
+                raw_ros_dpv_na=raw_ros,
+                raw_ide_impedance_ohm=raw_ide_ok,
+                temp_c=36.5,
+            )
+
+        async with AsyncClient(
+            transport=ASGITransport(app=app, raise_app_exceptions=False),
+            base_url="http://test",
+        ) as client:
+            doc_headers = await _auth_headers(client, "dr.lin", "WeimeiDoctor#2026")
+            device_uid = "ESP32-WM-104"
+
+            # 1. Frame A (ROS=30.0) succeeds and initializes Kalman state to 30.0
+            r_a = await client.post(
+                "/api/v1/telemetry/ingest",
+                headers=doc_headers,
+                json={
+                    "device_uid": device_uid,
+                    "data_source": "HARDWARE_WIFI",
+                    "payload_format": "hex20",
+                    "raw_hex": _hex_for(6001, raw_ros_30),
+                },
+            )
+            assert r_a.status_code == 200, r_a.text
+            session_id: int = r_a.json()["session_id"]
+            assert r_a.json()["reading"]["ros_umol"] == 30.0
+            snap_after_a = dict(pipeline.normalizer.kalman_bank.snapshot_session(session_id))
+
+            # 2. Frame B (ROS=1000.0) fails in persist_reading -> DB rolled back & Kalman intact
+            orig_persist = pipeline_module.persist_reading
+
+            async def _boom_persist(*args: Any, **kwargs: Any) -> Any:
+                raise RuntimeError("simulated DB persist failure")
+
+            monkeypatch.setattr(pipeline_module, "persist_reading", _boom_persist)
+            r_b_persist = await client.post(
+                "/api/v1/telemetry/ingest",
+                headers=doc_headers,
+                json={
+                    "device_uid": device_uid,
+                    "data_source": "HARDWARE_WIFI",
+                    "payload_format": "hex20",
+                    "raw_hex": _hex_for(6002, raw_ros_1000),
+                },
+            )
+            assert r_b_persist.status_code == 500
+            monkeypatch.setattr(pipeline_module, "persist_reading", orig_persist)
+            assert pipeline.normalizer.kalman_bank.snapshot_session(session_id) == snap_after_a
+
+            # 3. Frame B2 (ROS=1000.0) fails in run_kinetics_assessment -> rolled back & intact
+            orig_kinetics = pipeline_module.run_kinetics_assessment
+
+            async def _boom_kinetics(*args: Any, **kwargs: Any) -> Any:
+                raise RuntimeError("simulated kinetics failure")
+
+            monkeypatch.setattr(pipeline_module, "run_kinetics_assessment", _boom_kinetics)
+            r_b_kin = await client.post(
+                "/api/v1/telemetry/ingest",
+                headers=doc_headers,
+                json={
+                    "device_uid": device_uid,
+                    "data_source": "HARDWARE_WIFI",
+                    "payload_format": "hex20",
+                    "raw_hex": _hex_for(6003, raw_ros_1000),
+                },
+            )
+            assert r_b_kin.status_code == 500
+            monkeypatch.setattr(pipeline_module, "run_kinetics_assessment", orig_kinetics)
+            assert pipeline.normalizer.kalman_bank.snapshot_session(session_id) == snap_after_a
+
+            # 4. Frame B3 (ROS=1000.0) fails in evaluate_alerts -> rolled back & Kalman intact
+            orig_alerts = pipeline_module.evaluate_alerts
+
+            async def _boom_alerts(*args: Any, **kwargs: Any) -> Any:
+                raise RuntimeError("simulated alert engine failure")
+
+            monkeypatch.setattr(pipeline_module, "evaluate_alerts", _boom_alerts)
+            r_b_alert = await client.post(
+                "/api/v1/telemetry/ingest",
+                headers=doc_headers,
+                json={
+                    "device_uid": device_uid,
+                    "data_source": "HARDWARE_WIFI",
+                    "payload_format": "hex20",
+                    "raw_hex": _hex_for(6004, raw_ros_1000),
+                },
+            )
+            assert r_b_alert.status_code == 500
+            monkeypatch.setattr(pipeline_module, "evaluate_alerts", orig_alerts)
+            assert pipeline.normalizer.kalman_bank.snapshot_session(session_id) == snap_after_a
+
+            # Confirm none of the failed frames were committed to DB
+            async with file_db.sessionmaker() as session:
+                failed_cnt = int(
+                    (
+                        await session.scalar(
+                            select(func.count(SensorReading.id)).where(
+                                SensorReading.session_id == session_id,
+                                SensorReading.seq_no.in_([6002, 6003, 6004]),
+                            )
+                        )
+                    )
+                    or 0
+                )
+                assert failed_cnt == 0
+
+            # 5. Frame C (ROS=30.0) MUST still filter to 30.0 (zero pollution from failed frames)
+            r_c = await client.post(
+                "/api/v1/telemetry/ingest",
+                headers=doc_headers,
+                json={
+                    "device_uid": device_uid,
+                    "data_source": "HARDWARE_WIFI",
+                    "payload_format": "hex20",
+                    "raw_hex": _hex_for(6005, raw_ros_30),
+                },
+            )
+            assert r_c.status_code == 200, r_c.text
+            assert r_c.json()["reading"]["ros_umol"] == 30.0
+
+            # 6. Concurrent duplicate frames with same (session_id, seq_no) update Kalman ONCE
+            _, _, raw_ros_200, _ = physical_to_raw_signals(
+                ph_value=6.80,
+                ros_umol=200.0,
+                glucose_mmol=5.5,
+                conductivity_ms=5.8,
+            )
+            # Compute expected exact single-update ROS estimate on a reference Kalman bank
+            ref_bank = DeviceKalmanBank()
+            ref_bank.filter_value(session_id, "ros", 30.0)
+            ref_bank.filter_value(session_id, "ros", 30.0)
+            expected_single_update = round(ref_bank.filter_value(session_id, "ros", 200.0), 1)
+            expected_double_update = round(ref_bank.filter_value(session_id, "ros", 200.0), 1)
+            assert expected_single_update != expected_double_update
+
+            dup_hex = _hex_for(6006, raw_ros_200)
+            dup_resps = await asyncio.gather(
+                *[
+                    client.post(
+                        "/api/v1/telemetry/ingest",
+                        headers=doc_headers,
+                        json={
+                            "device_uid": device_uid,
+                            "data_source": "HARDWARE_WIFI",
+                            "payload_format": "hex20",
+                            "raw_hex": dup_hex,
+                        },
+                    )
+                    for _ in range(4)
+                ]
+            )
+            assert all(r.status_code == 200 for r in dup_resps)
+            dedup_flags = [r.json()["deduplicated"] for r in dup_resps]
+            assert dedup_flags.count(False) == 1
+            assert dedup_flags.count(True) == 3
+
+            # Verify Kalman bank was updated strictly once (not 4 times!)
+            actual_ros_state = round(
+                pipeline.normalizer.kalman_bank.snapshot_session(session_id)["ros"], 1
+            )
+            assert actual_ros_state == expected_single_update
+            assert pipeline._session_locks == {}
+
+            # 7. Post-commit WebSocket broadcast failure must NOT roll back DB or Kalman state
+            async def _boom_broadcast(*args: Any, **kwargs: Any) -> int:
+                raise RuntimeError("simulated websocket broadcast failure")
+
+            monkeypatch.setattr(pipeline.broker, "broadcast_event", _boom_broadcast)
+            _, _, raw_ros_80, _ = physical_to_raw_signals(
+                ph_value=6.80,
+                ros_umol=80.0,
+                glucose_mmol=5.5,
+                conductivity_ms=5.8,
+            )
+            r_ws_fail = await client.post(
+                "/api/v1/telemetry/ingest",
+                headers=doc_headers,
+                json={
+                    "device_uid": device_uid,
+                    "data_source": "HARDWARE_WIFI",
+                    "payload_format": "hex20",
+                    "raw_hex": _hex_for(6007, raw_ros_80),
+                },
+            )
+            assert r_ws_fail.status_code == 200, r_ws_fail.text
+            ws_body = r_ws_fail.json()
+            assert ws_body["accepted"] is True
+            # DB row is committed and persisted
+            async with file_db.sessionmaker() as session:
+                saved = await session.scalar(
+                    select(SensorReading).where(SensorReading.id == ws_body["reading_id"])
+                )
+                assert saved is not None and saved.seq_no == 6007
+            # Kalman state moved toward 80.0 (published and NOT rolled back)
+            ros_after_ws_fail = pipeline.normalizer.kalman_bank.snapshot_session(session_id)["ros"]
+            assert ros_after_ws_fail < actual_ros_state
+            assert round(ros_after_ws_fail, 1) == ws_body["reading"]["ros_umol"]
+            assert pipeline._session_locks == {}
+    finally:
+        await file_db.close()

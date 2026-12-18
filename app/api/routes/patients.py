@@ -2,7 +2,7 @@
 
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, Query, status
+from fastapi import APIRouter, Depends, Query, Request, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import (
@@ -38,6 +38,7 @@ from app.services.clinical_service import (
     list_patients_for_user,
     list_wound_measurements,
 )
+from app.services.telemetry.pipeline import TelemetryPipeline
 
 router = APIRouter(tags=["patients-wounds"])
 
@@ -166,8 +167,17 @@ async def get_patches(
 )
 async def post_monitoring_session(
     payload: MonitoringSessionCreateRequest,
+    request: Request,
     doctor: Annotated[TokenPayload, Depends(require_doctor)],
     session: Annotated[AsyncSession, Depends(get_db_session)],
 ) -> MonitoringSessionResponse:
     """Atomically start a new ternary monitoring session (closes previous & logs PATCH_CHANGE)."""
-    return await create_monitoring_session(session, doctor, payload)
+    resp = await create_monitoring_session(session, doctor, payload)
+    closed_ids = [sid for sid in resp.closed_session_ids if sid != resp.id]
+    if closed_ids:
+        pipeline: TelemetryPipeline | None = getattr(
+            request.app.state, "telemetry_pipeline", None
+        )
+        if pipeline is not None:
+            pipeline.reset_closed_sessions(closed_ids)
+    return resp
