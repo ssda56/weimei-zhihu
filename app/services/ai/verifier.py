@@ -251,7 +251,8 @@ def _check_layer2_citations(
     if invalid_ids:
         for bad_id in invalid_ids:
             markdown = markdown.replace(f"[{bad_id}]", "")
-        corrections.append(f"已自动剔除不存在或越界的引用编号：{invalid_ids}")
+        id_list_str = ", ".join(f"#{cid}" for cid in invalid_ids)
+        corrections.append(f"已自动剔除不存在或越界的引用编号：{id_list_str}")
 
     detail = VerificationLayerDetail(
         layer="citation_check",
