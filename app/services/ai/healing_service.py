@@ -1,7 +1,8 @@
 """Branch 2: Longitudinal wound healing assessment & LACS/ZFMs kinetics summary."""
 
+import math
 from datetime import datetime
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 from sqlalchemy import desc, select
@@ -24,6 +25,10 @@ from app.services.data_provenance import (
     resolve_telemetry_context,
 )
 
+ForecastStatus = Literal[
+    "ELIGIBLE", "INSUFFICIENT_DATA", "ZERO_AREA_PENDING_CONFIRMATION", "NON_DECREASING_AREA"
+]
+
 
 class HealingAssessmentResult(BaseModel):
     """Structured Branch 2 output covering area measurements, kinetics, and sufficiency."""
@@ -41,6 +46,7 @@ class HealingAssessmentResult(BaseModel):
     measurement_count: int = 0
     measurement_span_hours: float = 0.0
     forecast_eligible: bool = False
+    forecast_status: ForecastStatus = "INSUFFICIENT_DATA"
     predicted_healing_days: float | None = None
     predicted_healing_range_days: tuple[float, float] | None = None
     missing_sufficiency_items: list[str] = Field(default_factory=list)
@@ -151,13 +157,15 @@ async def analyze_wound_healing(
 
     latest_kin = kinetics_rows[-1] if kinetics_rows else None
     measurement_count = len(measurements)
-    span_hours = (
-        round(
-            (measurements[-1].measured_at - measurements[0].measured_at).total_seconds() / 3600.0,
-            1,
-        )
+    raw_span_seconds = (
+        (measurements[-1].measured_at - measurements[0].measured_at).total_seconds()
         if measurement_count >= 2
         else 0.0
+    )
+    raw_span_hours = raw_span_seconds / 3600.0
+    sufficient_span = raw_span_seconds >= 24 * 3600
+    span_hours = (
+        round(raw_span_hours, 1) if sufficient_span else math.floor(raw_span_hours * 10) / 10
     )
 
     latest_area = measurements[-1].area_cm2 if measurements else None
@@ -170,7 +178,7 @@ async def analyze_wound_healing(
 
     # Individual linear area regression (cm^2/day) — never applies fixed -40% study shortcuts!
     slope_per_day: float | None = None
-    if measurement_count >= 2 and span_hours >= 24.0:
+    if sufficient_span:
         t0 = measurements[0].measured_at
         xs = [(m.measured_at - t0).total_seconds() / 86400.0 for m in measurements]
         ys = [m.area_cm2 for m in measurements]
@@ -186,7 +194,7 @@ async def analyze_wound_healing(
     missing_items: list[str] = []
     if measurement_count < 2:
         missing_items.append("创面宏观测量随访记录不足 2 次（当前无法进行个体面积衰减拟合）")
-    elif span_hours < 24.0:
+    elif not sufficient_span:
         missing_items.append("创面测量时间跨度不足 24 小时（需至少间隔 24h 的纵向随访测量）")
 
     if recent_24h_valid_readings is not None and recent_24h_valid_readings < 3:
@@ -197,18 +205,20 @@ async def analyze_wound_healing(
     forecast_eligible = len(missing_items) == 0
     predicted_days: float | None = None
     predicted_range: tuple[float, float] | None = None
-    if forecast_eligible and latest_area is not None and slope_per_day is not None:
-        if slope_per_day < -0.02:
+    forecast_status: ForecastStatus = "INSUFFICIENT_DATA"
+    if forecast_eligible and latest_area is not None:
+        if latest_area <= 0:
+            forecast_status = "ZERO_AREA_PENDING_CONFIRMATION"
+        elif slope_per_day is None or slope_per_day >= -0.02:
+            forecast_status = "NON_DECREASING_AREA"
+        else:
+            forecast_status = "ELIGIBLE"
             raw_days = latest_area / abs(slope_per_day)
             predicted_days = round(min(120.0, max(2.0, raw_days)), 1)
             predicted_range = (
                 round(max(1.0, predicted_days * 0.8), 1),
                 round(min(150.0, predicted_days * 1.25), 1),
             )
-        else:
-            # Area is static or expanding — do not fabricate optimistic healing days
-            predicted_days = None
-            predicted_range = None
 
     # Generate objective LACS release observation note
     if latest_kin is None:
@@ -269,6 +279,7 @@ async def analyze_wound_healing(
         measurement_count=measurement_count,
         measurement_span_hours=span_hours,
         forecast_eligible=forecast_eligible,
+        forecast_status=forecast_status,
         predicted_healing_days=predicted_days,
         predicted_healing_range_days=predicted_range,
         missing_sufficiency_items=missing_items,

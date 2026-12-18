@@ -185,6 +185,10 @@ def _build_local_clinical_draft(
                 "请保持贴片周边皮肤干燥洁净，避免压迫牵拉创面，"
                 "并在「护理记录」中记录主观疼痛或渗液变化供医护参考。"
             )
+        if gt.healing.forecast_status == "ZERO_AREA_PENDING_CONFIRMATION":
+            care_stmt += "最新测量面积为零，暂不推算剩余愈合天数，请由主管医护检查并确认愈合状态。"
+        if not gt.evidences:
+            care_stmt += "当前知识库未检索到直接相关文献依据。"
         patient_cites = _select_aligned_citation_ids(care_stmt, gt.evidences, limit=1)
         cite_suffix = "".join(f"[{cid}]" for cid in patient_cites)
         claims.append(
@@ -415,7 +419,9 @@ def _build_local_clinical_draft(
             )
             area_note += f"，较基线变化 {gt.healing.area_change_pct:+.1f}%"
         area_note += f"，累计随访 {gt.healing.measurement_count} 次）。"
-        if gt.healing.forecast_eligible and gt.healing.predicted_healing_days is not None:
+        if gt.healing.forecast_status == "ZERO_AREA_PENDING_CONFIRMATION":
+            area_note += "不再外推剩余愈合天数，请主管医护结合床旁上皮化查体确认临床愈合状态。"
+        elif gt.healing.forecast_eligible and gt.healing.predicted_healing_days is not None:
             area_refs.append(
                 MetricReference(
                     metric_key="predicted_healing_days",
@@ -480,7 +486,9 @@ def _build_local_clinical_draft(
             "建议持续追踪 pH/ROS 微环境变化并结合床旁查体与检验指标综合调整换药或清创计划。"
         )
     else:
-        advice_stmt = "当前知识库未匹配到高相关文献片段，建议结合本科室诊疗规范与床旁查体综合决策。"
+        advice_stmt = (
+            "当前知识库未检索到直接相关文献依据，建议结合本科室诊疗规范与床旁查体综合决策。"
+        )
     claims.append(
         DraftClaim(
             statement=advice_stmt,
@@ -553,6 +561,7 @@ async def _synthesize_draft_via_llm(
             "measurement_count": gt.healing.measurement_count,
             "measurement_provenance": gt.healing.measurement_provenance,
             "forecast_eligible": gt.healing.forecast_eligible,
+            "forecast_status": gt.healing.forecast_status,
             "predicted_healing_days": gt.healing.predicted_healing_days,
             "predicted_healing_low_days": pred_lo,
             "predicted_healing_high_days": pred_hi,
@@ -660,7 +669,7 @@ async def _gather_three_way_evidence(
     source_policy: SourcePolicy = "auto",
     transport: httpx.AsyncBaseTransport | None = None,
 ) -> tuple[TrendAnalysisResult, HealingAssessmentResult, list[LiteratureEvidence]]:
-    """Run Trend, Healing, and RAG branches concurrently via `asyncio.gather()`."""
+    """Collect all three evidence branches and drain siblings on failure or cancellation."""
 
     async def _branch_trend() -> TrendAnalysisResult:
         async with db.sessionmaker() as s:
@@ -691,11 +700,29 @@ async def _gather_three_way_evidence(
                 transport=transport,
             )
 
-    trend_res, healing_res, evidences = await asyncio.gather(
-        _branch_trend(),
-        _branch_healing(),
-        _branch_rag(),
-    )
+    trend_task = asyncio.create_task(_branch_trend())
+    healing_task = asyncio.create_task(_branch_healing())
+    rag_task = asyncio.create_task(_branch_rag())
+    branches = (trend_task, healing_task, rag_task)
+    try:
+        # Wait without propagating cancellation into concurrent database operations.
+        done, _ = await asyncio.wait(branches, return_when=asyncio.FIRST_EXCEPTION)
+        for completed in done:
+            completed.result()  # Propagate the failure before reading any unfinished result.
+    finally:
+        pending = [branch for branch in branches if not branch.done()]
+        if pending and settings.db_backend == "sqlite":
+            # In-memory SQLite shares one connection. Let short queries drain before
+            # cancelling siblings so they do not invalidate the same connection twice.
+            await asyncio.wait(pending, timeout=0.25)
+        for branch in branches:
+            if not branch.done():
+                branch.cancel()
+            await asyncio.gather(branch, return_exceptions=True)
+
+    trend_res = trend_task.result()
+    healing_res = healing_task.result()
+    evidences = rag_task.result()
 
     # Reconcile recent 24h valid reading sufficiency into HealingAssessmentResult
     if trend_res.recent_24h_valid_count < 3:
@@ -706,6 +733,7 @@ async def _gather_three_way_evidence(
         if msg not in healing_res.missing_sufficiency_items:
             healing_res.missing_sufficiency_items.append(msg)
         healing_res.forecast_eligible = False
+        healing_res.forecast_status = "INSUFFICIENT_DATA"
         healing_res.predicted_healing_days = None
         healing_res.predicted_healing_range_days = None
 
@@ -833,6 +861,15 @@ async def execute_verified_pipeline(
     )
 
 
+_STREAM_ERRORS = {
+    "evidence_error": "监测资料或文献查询失败，请稍后重试。",
+    "chart_error": "分析图表生成失败，请重试。",
+    "verification_error": "分析内容未能完成核验，请重试。",
+    "persistence_error": "本次分析未能保存，请稍后重试。",
+    "pipeline_error": "分析请求中断，请重试。",
+}
+
+
 async def stream_verified_chat_sse(
     db: DatabaseManager,
     *,
@@ -855,169 +892,215 @@ async def stream_verified_chat_sse(
         for k, (lbl, sub) in _STAGE_LABELS.items()
     ]
 
+    active_stage_idx = 0
+    pending_tasks: set[asyncio.Task[Any]] = set()
+
+    async def _heartbeats(task: asyncio.Task[Any]) -> AsyncIterator[str]:
+        pending_tasks.add(task)
+        while not task.done():
+            done, _ = await asyncio.wait({task}, timeout=3.0)
+            if not done:
+                yield ": keepalive\n\n"
+
     def _step_event(idx: int, status_str: str, duration_ms: int | None = None) -> str:
+        nonlocal active_stage_idx
+        active_stage_idx = idx
         steps[idx] = {**steps[idx], "status": status_str}
         if duration_ms is not None:
             steps[idx]["duration_ms"] = duration_ms
         return _format_sse("stage", {"steps": list(steps), "active_stage": steps[idx]["key"]})
 
-    # Stage 0: Intent (with SSE keepalive heartbeats to prevent proxy/NAT idle drops)
-    yield _step_event(0, "running")
-    t0 = time.perf_counter()
-    intent_task = asyncio.create_task(
-        route_intent(
-            question=question,
-            wound_type=wound.wound_type,
-            role=current_user.role,
-            settings=settings,
-            explicit_hours=explicit_hours,
-            transport=transport,
-        )
-    )
-    while not intent_task.done():
-        intent_done, _ = await asyncio.wait({intent_task}, timeout=3.0)
-        if not intent_done:
-            yield ": keepalive\n\n"
-    intent = intent_task.result()
-    yield _step_event(0, "done", max(1, int((time.perf_counter() - t0) * 1000)))
-
-    # Stage 1: 3-Way Parallel Evidence
-    yield _step_event(1, "running")
-    t1 = time.perf_counter()
-    trend_res, healing_res, evidences = await _gather_three_way_evidence(
-        db,
-        wound=wound,
-        intent=intent,
-        settings=settings,
-        source_policy=source_policy,
-        transport=transport,
-    )
-    yield _step_event(1, "done", max(1, int((time.perf_counter() - t1) * 1000)))
-
-    # Stage 2: Aggregate GroundTruth
-    yield _step_event(2, "running")
-    t2 = time.perf_counter()
-    gt = ClinicalGroundTruth(
-        wound_id=wound.id,
-        wound_code=wound.wound_code,
-        wound_type=wound.wound_type,
-        wound_site=wound.wound_site,
-        role=current_user.role,
-        intent=intent,
-        trend=trend_res,
-        healing=healing_res,
-        evidences=evidences,
-    )
-    yield _step_event(2, "done", max(1, int((time.perf_counter() - t2) * 1000)))
-
-    # Stage 3: Buffered StructuredClinicalDraft (NEVER streamed before verification!)
-    yield _step_event(3, "running")
-    t3 = time.perf_counter()
-    draft_task = asyncio.create_task(
-        _synthesize_draft_via_llm(question, gt, settings, transport=transport)
-    )
-    while not draft_task.done():
-        draft_done, _ = await asyncio.wait({draft_task}, timeout=3.0)
-        if not draft_done:
-            yield ": keepalive\n\n"
-    draft, model_used = draft_task.result()
-    yield _step_event(3, "done", max(1, int((time.perf_counter() - t3) * 1000)))
-
-    # Stage 4: 5-Layer Deterministic Verification + max 1 silent Repair Retry
-    yield _step_event(4, "running")
-    t4 = time.perf_counter()
-    verification = verify_clinical_draft(draft, gt)
-    repair_retry_count = 0
-    if (
-        verification.status == VerificationStatus.FAILED
-        and settings.ai_max_repair_retries > 0
-        and settings.ai_llm_enabled
-    ):
-        repair_retry_count = 1
-        failed_feedback = "；".join(
-            layer.message for layer in verification.layers if not layer.passed
-        )
-        repair_task = asyncio.create_task(
-            _synthesize_draft_via_llm(
-                question,
-                gt,
-                settings,
-                repair_feedback=failed_feedback,
+    code = "pipeline_error"
+    try:
+        # Stage 0: Intent (with SSE keepalive heartbeats to prevent proxy/NAT idle drops)
+        yield _step_event(0, "running")
+        t0 = time.perf_counter()
+        intent_task = asyncio.create_task(
+            route_intent(
+                question=question,
+                wound_type=wound.wound_type,
+                role=current_user.role,
+                settings=settings,
+                explicit_hours=explicit_hours,
                 transport=transport,
             )
         )
-        while not repair_task.done():
-            repair_done, _ = await asyncio.wait({repair_task}, timeout=3.0)
-            if not repair_done:
-                yield ": keepalive\n\n"
-        repaired_draft, model_used = repair_task.result()
-        verification = verify_clinical_draft(repaired_draft, gt)
+        async for heartbeat in _heartbeats(intent_task):
+            yield heartbeat
+        intent = intent_task.result()
+        yield _step_event(0, "done", max(1, int((time.perf_counter() - t0) * 1000)))
 
-    verify_step_status = (
-        "done"
-        if verification.status == VerificationStatus.PASSED
-        else (
-            "warn"
-            if verification.status in {VerificationStatus.PARTIAL, VerificationStatus.CORRECTED}
-            else "error"
+        # Stage 1: 3-Way Parallel Evidence
+        yield _step_event(1, "running")
+        t1 = time.perf_counter()
+        code = "evidence_error"
+        evidence_task = asyncio.create_task(
+            _gather_three_way_evidence(
+                db,
+                wound=wound,
+                intent=intent,
+                settings=settings,
+                source_policy=source_policy,
+                transport=transport,
+            )
         )
-    )
-    yield _step_event(4, verify_step_status, max(1, int((time.perf_counter() - t4) * 1000)))
+        async for heartbeat in _heartbeats(evidence_task):
+            yield heartbeat
+        trend_res, healing_res, evidences = evidence_task.result()
+        code = "pipeline_error"
+        yield _step_event(1, "done", max(1, int((time.perf_counter() - t1) * 1000)))
 
-    # === STRICT VERIFY-BEFORE-EMIT ORDER ===
-    # 1) Emit `verification` FIRST (before any response text!)
-    ver_payload = verification.model_dump(mode="json")
-    ver_payload["repair_retry_count"] = repair_retry_count
-    yield _format_sse("verification", ver_payload)
+        # Stage 2: Aggregate GroundTruth
+        yield _step_event(2, "running")
+        t2 = time.perf_counter()
+        gt = ClinicalGroundTruth(
+            wound_id=wound.id,
+            wound_code=wound.wound_code,
+            wound_type=wound.wound_type,
+            wound_site=wound.wound_site,
+            role=current_user.role,
+            intent=intent,
+            trend=trend_res,
+            healing=healing_res,
+            evidences=evidences,
+        )
+        yield _step_event(2, "done", max(1, int((time.perf_counter() - t2) * 1000)))
 
-    # 2) Emit `verified_chunk` ONLY with verified_markdown
-    full_md = verification.verified_markdown
-    chunk_size = 120
-    for idx in range(0, max(1, len(full_md)), chunk_size):
-        piece = full_md[idx : idx + chunk_size]
+        # Stage 3: Buffered StructuredClinicalDraft (NEVER streamed before verification!)
+        yield _step_event(3, "running")
+        t3 = time.perf_counter()
+        code = "verification_error"
+        draft_task = asyncio.create_task(
+            _synthesize_draft_via_llm(question, gt, settings, transport=transport)
+        )
+        async for heartbeat in _heartbeats(draft_task):
+            yield heartbeat
+        draft, model_used = draft_task.result()
+        yield _step_event(3, "done", max(1, int((time.perf_counter() - t3) * 1000)))
+
+        # Stage 4: 5-Layer Deterministic Verification + max 1 silent Repair Retry
+        yield _step_event(4, "running")
+        t4 = time.perf_counter()
+        verification = verify_clinical_draft(draft, gt)
+        repair_retry_count = 0
+        if (
+            verification.status == VerificationStatus.FAILED
+            and settings.ai_max_repair_retries > 0
+            and settings.ai_llm_enabled
+        ):
+            repair_retry_count = 1
+            failed_feedback = "；".join(
+                layer.message for layer in verification.layers if not layer.passed
+            )
+            repair_task = asyncio.create_task(
+                _synthesize_draft_via_llm(
+                    question,
+                    gt,
+                    settings,
+                    repair_feedback=failed_feedback,
+                    transport=transport,
+                )
+            )
+            async for heartbeat in _heartbeats(repair_task):
+                yield heartbeat
+            repaired_draft, model_used = repair_task.result()
+            verification = verify_clinical_draft(repaired_draft, gt)
+
+        verify_step_status = (
+            "done"
+            if verification.status == VerificationStatus.PASSED
+            else (
+                "warn"
+                if verification.status in {VerificationStatus.PARTIAL, VerificationStatus.CORRECTED}
+                else "error"
+            )
+        )
+        yield _step_event(4, verify_step_status, max(1, int((time.perf_counter() - t4) * 1000)))
+
+        active_stage_idx = 5
+        code = "chart_error"
+        charts = build_whitelisted_charts(gt)
+        chart_event = _format_sse("charts", {"charts": charts})
+        code = "pipeline_error"
+        citations_payload = [ev.model_dump(mode="json") for ev in evidences]
+        citation_event = _format_sse("citations", {"citations": citations_payload})
+
+        # === STRICT VERIFY-BEFORE-EMIT ORDER ===
+        # 1) Emit `verification` FIRST (before any response text!)
+        ver_payload = verification.model_dump(mode="json")
+        ver_payload["repair_retry_count"] = repair_retry_count
+        yield _format_sse("verification", ver_payload)
+
+        # 2) Emit `verified_chunk` ONLY with verified_markdown
+        full_md = verification.verified_markdown
+        chunk_size = 120
+        for idx in range(0, max(1, len(full_md)), chunk_size):
+            piece = full_md[idx : idx + chunk_size]
+            yield _format_sse(
+                "verified_chunk",
+                {
+                    "delta": piece,
+                    "accumulated": full_md[: idx + chunk_size],
+                },
+            )
+
+        # 3) Emit `charts`
+        yield chart_event
+
+        # 4) Emit `citations`
+        yield citation_event
+
+        # Persist session & messages
+        total_ms = max(1, int((time.perf_counter() - started) * 1000))
+        steps[5] = {**steps[5], "status": "done", "duration_ms": max(1, total_ms // 10)}
+        code = "persistence_error"
+        session_id_out, assistant_msg_id = await _persist_chat_turn(
+            db,
+            user_id=current_user.user_id,
+            wound_id=wound.id,
+            ai_session_id=ai_session_id,
+            question=question,
+            verification=verification,
+            pipeline_trace=steps,
+            charts=charts,
+            citations=citations_payload,
+            model_used=model_used,
+        )
+
+        code = "pipeline_error"
+        # 5) Emit `done`
         yield _format_sse(
-            "verified_chunk",
+            "done",
             {
-                "delta": piece,
-                "accumulated": full_md[: idx + chunk_size],
+                "ai_session_id": session_id_out,
+                "message_id": assistant_msg_id,
+                "verification_status": verification.status.value,
+                "model_used": model_used,
+                "total_duration_ms": total_ms,
             },
         )
-
-    # 3) Emit `charts`
-    charts = build_whitelisted_charts(gt)
-    yield _format_sse("charts", {"charts": charts})
-
-    # 4) Emit `citations`
-    citations_payload = [ev.model_dump(mode="json") for ev in evidences]
-    yield _format_sse("citations", {"citations": citations_payload})
-
-    # Persist session & messages
-    total_ms = max(1, int((time.perf_counter() - started) * 1000))
-    steps[5] = {**steps[5], "status": "done", "duration_ms": max(1, total_ms // 10)}
-    session_id_out, assistant_msg_id = await _persist_chat_turn(
-        db,
-        user_id=current_user.user_id,
-        wound_id=wound.id,
-        ai_session_id=ai_session_id,
-        question=question,
-        verification=verification,
-        pipeline_trace=steps,
-        charts=charts,
-        citations=citations_payload,
-        model_used=model_used,
-    )
-
-    # 5) Emit `done`
-    yield _format_sse(
-        "done",
-        {
-            "ai_session_id": session_id_out,
-            "message_id": assistant_msg_id,
-            "verification_status": verification.status.value,
-            "model_used": model_used,
-            "total_duration_ms": total_ms,
-        },
-    )
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:
+        stage = steps[active_stage_idx]["key"]
+        logger.error("ai_stream_failed", stage=stage, code=code, error_type=type(exc).__name__)
+        yield _step_event(active_stage_idx, "error")
+        yield _format_sse(
+            "error",
+            {
+                "code": code,
+                "stage": stage,
+                "message": _STREAM_ERRORS[code],
+                "persisted": False,
+                "terminal": True,
+            },
+        )
+    finally:
+        for task in pending_tasks:
+            if not task.done():
+                task.cancel()
+        if pending_tasks:
+            await asyncio.gather(*pending_tasks, return_exceptions=True)
 
 
 async def _persist_chat_turn(
@@ -1074,9 +1157,11 @@ async def _persist_chat_turn(
             model_used=model_used,
         )
         session.add(assistant_msg)
+        # Read generated IDs before commit. A post-commit refresh can fail after a durable write.
+        await session.flush()
+        ids = (ai_sess.id, assistant_msg.id)
         await session.commit()
-        await session.refresh(assistant_msg)
-        return ai_sess.id, assistant_msg.id
+        return ids
 
 
 RISK_SCORE_UNAVAILABLE_REASON = (

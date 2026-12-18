@@ -486,6 +486,7 @@ export interface StreamAiCallbacks {
   onCharts: (charts: AiChartSpec[]) => void;
   onCitations: (citations: LiteratureCitation[]) => void;
   onDone: (totalDurationMs: number) => void;
+  onError?: (error: Error) => void;
 }
 
 const STAGE_DESCRIPTIONS: Record<AiPipelineStep["key"], string> = {
@@ -533,7 +534,15 @@ export async function streamAiAnalysis(
     let buffer = "";
     let latestSteps: AiPipelineStep[] = [];
 
+    let terminal = false;
+    const fail = (message: string) => {
+      terminal = true;
+      const error = new Error(message);
+      if (!callbacks.onError) throw error;
+      callbacks.onError(error);
+    };
     const handleSseBlock = (block: string) => {
+      if (terminal) return;
       let eventName = "message";
       const dataLines: string[] = [];
       for (const line of block.split(/\r?\n/)) {
@@ -565,7 +574,10 @@ export async function streamAiAnalysis(
         callbacks.onCitations(
           (rawData.citations as Record<string, unknown>[]).map(mapEvidenceToCitation),
         );
+      } else if (eventName === "error") {
+        fail(String(rawData.message ?? "分析请求中断，请重试。"));
       } else if (eventName === "done") {
+        terminal = true;
         if (latestSteps.length > 0) {
           latestSteps = latestSteps.map((s, idx) =>
             idx === latestSteps.length - 1 ? { ...s, status: "done" } : s,
@@ -578,17 +590,30 @@ export async function streamAiAnalysis(
       }
     };
 
-    while (true) {
-      const { value, done } = await reader.read();
-      if (done) break;
-      buffer += decoder.decode(value, { stream: true });
-      const parts = buffer.split(/\r?\n\r?\n/);
-      buffer = parts.pop() ?? "";
-      for (const part of parts) {
-        if (part.trim()) handleSseBlock(part);
+    const interrupted = "分析流连接异常中断，请重试。";
+    try {
+      while (!terminal) {
+        const { value, done } = await reader.read();
+        if (done) {
+          buffer += decoder.decode();
+          if (buffer.trim()) handleSseBlock(buffer);
+          if (!terminal) fail(interrupted);
+          break;
+        }
+        buffer += decoder.decode(value, { stream: true });
+        const parts = buffer.split(/\r?\n\r?\n/);
+        buffer = parts.pop() ?? "";
+        for (const part of parts) {
+          if (part.trim()) handleSseBlock(part);
+        }
       }
+    } catch (error) {
+      if (terminal || signal?.aborted) throw error;
+      fail(interrupted);
+    } finally {
+      void reader.cancel().catch(() => undefined);
+      reader.releaseLock();
     }
-    if (buffer.trim()) handleSseBlock(buffer);
     return;
   }
 
