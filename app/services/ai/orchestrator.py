@@ -34,6 +34,7 @@ from app.services.ai.schemas import (
 from app.services.ai.trend_service import TrendAnalysisResult, analyze_wound_trends
 from app.services.ai.verifier import (
     ClinicalGroundTruth,
+    render_verified_markdown_from_claims,
     verify_clinical_draft,
 )
 from app.services.data_provenance import SourcePolicy
@@ -71,6 +72,51 @@ def _format_sse(event: str, data: Any) -> str:
     return f"event: {event}\ndata: {payload}\n\n"
 
 
+_TOPICAL_CHECK_TERMS: tuple[str, ...] = (
+    "ph",
+    "ros",
+    "lacs",
+    "zfms",
+    "pod",
+    "sod",
+    "mrsa",
+    "感染",
+    "愈合",
+    "糖尿病",
+    "压疮",
+    "切口",
+    "渗出",
+    "清创",
+    "换药",
+    "温度",
+    "血糖",
+    "纳米酶",
+    "稳定",
+    "生物膜",
+)
+
+
+def _select_aligned_citation_ids(
+    statement: str,
+    evidences: list[LiteratureEvidence],
+    *,
+    limit: int = 2,
+) -> list[int]:
+    """Select retrieved citation IDs that share topical overlap with `statement`."""
+    stmt_lower = statement.lower()
+    stmt_terms = {t for t in _TOPICAL_CHECK_TERMS if t in stmt_lower}
+    selected: list[int] = []
+    for ev in evidences:
+        if len(selected) >= limit:
+            break
+        ev_text = (
+            f"{ev.title} {ev.excerpt} {ev.parent_context} {' '.join(ev.supported_assertions)}"
+        ).lower()
+        if not stmt_terms or any(t in ev_text for t in stmt_terms):
+            selected.append(ev.citation_id)
+    return selected
+
+
 def _build_local_clinical_draft(
     question: str,
     gt: ClinicalGroundTruth,
@@ -78,13 +124,8 @@ def _build_local_clinical_draft(
     """Deterministic GroundTruth-grounded draft synthesis (zero-network offline fallback)."""
     window_str = f"{gt.intent.time_window_hours}h"
     claims: list[DraftClaim] = []
-    sections: list[str] = []
-
-    cite_ids = [ev.citation_id for ev in gt.evidences[:2]]
-    cite_suffix = "".join(f"[{cid}]" for cid in cite_ids)
 
     if gt.role == UserRole.PATIENT:
-        sections.append(f"### 居家创面护理客观解读（创面 `{gt.wound_code}`）")
         if gt.trend.metrics:
             ph_stat = gt.trend.metrics.get("ph")
             temp_stat = gt.trend.metrics.get("temp")
@@ -97,6 +138,8 @@ def _build_local_clinical_draft(
                         value=ph_stat.latest,
                         unit=METRIC_REGISTRY["ph"].unit,
                         time_window=window_str,
+                        stat_type="latest",
+                        data_source=gt.trend.latest_data_source,
                     )
                 )
                 snap_parts.append(f"创面酸碱度 **pH {ph_stat.latest:.2f}**")
@@ -107,23 +150,25 @@ def _build_local_clinical_draft(
                         value=temp_stat.latest,
                         unit=METRIC_REGISTRY["temp"].unit,
                         time_window=window_str,
+                        stat_type="latest",
+                        data_source=gt.trend.latest_data_source,
                     )
                 )
                 snap_parts.append(f"局部温度 **{temp_stat.latest:.2f} °C**")
-            stmt = (
-                f"近 {window_str} 本人授权监测快照（VALID {gt.trend.valid_count} 条）："
-                + "、".join(snap_parts)
-                + "。"
-            )
-            claims.append(
-                DraftClaim(
-                    statement=stmt,
-                    claim_type="OBSERVATION",
-                    metric_refs=refs,
-                    citation_ids=[],
+            if snap_parts:
+                stmt = (
+                    f"近 {window_str} 本人授权监测快照（VALID {gt.trend.valid_count} 条）："
+                    + "、".join(snap_parts)
+                    + "。"
                 )
-            )
-            sections.append(f"- **监测快照**：{stmt}")
+                claims.append(
+                    DraftClaim(
+                        statement=stmt,
+                        claim_type="OBSERVATION",
+                        metric_refs=refs,
+                        citation_ids=[],
+                    )
+                )
 
         if "洗澡" in question or "防水" in question:
             care_stmt = (
@@ -140,24 +185,22 @@ def _build_local_clinical_draft(
                 "请保持贴片周边皮肤干燥洁净，避免压迫牵拉创面，"
                 "并在「护理记录」中记录主观疼痛或渗液变化供医护参考。"
             )
+        patient_cites = _select_aligned_citation_ids(care_stmt, gt.evidences, limit=1)
+        cite_suffix = "".join(f"[{cid}]" for cid in patient_cites)
         claims.append(
             DraftClaim(
-                statement=care_stmt,
+                statement=f"{care_stmt[:-1]}{cite_suffix}。" if cite_suffix else care_stmt,
                 claim_type="CARE_ADVICE",
                 metric_refs=[],
-                citation_ids=cite_ids[:1],
+                citation_ids=patient_cites,
             )
         )
-        sections.append(f"- **居家护理提示**：{care_stmt}{f'[{cite_ids[0]}]' if cite_ids else ''}")
-        sections.append(
-            "- **居家安全提醒**：AI 护理助手不提供确诊诊断或处方药物调整；"
-            "如出现红肿加剧、发热或明显跳痛，请立即点击「一键 SOS」或前往医院就诊。"
+        return StructuredClinicalDraft(
+            claims=claims,
+            summary_md=render_verified_markdown_from_claims(claims, gt),
         )
-        return StructuredClinicalDraft(claims=claims, summary_md="\n\n".join(sections))
 
-    # Clinician (DOCTOR) structured draft
-    sections.append(f"### {gt.wound_site}（`{gt.wound_code}`）近 {window_str} 微环境与临床辅助分析")
-
+    # Clinician (DOCTOR) structured draft: every clinical figure bound to MetricReference
     if gt.trend.metrics:
         obs_refs: list[MetricReference] = []
         obs_parts: list[str] = []
@@ -172,6 +215,18 @@ def _build_local_clinical_draft(
                     value=stat.latest,
                     unit=spec.unit,
                     time_window=window_str,
+                    stat_type="latest",
+                    data_source=gt.trend.latest_data_source,
+                )
+            )
+            obs_refs.append(
+                MetricReference(
+                    metric_key=key,
+                    value=stat.mean,
+                    unit=spec.unit,
+                    time_window=window_str,
+                    stat_type="mean",
+                    data_source=gt.trend.latest_data_source,
                 )
             )
             dir_cn = {"rising": "上升", "falling": "下降", "stable": "平稳"}.get(
@@ -179,7 +234,7 @@ def _build_local_clinical_draft(
             )
             obs_parts.append(
                 f"{spec.label} **{stat.latest:.{spec.precision}f} {spec.unit}**"
-                f"（均值 {stat.mean:.{spec.precision}f}，趋势{dir_cn}）"
+                f"（均值 {stat.mean:.{spec.precision}f} {spec.unit}，趋势{dir_cn}）"
             )
 
         obs_stmt = (
@@ -195,86 +250,250 @@ def _build_local_clinical_draft(
                 citation_ids=[],
             )
         )
-        sections.append(f"#### 1. 五维微环境实测与趋势\n- {obs_stmt}")
 
         if gt.trend.temporal_associations:
-            assoc_lines = [a.association_note for a in gt.trend.temporal_associations[-2:]]
-            assoc_stmt = "；".join(assoc_lines) + "。"
+            recent_assocs = gt.trend.temporal_associations[-2:]
+            assoc_refs: list[MetricReference] = []
+            for assoc in recent_assocs:
+                for dk, dv in assoc.metric_deltas.items():
+                    dspec = METRIC_REGISTRY.get(dk)
+                    if dspec is not None:
+                        assoc_refs.append(
+                            MetricReference(
+                                metric_key=dk,
+                                value=dv,
+                                unit=dspec.unit,
+                                time_window=window_str,
+                                stat_type="delta",
+                                data_source=gt.trend.latest_data_source,
+                            )
+                        )
+            assoc_stmt = "；".join(a.association_note for a in recent_assocs) + "。"
             claims.append(
                 DraftClaim(
                     statement=assoc_stmt,
                     claim_type="TREND",
-                    metric_refs=[],
+                    metric_refs=assoc_refs,
                     citation_ids=[],
                 )
             )
-            sections.append(f"- **干预前后时间关联**：{assoc_stmt}")
 
-    # Branch 2: LACS/ZFMs kinetics & longitudinal area healing
-    kin_lines: list[str] = [
-        f"- **贴片动力学状态（`{gt.healing.model_version}`）**：{gt.healing.lacs_release_advice}"
-    ]
-    if gt.healing.latest_area_cm2 is not None:
-        area_note = (
-            f"最新实测面积 **{gt.healing.latest_area_cm2:.2f} cm²**"
-            f"（基线 {gt.healing.initial_area_cm2:.2f} cm²"
+    # Branch 2a: LACS/ZFMs kinetics assessment (bound with model_version)
+    if gt.healing.latest_lacs_release_rate_pct is not None:
+        kin_refs: list[MetricReference] = [
+            MetricReference(
+                metric_key="lacs_release_rate_pct",
+                value=gt.healing.latest_lacs_release_rate_pct,
+                unit="%",
+                time_window=window_str,
+                stat_type="latest",
+                data_source=gt.trend.latest_data_source,
+                model_version=gt.healing.model_version,
+            ),
+            MetricReference(
+                metric_key="cumulative_lacs_release_pct",
+                value=gt.healing.cumulative_lacs_release_pct,
+                unit="%",
+                time_window=window_str,
+                stat_type="value",
+                data_source=gt.trend.latest_data_source,
+                model_version=gt.healing.model_version,
+            ),
+        ]
+        kin_parts: list[str] = [
+            f"4% LACS 瞬时释药速率 **{gt.healing.latest_lacs_release_rate_pct:.1f}%**",
+            f"本会话累计释药 **{gt.healing.cumulative_lacs_release_pct:.2f}%**",
+        ]
+        if gt.healing.latest_zfms_pod_activity is not None:
+            kin_refs.append(
+                MetricReference(
+                    metric_key="zfms_pod_activity",
+                    value=gt.healing.latest_zfms_pod_activity,
+                    unit="%",
+                    time_window=window_str,
+                    stat_type="latest",
+                    data_source=gt.trend.latest_data_source,
+                    model_version=gt.healing.model_version,
+                )
+            )
+            kin_parts.append(f"ZFMs POD 活性 **{gt.healing.latest_zfms_pod_activity:.1f}%**")
+        if gt.healing.latest_zfms_sod_activity is not None:
+            kin_refs.append(
+                MetricReference(
+                    metric_key="zfms_sod_activity",
+                    value=gt.healing.latest_zfms_sod_activity,
+                    unit="%",
+                    time_window=window_str,
+                    stat_type="latest",
+                    data_source=gt.trend.latest_data_source,
+                    model_version=gt.healing.model_version,
+                )
+            )
+            kin_parts.append(f"ZFMs SOD 活性 **{gt.healing.latest_zfms_sod_activity:.1f}%**")
+        if gt.healing.latest_risk_score is not None:
+            kin_refs.append(
+                MetricReference(
+                    metric_key="risk_score",
+                    value=float(gt.healing.latest_risk_score),
+                    unit="分",
+                    time_window=window_str,
+                    stat_type="latest",
+                    data_source=gt.trend.latest_data_source,
+                    model_version=gt.healing.model_version,
+                )
+            )
+            kin_parts.append(f"综合感染风险评分 **{gt.healing.latest_risk_score} 分**")
+        kin_stmt = (
+            f"贴片动力学推演（模型 `{gt.healing.model_version}`）："
+            + "，".join(kin_parts)
+            + "；建议结合微环境变化持续复核敷料响应状态。"
         )
-        if gt.healing.area_change_pct is not None:
-            area_note += f"，较基线变化 {gt.healing.area_change_pct:+.1f}%"
-        area_note += f"，累计随访 {gt.healing.measurement_count} 次）。"
-        if gt.healing.forecast_eligible and gt.healing.predicted_healing_days is not None:
-            lo, hi = gt.healing.predicted_healing_range_days or (
-                gt.healing.predicted_healing_days,
-                gt.healing.predicted_healing_days,
-            )
-            area_note += (
-                " 依据个体纵向测量序列线性外推，预计参考愈合周期约 "
-                f"**{gt.healing.predicted_healing_days:.1f} 天**"
-                f"（区间 {lo:.1f}–{hi:.1f} 天，需持续随访校准）。"
-            )
-        kin_lines.append(f"- **纵向宏观测量**：{area_note}")
         claims.append(
             DraftClaim(
-                statement=area_note,
+                statement=kin_stmt,
+                claim_type="FORECAST",
+                metric_refs=kin_refs,
+                citation_ids=[],
+            )
+        )
+    else:
+        claims.append(
+            DraftClaim(
+                statement=(
+                    "当前监测会话暂无有效动力学推演记录，感染风险评估暂不可用，"
+                    "建议待有效遥测接入后复核 4% LACS 释药状态。"
+                ),
                 claim_type="FORECAST",
                 metric_refs=[],
                 citation_ids=[],
             )
         )
-    sections.append("#### 2. 4% LACS / ZFMs 动力学与创面愈合评估\n" + "\n".join(kin_lines))
 
-    # Branch 3: Literature evidence summary
-    if gt.evidences:
-        lit_lines: list[str] = []
-        for ev in gt.evidences[:3]:
-            assertion = ev.supported_assertions[0] if ev.supported_assertions else ev.excerpt[:100]
-            lit_lines.append(
-                f"- [{ev.citation_id}] 《{ev.title}》（{ev.evidence_level}）：{assertion}"
-            )
-        advice_stmt = (
-            f"结合临床指南与项目纳米酶实验证据{cite_suffix}，"
-            "建议持续追踪 pH/ROS 变化并结合床旁查体与检验指标综合调整换药或清创计划。"
+    # Branch 2b: Longitudinal macro area measurement & healing forecast
+    if gt.healing.latest_area_cm2 is not None:
+        meas_src = gt.healing.measurement_provenance
+        area_refs: list[MetricReference] = [
+            MetricReference(
+                metric_key="latest_area_cm2",
+                value=gt.healing.latest_area_cm2,
+                unit="cm²",
+                time_window=window_str,
+                stat_type="latest",
+                data_source=meas_src,
+            ),
+            MetricReference(
+                metric_key="initial_area_cm2",
+                value=gt.healing.initial_area_cm2,
+                unit="cm²",
+                time_window=window_str,
+                stat_type="value",
+                data_source=meas_src,
+            ),
+            MetricReference(
+                metric_key="measurement_count",
+                value=float(gt.healing.measurement_count),
+                unit="次",
+                time_window=window_str,
+                stat_type="value",
+                data_source=meas_src,
+            ),
+        ]
+        area_note = (
+            f"最新实测面积 **{gt.healing.latest_area_cm2:.2f} cm²**"
+            f"（基线 {gt.healing.initial_area_cm2:.2f} cm²"
         )
+        if gt.healing.area_change_pct is not None:
+            area_refs.append(
+                MetricReference(
+                    metric_key="area_change_pct",
+                    value=gt.healing.area_change_pct,
+                    unit="%",
+                    time_window=window_str,
+                    stat_type="delta",
+                    data_source=meas_src,
+                )
+            )
+            area_note += f"，较基线变化 {gt.healing.area_change_pct:+.1f}%"
+        area_note += f"，累计随访 {gt.healing.measurement_count} 次）。"
+        if gt.healing.forecast_eligible and gt.healing.predicted_healing_days is not None:
+            area_refs.append(
+                MetricReference(
+                    metric_key="predicted_healing_days",
+                    value=gt.healing.predicted_healing_days,
+                    unit="天",
+                    time_window=window_str,
+                    stat_type="value",
+                    data_source=meas_src,
+                )
+            )
+            if gt.healing.predicted_healing_range_days is not None:
+                lo, hi = gt.healing.predicted_healing_range_days
+                area_refs.append(
+                    MetricReference(
+                        metric_key="predicted_healing_low_days",
+                        value=lo,
+                        unit="天",
+                        time_window=window_str,
+                        stat_type="range_low",
+                        data_source=meas_src,
+                    )
+                )
+                area_refs.append(
+                    MetricReference(
+                        metric_key="predicted_healing_high_days",
+                        value=hi,
+                        unit="天",
+                        time_window=window_str,
+                        stat_type="range_high",
+                        data_source=meas_src,
+                    )
+                )
+                area_note += (
+                    " 依据个体纵向测量序列线性外推，预计参考愈合周期约 "
+                    f"**{gt.healing.predicted_healing_days:.1f} 天**"
+                    f"（区间 {lo:.1f}–{hi:.1f} 天，需持续随访校准）。"
+                )
+            else:
+                area_note += (
+                    " 依据个体纵向测量序列线性外推，预计参考愈合周期约 "
+                    f"**{gt.healing.predicted_healing_days:.1f} 天**（需持续随访校准）。"
+                )
         claims.append(
             DraftClaim(
-                statement=advice_stmt,
-                claim_type="CARE_ADVICE",
-                metric_refs=[],
-                citation_ids=cite_ids,
+                statement=area_note,
+                claim_type="FORECAST",
+                metric_refs=area_refs,
+                citation_ids=[],
             )
         )
-        sections.append(
-            "#### 3. 循证文献与临床辅助建议\n"
-            + "\n".join(lit_lines)
-            + f"\n- **综合建议**：{advice_stmt}"
+
+    # Branch 3: Evidence-backed clinical advice (CARE_ADVICE)
+    base_advice = (
+        "结合临床指南与项目纳米酶实验证据，"
+        "建议持续追踪 pH/ROS 微环境变化并结合床旁查体与检验指标综合调整换药或清创计划。"
+    )
+    cite_ids = _select_aligned_citation_ids(base_advice, gt.evidences, limit=2)
+    cite_suffix = "".join(f"[{cid}]" for cid in cite_ids)
+    if cite_ids:
+        advice_stmt = (
+            f"结合临床指南与项目纳米酶实验证据{cite_suffix}，"
+            "建议持续追踪 pH/ROS 微环境变化并结合床旁查体与检验指标综合调整换药或清创计划。"
         )
     else:
-        sections.append(
-            "#### 3. 临床辅助建议\n- 当前知识库未匹配到高相关文献片段，"
-            "建议结合本科室诊疗规范与床旁查体综合决策。"
+        advice_stmt = "当前知识库未匹配到高相关文献片段，建议结合本科室诊疗规范与床旁查体综合决策。"
+    claims.append(
+        DraftClaim(
+            statement=advice_stmt,
+            claim_type="CARE_ADVICE",
+            metric_refs=[],
+            citation_ids=cite_ids,
         )
+    )
 
-    return StructuredClinicalDraft(claims=claims, summary_md="\n\n".join(sections))
+    return StructuredClinicalDraft(
+        claims=claims,
+        summary_md=render_verified_markdown_from_claims(claims, gt),
+    )
 
 
 async def _synthesize_draft_via_llm(
@@ -289,11 +508,23 @@ async def _synthesize_draft_via_llm(
     if not settings.ai_llm_enabled:
         return _build_local_clinical_draft(question, gt), "local-deterministic-v1"
 
+    pred_lo = (
+        gt.healing.predicted_healing_range_days[0]
+        if gt.healing.predicted_healing_range_days is not None
+        else None
+    )
+    pred_hi = (
+        gt.healing.predicted_healing_range_days[1]
+        if gt.healing.predicted_healing_range_days is not None
+        else None
+    )
+
     gt_compact = {
         "wound_code": gt.wound_code,
         "wound_type": gt.wound_type,
         "wound_site": gt.wound_site,
         "role": gt.role.value,
+        "context_mode": gt.trend.context_mode,
         "time_window_hours": gt.intent.time_window_hours,
         "valid_count": gt.trend.valid_count,
         "suspect_count": gt.trend.suspect_count,
@@ -309,16 +540,27 @@ async def _synthesize_draft_via_llm(
             }
             for k, v in gt.trend.metrics.items()
         },
+        "temporal_associations": [
+            {"title": a.title, "metric_deltas": a.metric_deltas}
+            for a in gt.trend.temporal_associations[-2:]
+        ],
         "healing": {
             "current_stage": gt.healing.current_stage,
+            "model_version": gt.healing.model_version,
             "initial_area_cm2": gt.healing.initial_area_cm2,
             "latest_area_cm2": gt.healing.latest_area_cm2,
+            "area_change_pct": gt.healing.area_change_pct,
             "measurement_count": gt.healing.measurement_count,
+            "measurement_provenance": gt.healing.measurement_provenance,
             "forecast_eligible": gt.healing.forecast_eligible,
             "predicted_healing_days": gt.healing.predicted_healing_days,
+            "predicted_healing_low_days": pred_lo,
+            "predicted_healing_high_days": pred_hi,
             "lacs_release_rate_pct": gt.healing.latest_lacs_release_rate_pct,
+            "cumulative_lacs_release_pct": gt.healing.cumulative_lacs_release_pct,
             "zfms_pod_activity": gt.healing.latest_zfms_pod_activity,
             "zfms_sod_activity": gt.healing.latest_zfms_sod_activity,
+            "risk_score": gt.healing.latest_risk_score,
         },
         "citations": [
             {
@@ -336,13 +578,29 @@ async def _synthesize_draft_via_llm(
         '{"claims": [{"statement": str, "claim_type": '
         '"OBSERVATION"|"TREND"|"FORECAST"|"CARE_ADVICE", '
         '"metric_refs": [{"metric_key": str, "value": float, "unit": str, '
-        '"time_window": str}], "citation_ids": [int]}], "summary_md": str}. '
-        "Include 2-4 concise claims and concise Chinese Markdown in summary_md. "
-        "Rules: (1) Use exact numbers & units from GroundTruth; "
-        "(2) Only cite existing citation_ids; "
-        "(3) Never make definitive diagnoses, prescription dosing orders, "
+        '"time_window": str, "stat_type": '
+        '"latest"|"mean"|"min"|"max"|"value"|"delta"|"range_low"|"range_high", '
+        '"data_source": str|null, "model_version": str|null}], '
+        '"citation_ids": [int]}], "summary_md": str}. '
+        "Valid metric_key values: "
+        "(1) telemetry: ph, ros, glucose, temp, humidity, conductivity "
+        "(stat_type: latest|mean|min|max|delta); "
+        "(2) macro/forecast: initial_area_cm2, latest_area_cm2, area_change_pct, "
+        "predicted_healing_days, predicted_healing_low_days, predicted_healing_high_days, "
+        "measurement_count; "
+        "(3) LACS/ZFMs kinetics (set model_version to healing.model_version): "
+        "lacs_release_rate_pct, cumulative_lacs_release_pct, zfms_pod_activity, "
+        "zfms_sod_activity, risk_score. "
+        "Include 2-5 concise claims and concise Chinese Markdown in summary_md. "
+        "Strict rules: (1) claims MUST be non-empty; every clinical figure in any claim "
+        "or summary_md MUST be declared in claim.metric_refs with exact GroundTruth value, "
+        "unit, and accurate stat_type (never label mean as latest or vice versa); "
+        "(2) CARE_ADVICE without measurements may leave metric_refs empty; "
+        "(3) Every [n] citation in text MUST exist in GroundTruth citations AND be listed "
+        "in the corresponding claim.citation_ids; "
+        "(4) Never make definitive diagnoses, prescription dosing orders, "
         "causal proof claims, or fixed -40% individual healing forecasts; "
-        "(4) If role=PATIENT, keep advice strictly home-care safe with SOS reminder."
+        "(5) If role=PATIENT, keep advice strictly home-care safe with SOS reminder."
     )
     user_msg = (
         f"Question: {question}\nGroundTruth JSON:\n{json.dumps(gt_compact, ensure_ascii=False)}"

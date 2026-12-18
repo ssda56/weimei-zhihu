@@ -6,6 +6,17 @@ from pydantic import BaseModel, Field
 
 from app.schemas.common import VerificationStatus
 
+StatType = Literal[
+    "latest",
+    "mean",
+    "min",
+    "max",
+    "value",
+    "delta",
+    "range_low",
+    "range_high",
+]
+
 
 class MetricReference(BaseModel):
     """Explicit metric-value-unit-window binding emitted inside an AI draft claim."""
@@ -14,6 +25,9 @@ class MetricReference(BaseModel):
     value: float
     unit: str
     time_window: str = "24h"
+    stat_type: StatType = "latest"
+    data_source: str | None = None
+    model_version: str | None = None
 
 
 class DraftClaim(BaseModel):
