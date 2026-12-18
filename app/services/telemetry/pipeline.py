@@ -1,6 +1,10 @@
 """Unified hardware & simulator telemetry ingestion pipeline orchestrator."""
 
+import asyncio
+import contextlib
 import json
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 
 from fastapi import HTTPException, status
@@ -9,7 +13,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.logging import get_logger
-from app.models import Alert, KineticsAssessment, MonitoringSession, SensorReading, Wound
+from app.models import Alert, Device, KineticsAssessment, MonitoringSession, SensorReading, Wound
 from app.schemas.common import QualityStatus
 from app.schemas.telemetry import (
     KineticsResponse,
@@ -96,6 +100,12 @@ class _BroadcastPayload:
     alerts: list[Alert]
 
 
+@dataclass(slots=True)
+class _SessionLockEntry:
+    lock: asyncio.Lock
+    waiters: int = 0
+
+
 class TelemetryPipeline:
     """Single decoupled gateway: Parse -> Validate/Dedup -> Normalize -> Persist -> 3 Consumers."""
 
@@ -106,6 +116,52 @@ class TelemetryPipeline:
     ) -> None:
         self.normalizer = normalizer or TelemetryNormalizer(DeviceKalmanBank())
         self.broker = broker or TelemetryBroker()
+        self._session_locks: dict[int, _SessionLockEntry] = {}
+
+    @asynccontextmanager
+    async def _acquire_session_lock(self, session_id: int) -> AsyncIterator[None]:
+        """Acquire a per-session async lock with reference-counted automatic cleanup."""
+        entry = self._session_locks.get(session_id)
+        if entry is None:
+            entry = _SessionLockEntry(lock=asyncio.Lock())
+            self._session_locks[session_id] = entry
+        entry.waiters += 1
+        try:
+            await entry.lock.acquire()
+            try:
+                yield
+            finally:
+                entry.lock.release()
+        finally:
+            entry.waiters -= 1
+            if entry.waiters == 0 and self._session_locks.get(session_id) is entry:
+                del self._session_locks[session_id]
+
+    @staticmethod
+    def _duplicate_response(
+        existing: SensorReading,
+        *,
+        is_historical_backfill: bool,
+    ) -> TelemetryIngestResponse:
+        logger.info(
+            "telemetry_duplicate_dropped",
+            session_id=existing.session_id,
+            seq_no=existing.seq_no,
+            reading_id=existing.id,
+            is_historical_backfill=is_historical_backfill,
+        )
+        return TelemetryIngestResponse(
+            accepted=True,
+            deduplicated=True,
+            reading_id=existing.id,
+            session_id=existing.session_id,
+            seq_no=existing.seq_no,
+            quality_status=QualityStatus(existing.quality_status),
+            raw_hex_frame=existing.raw_hex_frame,
+            reading=reading_to_response(existing),
+            kinetics=None,
+            alerts_triggered=0,
+        )
 
     async def ingest(
         self,
@@ -131,94 +187,147 @@ class TelemetryPipeline:
             session, frame, received_at=envelope.received_at
         )
         if validation.is_duplicate and validation.existing_reading is not None:
-            existing = validation.existing_reading
-            logger.info(
-                "telemetry_duplicate_dropped",
-                session_id=existing.session_id,
-                seq_no=existing.seq_no,
-                reading_id=existing.id,
+            return self._duplicate_response(
+                validation.existing_reading,
                 is_historical_backfill=validation.is_historical_backfill,
             )
-            return TelemetryIngestResponse(
-                accepted=True,
-                deduplicated=True,
-                reading_id=existing.id,
-                session_id=existing.session_id,
-                seq_no=existing.seq_no,
-                quality_status=QualityStatus(existing.quality_status),
-                raw_hex_frame=existing.raw_hex_frame,
-                reading=reading_to_response(existing),
-                kinetics=None,
-                alerts_triggered=0,
-            )
 
-        normalized = self.normalizer.normalize(
-            device_id=validation.device.id,
-            session_id=validation.monitoring_session.id,
-            frame=frame,
-            envelope=envelope,
-        )
+        target_session_id = validation.monitoring_session.id
+        target_device_id = validation.device.id
+        target_wound_id = validation.wound.id
+        is_historical_backfill = validation.is_historical_backfill
 
-        is_live_session = not validation.is_historical_backfill
-        try:
-            reading = await persist_reading(
-                session,
-                normalized,
-                validation.device,
-                frame,
-                update_device_state=is_live_session,
-            )
-            kinetics = await run_kinetics_assessment(
-                session,
-                reading,
-                validation.monitoring_session,
-                validation.wound,
-                update_wound_stage=is_live_session,
-            )
-            alerts = (
-                await evaluate_alerts(session, reading, validation.monitoring_session)
-                if is_live_session
-                else []
-            )
-            await session.commit()
-            await session.refresh(reading)
-            if kinetics is not None:
-                await session.refresh(kinetics)
-        except IntegrityError:
-            await session.rollback()
-            existing_dup = await session.scalar(
+        reading: SensorReading | None = None
+        kinetics: KineticsAssessment | None = None
+        alerts: list[Alert] = []
+        reading_resp: SensorReadingResponse | None = None
+        broadcast_payload: _BroadcastPayload | None = None
+        committed_cum_release = 0.0
+        committed_wound_stage = ""
+
+        async with self._acquire_session_lock(target_session_id):
+            # End any read-only snapshot from pre-lock validation so we observe the
+            # latest committed readings & cumulative LACS release inside the critical section.
+            if (
+                session.in_transaction()
+                and not session.new
+                and not session.dirty
+                and not session.deleted
+            ):
+                await session.rollback()
+
+            existing_in_lock = await session.scalar(
                 select(SensorReading).where(
-                    SensorReading.session_id == validation.monitoring_session.id,
+                    SensorReading.session_id == target_session_id,
                     SensorReading.seq_no == frame.seq_no,
                 )
             )
-            if existing_dup is None:
-                raise
-            return TelemetryIngestResponse(
-                accepted=True,
-                deduplicated=True,
-                reading_id=existing_dup.id,
-                session_id=existing_dup.session_id,
-                seq_no=existing_dup.seq_no,
-                quality_status=QualityStatus(existing_dup.quality_status),
-                raw_hex_frame=existing_dup.raw_hex_frame,
-                reading=reading_to_response(existing_dup),
-                kinetics=None,
-                alerts_triggered=0,
+            if existing_in_lock is not None:
+                return self._duplicate_response(
+                    existing_in_lock,
+                    is_historical_backfill=is_historical_backfill,
+                )
+
+            device = await session.get(Device, target_device_id)
+            monitoring_session = await session.get(MonitoringSession, target_session_id)
+            wound = await session.get(Wound, target_wound_id)
+            if device is None or monitoring_session is None or wound is None:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail="Target device, monitoring session, or wound no longer exists",
+                )
+
+            is_live_session = (not is_historical_backfill) and (
+                monitoring_session.status == "ACTIVE"
+            )
+            normalized, kalman_candidates = self.normalizer.normalize_with_candidate(
+                device_id=device.id,
+                session_id=target_session_id,
+                frame=frame,
+                envelope=envelope,
             )
 
-        reading_resp = reading_to_response(reading, kinetics)
-        if is_live_session:
-            await self._broadcast_post_commit(
-                _BroadcastPayload(
-                    patient_id=validation.wound.patient_id,
-                    wound_id=validation.wound.id,
+            try:
+                reading = await persist_reading(
+                    session,
+                    normalized,
+                    device,
+                    frame,
+                    update_device_state=is_live_session,
+                )
+                kinetics = await run_kinetics_assessment(
+                    session,
+                    reading,
+                    monitoring_session,
+                    wound,
+                    update_wound_stage=is_live_session,
+                )
+                alerts = (
+                    await evaluate_alerts(session, reading, monitoring_session)
+                    if is_live_session
+                    else []
+                )
+                await session.commit()
+            except IntegrityError:
+                await session.rollback()
+                existing_dup = await session.scalar(
+                    select(SensorReading).where(
+                        SensorReading.session_id == target_session_id,
+                        SensorReading.seq_no == frame.seq_no,
+                    )
+                )
+                if existing_dup is None:
+                    raise
+                return self._duplicate_response(
+                    existing_dup,
+                    is_historical_backfill=is_historical_backfill,
+                )
+            except BaseException:
+                # Roll back DB on any failure or task cancellation; candidate Kalman state
+                # is discarded so in-memory filter state stays strictly consistent with DB.
+                with contextlib.suppress(Exception):
+                    await session.rollback()
+                raise
+
+            # Publish Kalman candidates strictly after DB commit succeeds.
+            if kalman_candidates:
+                self.normalizer.kalman_bank.commit_candidate(
+                    target_session_id, kalman_candidates
+                )
+
+            await session.refresh(reading)
+            if kinetics is not None:
+                await session.refresh(kinetics)
+
+            committed_cum_release = monitoring_session.cumulative_lacs_release_pct
+            committed_wound_stage = wound.current_stage
+            reading_resp = reading_to_response(reading, kinetics)
+            if is_live_session:
+                broadcast_payload = _BroadcastPayload(
+                    patient_id=wound.patient_id,
+                    wound_id=wound.id,
                     reading_resp=reading_resp,
                     alerts=alerts,
-                ),
-                validation.monitoring_session,
-                validation.wound,
-            )
+                )
+
+        assert reading is not None and reading_resp is not None
+
+        # Post-commit broadcast runs outside the session lock; failures are logged and never
+        # roll back the already-committed DB transaction or published Kalman state.
+        if broadcast_payload is not None:
+            try:
+                await self._broadcast_post_commit(
+                    broadcast_payload,
+                    cumulative_lacs_release_pct=committed_cum_release,
+                    wound_stage=committed_wound_stage,
+                )
+            except Exception as exc:
+                logger.warning(
+                    "telemetry_post_commit_broadcast_failed",
+                    session_id=target_session_id,
+                    reading_id=reading.id,
+                    error=str(exc),
+                )
         else:
             logger.info(
                 "telemetry_historical_backfill_persisted",
@@ -244,8 +353,9 @@ class TelemetryPipeline:
     async def _broadcast_post_commit(
         self,
         bundle: _BroadcastPayload,
-        monitoring_session: MonitoringSession,
-        wound: Wound,
+        *,
+        cumulative_lacs_release_pct: float,
+        wound_stage: str,
     ) -> None:
         await self.broker.broadcast_event(
             event_type="telemetry",
@@ -253,8 +363,8 @@ class TelemetryPipeline:
             wound_id=bundle.wound_id,
             payload={
                 "reading": bundle.reading_resp.model_dump(mode="json"),
-                "cumulative_lacs_release_pct": monitoring_session.cumulative_lacs_release_pct,
-                "wound_stage": wound.current_stage,
+                "cumulative_lacs_release_pct": cumulative_lacs_release_pct,
+                "wound_stage": wound_stage,
             },
         )
         for alert in bundle.alerts:
