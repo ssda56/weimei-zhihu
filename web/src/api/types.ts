@@ -346,9 +346,12 @@ export interface AiMessage {
 export interface AiReport {
   id: number;
   woundId: number;
-  sessionId: number;
+  sessionId: number | null;
   woundStage: WoundStage;
-  infectionRiskScore: number;
+  infectionRiskScore: number | null;
+  riskScoreModelVersion?: string | null;
+  riskScoreAssessedAt?: string | null;
+  riskScoreUnavailableReason?: string | null;
   predictedHealingDays: number | null;
   lacsReleaseAdvice: string;
   summaryMd: string;

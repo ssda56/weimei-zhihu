@@ -66,7 +66,10 @@ class AiReportResponse(BaseModel):
     wound_id: int
     session_id: int | None = None
     wound_stage: str
-    infection_risk_score: int
+    infection_risk_score: int | None = None
+    risk_score_model_version: str | None = None
+    risk_score_assessed_at: datetime | None = None
+    risk_score_unavailable_reason: str | None = None
     predicted_healing_days: float | None = None
     lacs_release_advice: str
     verification_status: VerificationStatus

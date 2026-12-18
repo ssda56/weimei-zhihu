@@ -480,9 +480,16 @@ export function mapAiReport(raw: RawObj): AiReport {
   return {
     id: asNum(raw.id),
     woundId: asNum(raw.wound_id),
-    sessionId: asNum(raw.session_id, 0),
+    sessionId: asOptNum(raw.session_id),
     woundStage: (asStr(raw.wound_stage, "INFLAMMATION") as WoundStage) || "INFLAMMATION",
-    infectionRiskScore: asNum(raw.infection_risk_score, 30),
+    infectionRiskScore: asOptNum(raw.infection_risk_score),
+    riskScoreModelVersion: raw.risk_score_model_version
+      ? asStr(raw.risk_score_model_version)
+      : null,
+    riskScoreAssessedAt: asOptIso(raw.risk_score_assessed_at),
+    riskScoreUnavailableReason: raw.risk_score_unavailable_reason
+      ? asStr(raw.risk_score_unavailable_reason)
+      : null,
     predictedHealingDays: asOptNum(raw.predicted_healing_days),
     lacsReleaseAdvice: asStr(raw.lacs_release_advice),
     summaryMd: mapAiText(asStr(raw.summary_md)),

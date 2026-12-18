@@ -6,6 +6,7 @@ import re
 import time
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
+from datetime import datetime
 from typing import Any
 
 import httpx
@@ -820,6 +821,37 @@ async def _persist_chat_turn(
         return ai_sess.id, assistant_msg.id
 
 
+RISK_SCORE_UNAVAILABLE_REASON = (
+    "当前监测会话暂无符合数据来源与质控要求的有效动力学评估，感染风险暂不可用"
+)
+
+
+def _extract_risk_score_meta(
+    ver_payload: dict[str, Any],
+) -> tuple[str | None, datetime | None, str | None]:
+    """Parse optional `risk_score_meta` embedded inside `verification_json`."""
+    raw_meta = ver_payload.get("risk_score_meta")
+    if not isinstance(raw_meta, dict):
+        return None, None, None
+
+    model_ver_raw = raw_meta.get("model_version")
+    model_version = str(model_ver_raw) if isinstance(model_ver_raw, str) and model_ver_raw else None
+
+    assessed_at: datetime | None = None
+    assessed_raw = raw_meta.get("assessed_at")
+    if isinstance(assessed_raw, datetime):
+        assessed_at = assessed_raw
+    elif isinstance(assessed_raw, str) and assessed_raw:
+        try:
+            assessed_at = datetime.fromisoformat(assessed_raw)
+        except ValueError:
+            assessed_at = None
+
+    reason_raw = raw_meta.get("unavailable_reason")
+    unavailable_reason = str(reason_raw) if isinstance(reason_raw, str) and reason_raw else None
+    return model_version, assessed_at, unavailable_reason
+
+
 async def generate_and_persist_report(
     db: DatabaseManager,
     session: AsyncSession,
@@ -842,14 +874,30 @@ async def generate_and_persist_report(
         transport=transport,
     )
     healing = bundle.ground_truth.healing
+    risk_score: int | None = healing.latest_risk_score
+    if risk_score is not None:
+        risk_model_version: str | None = healing.model_version
+        risk_assessed_at: datetime | None = healing.latest_kinetics_assessed_at
+        unavailable_reason: str | None = None
+    else:
+        risk_model_version = None
+        risk_assessed_at = None
+        unavailable_reason = RISK_SCORE_UNAVAILABLE_REASON
+
     ver_dict = bundle.verification.model_dump(mode="json")
+    ver_dict["risk_score_meta"] = {
+        "model_version": risk_model_version,
+        "assessed_at": risk_assessed_at.isoformat() if risk_assessed_at is not None else None,
+        "session_id": healing.active_session_id,
+        "unavailable_reason": unavailable_reason,
+    }
     cites_list = [ev.model_dump(mode="json") for ev in bundle.citations]
 
     report = AiReport(
         wound_id=wound.id,
         session_id=healing.active_session_id,
         wound_stage=healing.current_stage,
-        infection_risk_score=healing.latest_risk_score or 15,
+        infection_risk_score=risk_score,
         predicted_healing_days=healing.predicted_healing_days,
         lacs_release_advice=healing.lacs_release_advice[:255],
         verification_status=bundle.verification.status.value,
@@ -869,6 +917,9 @@ async def generate_and_persist_report(
         session_id=report.session_id,
         wound_stage=report.wound_stage,
         infection_risk_score=report.infection_risk_score,
+        risk_score_model_version=risk_model_version,
+        risk_score_assessed_at=risk_assessed_at,
+        risk_score_unavailable_reason=unavailable_reason,
         predicted_healing_days=report.predicted_healing_days,
         lacs_release_advice=report.lacs_release_advice,
         verification_status=VerificationStatus(report.verification_status),
@@ -897,6 +948,10 @@ async def list_wound_reports(
     )
     results: list[AiReportResponse] = []
     for r in rows:
+        ver_payload: dict[str, Any] = json.loads(r.verification_json) if r.verification_json else {}
+        model_version, assessed_at, unavailable_reason = _extract_risk_score_meta(ver_payload)
+        if r.infection_risk_score is None and unavailable_reason is None:
+            unavailable_reason = RISK_SCORE_UNAVAILABLE_REASON
         results.append(
             AiReportResponse(
                 id=r.id,
@@ -904,12 +959,15 @@ async def list_wound_reports(
                 session_id=r.session_id,
                 wound_stage=r.wound_stage,
                 infection_risk_score=r.infection_risk_score,
+                risk_score_model_version=model_version,
+                risk_score_assessed_at=assessed_at,
+                risk_score_unavailable_reason=unavailable_reason,
                 predicted_healing_days=r.predicted_healing_days,
                 lacs_release_advice=r.lacs_release_advice,
                 verification_status=VerificationStatus(r.verification_status),
                 summary_md=r.summary_md,
                 charts=json.loads(r.charts_json) if r.charts_json else [],
-                verification=json.loads(r.verification_json) if r.verification_json else {},
+                verification=ver_payload,
                 citations=json.loads(r.citations_json) if r.citations_json else [],
                 model_used=r.model_used,
                 created_at=r.created_at,
