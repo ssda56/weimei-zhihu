@@ -592,17 +592,24 @@ async def stream_verified_chat_sse(
             steps[idx]["duration_ms"] = duration_ms
         return _format_sse("stage", {"steps": list(steps), "active_stage": steps[idx]["key"]})
 
-    # Stage 0: Intent
+    # Stage 0: Intent (with SSE keepalive heartbeats to prevent proxy/NAT idle drops)
     yield _step_event(0, "running")
     t0 = time.perf_counter()
-    intent = await route_intent(
-        question=question,
-        wound_type=wound.wound_type,
-        role=current_user.role,
-        settings=settings,
-        explicit_hours=explicit_hours,
-        transport=transport,
+    intent_task = asyncio.create_task(
+        route_intent(
+            question=question,
+            wound_type=wound.wound_type,
+            role=current_user.role,
+            settings=settings,
+            explicit_hours=explicit_hours,
+            transport=transport,
+        )
     )
+    while not intent_task.done():
+        intent_done, _ = await asyncio.wait({intent_task}, timeout=3.0)
+        if not intent_done:
+            yield ": keepalive\n\n"
+    intent = intent_task.result()
     yield _step_event(0, "done", max(1, int((time.perf_counter() - t0) * 1000)))
 
     # Stage 1: 3-Way Parallel Evidence
@@ -636,7 +643,14 @@ async def stream_verified_chat_sse(
     # Stage 3: Buffered StructuredClinicalDraft (NEVER streamed before verification!)
     yield _step_event(3, "running")
     t3 = time.perf_counter()
-    draft, model_used = await _synthesize_draft_via_llm(question, gt, settings, transport=transport)
+    draft_task = asyncio.create_task(
+        _synthesize_draft_via_llm(question, gt, settings, transport=transport)
+    )
+    while not draft_task.done():
+        draft_done, _ = await asyncio.wait({draft_task}, timeout=3.0)
+        if not draft_done:
+            yield ": keepalive\n\n"
+    draft, model_used = draft_task.result()
     yield _step_event(3, "done", max(1, int((time.perf_counter() - t3) * 1000)))
 
     # Stage 4: 5-Layer Deterministic Verification + max 1 silent Repair Retry
@@ -653,13 +667,20 @@ async def stream_verified_chat_sse(
         failed_feedback = "；".join(
             layer.message for layer in verification.layers if not layer.passed
         )
-        repaired_draft, model_used = await _synthesize_draft_via_llm(
-            question,
-            gt,
-            settings,
-            repair_feedback=failed_feedback,
-            transport=transport,
+        repair_task = asyncio.create_task(
+            _synthesize_draft_via_llm(
+                question,
+                gt,
+                settings,
+                repair_feedback=failed_feedback,
+                transport=transport,
+            )
         )
+        while not repair_task.done():
+            repair_done, _ = await asyncio.wait({repair_task}, timeout=3.0)
+            if not repair_done:
+                yield ": keepalive\n\n"
+        repaired_draft, model_used = repair_task.result()
         verification = verify_clinical_draft(repaired_draft, gt)
 
     verify_step_status = (
