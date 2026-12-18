@@ -137,8 +137,8 @@ class SimulatorStreamStatusResponse(BaseModel):
 class SosCreateRequest(BaseModel):
     """Patient or clinician emergency SOS payload."""
 
-    symptom_tags: list[str] = Field(default_factory=list)
-    note: str = ""
+    symptom_tags: list[str] = Field(default_factory=list, max_length=30)
+    note: str = Field(default="", max_length=2000)
 
 
 class AlertUpdateRequest(BaseModel):
