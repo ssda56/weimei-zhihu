@@ -19,8 +19,16 @@ from app.services.rag.vector_store import LocalQdrantVectorStore
 
 logger = get_logger(__name__)
 
-_SENTENCE_SPLIT_RE = re.compile(r"(?<=[。！？.!?\n])\s*")
 _HEADING_RE = re.compile(r"^#{1,4}\s+(.+)$")
+_SENTENCE_BREAK_CANDIDATE_RE = re.compile(r"[。！？!?]|\.")
+_ABBREV_BEFORE_DOT_RE = re.compile(
+    r"(?:^|[\s(\[（【,;:，、；：])"
+    r"(?:e\.g|i\.e|et\s+al|fig|tab|eq|ref|dr|prof|mr|mrs|ms|vs|no|vol|ch|sec|st|etc|approx|ca|p)$",
+    re.IGNORECASE,
+)
+_ORDERED_LIST_NUM_ONLY_RE = re.compile(r"^\s*\d+$")
+_LIST_PREFIX_RE = re.compile(r"^\s*(?:[-*•]+\s+|\d+[.)]\s+|\d+、\s*|\(\d+\)\s+|（\d+）\s*)")
+_CLOSING_PUNCT_CHARS = frozenset({'"', "'", "”", "’", "）", ")", "]", "】", "》"})
 
 
 @dataclass(slots=True)
@@ -59,17 +67,98 @@ def extract_text_from_bytes(filename: str, content_bytes: bytes) -> str:
     return content_bytes.decode("utf-8", errors="replace").strip()
 
 
+def split_medical_sentences(text: str) -> list[str]:
+    """Split medical/bilingual text into sentences while protecting decimals, units & abbrevs."""
+    if not text or not text.strip():
+        return []
+
+    sentences: list[str] = []
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+
+        seg_start = 0
+        line_len = len(line)
+        for match in _SENTENCE_BREAK_CANDIDATE_RE.finditer(line):
+            idx = match.start()
+            if idx < seg_start:
+                continue
+            ch = match.group(0)
+            if ch == ".":
+                prev_ch = line[idx - 1] if idx > 0 else ""
+                next_ch = line[idx + 1] if idx + 1 < line_len else ""
+                # Protect decimal points (86.3%, 22.2 mmol/L), version/page numbers (v1.0, P.1)
+                if next_ch.isdigit():
+                    continue
+                if prev_ch.isdigit() and next_ch.isdigit():
+                    continue
+                # Protect dots inside tokens/abbreviations not followed by whitespace/closing/EOF
+                if next_ch and not next_ch.isspace() and next_ch not in _CLOSING_PUNCT_CHARS:
+                    continue
+                prefix = line[seg_start:idx]
+                # Protect ordered list markers at segment start (e.g., "1. 4% LACS ...")
+                if _ORDERED_LIST_NUM_ONLY_RE.fullmatch(prefix):
+                    continue
+                # Protect standard medical/academic abbreviations (Fig., Dr., et al., vs., e.g., P.)
+                if _ABBREV_BEFORE_DOT_RE.search(prefix):
+                    continue
+
+            end_idx = idx + 1
+            while end_idx < line_len and line[end_idx] in _CLOSING_PUNCT_CHARS:
+                end_idx += 1
+
+            piece = line[seg_start:end_idx].strip()
+            if piece:
+                sentences.append(piece)
+            seg_start = end_idx
+            while seg_start < line_len and line[seg_start].isspace():
+                seg_start += 1
+
+        if seg_start < line_len:
+            tail = line[seg_start:].strip()
+            if tail:
+                sentences.append(tail)
+
+    return sentences
+
+
+def _strip_list_prefix(sentence: str) -> str:
+    """Strip genuine Markdown/numbered list prefixes without eating leading medical figures."""
+    return _LIST_PREFIX_RE.sub("", sentence).strip()
+
+
 def _extract_assertions(chunk_text: str) -> list[str]:
     """Extract concise verifiable factual assertions from a chunk for Layer-3 entailment checks."""
-    sentences = [s.strip() for s in _SENTENCE_SPLIT_RE.split(chunk_text) if len(s.strip()) >= 8]
+    sentences = [s for s in split_medical_sentences(chunk_text) if len(s) >= 8]
     assertions: list[str] = []
     for sent in sentences:
-        cleaned = re.sub(r"^[-*•\d.]+\s*", "", sent).strip()
-        if cleaned:
+        cleaned = _strip_list_prefix(sent)
+        if len(cleaned) >= 8:
             assertions.append(cleaned[:180])
         if len(assertions) >= 5:
             break
-    return assertions or ([chunk_text[:180]] if chunk_text else [])
+    return assertions or ([_strip_list_prefix(chunk_text)[:180]] if chunk_text.strip() else [])
+
+
+async def rebuild_knowledge_assertions(session: AsyncSession) -> int:
+    """Idempotently rebuild `supported_assertions_json` for all chunks and refresh BM25."""
+    chunks = list(
+        (await session.scalars(select(KnowledgeChunk).order_by(KnowledgeChunk.id.asc()))).all()
+    )
+    updated_count = 0
+    for chunk in chunks:
+        rebuilt_json = json.dumps(_extract_assertions(chunk.content), ensure_ascii=False)
+        if chunk.supported_assertions_json != rebuilt_json:
+            chunk.supported_assertions_json = rebuilt_json
+            updated_count += 1
+
+    if updated_count > 0:
+        await session.commit()
+        await get_bm25_index().sync_from_db(session, force=True)
+        logger.info("rag_assertions_rebuilt", updated_chunks=updated_count)
+
+    return updated_count
 
 
 def _split_into_parent_child(

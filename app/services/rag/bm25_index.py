@@ -1,5 +1,6 @@
 """Offline Chinese medical BM25 index using `jieba` + `rank-bm25`."""
 
+import hashlib
 import json
 import re
 from dataclasses import dataclass
@@ -60,6 +61,61 @@ def _ensure_vocab() -> None:
 
 
 _TOKEN_RE = re.compile(r"[a-zA-Z0-9_%.\-\u4e00-\u9fff]+")
+_HAS_ALNUM_OR_CJK_RE = re.compile(r"[a-zA-Z0-9\u4e00-\u9fff]")
+_STOPWORDS: frozenset[str] = frozenset(
+    {
+        "的",
+        "了",
+        "和",
+        "与",
+        "及",
+        "或",
+        "在",
+        "是",
+        "有",
+        "为",
+        "对",
+        "中",
+        "以",
+        "可",
+        "将",
+        "由",
+        "其",
+        "该",
+        "被",
+        "从",
+        "到",
+        "等",
+        "the",
+        "and",
+        "for",
+        "with",
+        "from",
+        "that",
+        "this",
+        "are",
+        "was",
+        "were",
+        "has",
+        "have",
+        "can",
+        "may",
+    }
+)
+_KEY_BIOMED_ACRONYMS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("zfms", re.compile(r"(?<![a-z])zfms(?![a-z])")),
+    ("lacs", re.compile(r"(?<![a-z])lacs(?![a-z])")),
+    ("mrsa", re.compile(r"(?<![a-z])mrsa(?![a-z])")),
+    ("iwgdf", re.compile(r"(?<![a-z])iwgdf(?![a-z])")),
+    ("ssi", re.compile(r"(?<![a-z])ssi(?![a-z])")),
+    ("pod", re.compile(r"(?<![a-z])pod(?![a-z])")),
+    ("sod", re.compile(r"(?<![a-z])sod(?![a-z])")),
+    ("ros", re.compile(r"(?<![a-z])ros(?![a-z])")),
+    ("ph", re.compile(r"(?<![a-z])ph(?![a-z])")),
+    ("4320", re.compile(r"(?<!\d)4320(?!\d)")),
+)
+
+MIN_BM25_LEXICAL_SCORE = 0.25
 
 
 def tokenize_medical_text(text: str) -> list[str]:
@@ -68,8 +124,10 @@ def tokenize_medical_text(text: str) -> list[str]:
     raw_tokens = jieba.cut_for_search(text)
     tokens: list[str] = []
     for tok in raw_tokens:
-        cleaned = tok.strip().lower()
-        if not cleaned:
+        cleaned = tok.strip().strip(".-_").lower()
+        if not cleaned or cleaned in _STOPWORDS:
+            continue
+        if not _HAS_ALNUM_OR_CJK_RE.search(cleaned):
             continue
         if _TOKEN_RE.fullmatch(cleaned) and (len(cleaned) > 1 or cleaned.isalnum()):
             tokens.append(cleaned)
@@ -101,16 +159,22 @@ class MedicalBM25Index:
 
     def __init__(self) -> None:
         self._items: list[IndexedChildChunk] = []
+        self._items_by_id: dict[int, IndexedChildChunk] = {}
         self._bm25: BM25Okapi | None = None
-        self._fingerprint: tuple[int, int] = (0, 0)
+        self._fingerprint: tuple[int, int, str] = (0, 0, "")
 
     def clear(self) -> None:
         self._items = []
+        self._items_by_id = {}
         self._bm25 = None
-        self._fingerprint = (0, 0)
+        self._fingerprint = (0, 0, "")
+
+    def get_item_by_chunk_id(self, chunk_id: int) -> IndexedChildChunk | None:
+        """Return an indexed CHILD chunk snapshot by its database `chunk_id`."""
+        return self._items_by_id.get(chunk_id)
 
     async def sync_from_db(self, session: AsyncSession, *, force: bool = False) -> int:
-        """Synchronize the BM25 index from DB if chunk count/max_id changed or `force=True`."""
+        """Synchronize the BM25 index from DB if chunks/assertions changed or `force=True`."""
         rows = (
             await session.execute(
                 select(KnowledgeChunk, KnowledgeDoc)
@@ -125,7 +189,10 @@ class MedicalBM25Index:
 
         count = len(rows)
         max_id = rows[-1][0].id if rows else 0
-        fp = (count, max_id)
+        assertions_digest = hashlib.sha256(
+            "\x00".join(chunk.supported_assertions_json for chunk, _ in rows).encode("utf-8")
+        ).hexdigest()[:16]
+        fp = (count, max_id, assertions_digest)
         if not force and fp == self._fingerprint and self._bm25 is not None:
             return count
 
@@ -168,6 +235,7 @@ class MedicalBM25Index:
             corpus.append(tokens or ["empty"])
 
         self._items = items
+        self._items_by_id = {item.chunk_id: item for item in items}
         self._bm25 = BM25Okapi(corpus) if corpus else None
         self._fingerprint = fp
         return count
@@ -179,35 +247,52 @@ class MedicalBM25Index:
         wound_type: str | None = None,
         top_k: int = 10,
     ) -> list[tuple[IndexedChildChunk, float]]:
-        """Score CHILD chunks using BM25 + optional wound-type tag relevance boost."""
+        """Score CHILD chunks using BM25 + gated medical acronym & wound-type boosts."""
         if not self._items or self._bm25 is None:
             return []
 
         q_tokens = tokenize_medical_text(query)
         if not q_tokens:
-            return [(item, 0.1) for item in self._items[:top_k]]
+            return []
 
+        unique_q_tokens = list(dict.fromkeys(q_tokens))
         raw_scores = self._bm25.get_scores(q_tokens)
         wound_upper = wound_type.upper() if wound_type else None
         q_lower = query.lower()
+        active_acronyms = [(term, pat) for term, pat in _KEY_BIOMED_ACRONYMS if pat.search(q_lower)]
 
         scored: list[tuple[IndexedChildChunk, float]] = []
         for item, base_score in zip(self._items, raw_scores, strict=True):
-            score = float(base_score)
-            # Small deterministic boost if wound_type matches document tags
+            bm25_raw = max(0.0, float(base_score))
+            item_token_set = set(item.tokens)
+            matched_tokens = [tok for tok in unique_q_tokens if tok in item_token_set]
+
+            text_lower = f"{item.title} {item.section_title} {item.content}".lower()
+            acronym_boost = 0.0
+            for _term, pat in active_acronyms:
+                if pat.search(text_lower):
+                    acronym_boost += 0.6
+
+            # Small-corpus BM25Okapi IDF can clamp to 0 when df >= N/2; recover real token hits
+            # strictly when genuine vocabulary tokens overlap.
+            small_corpus_overlap = 0.0
+            if bm25_raw == 0.0 and matched_tokens:
+                meaningful_hits = [tok for tok in matched_tokens if len(tok) >= 2]
+                if meaningful_hits:
+                    small_corpus_overlap = round(
+                        0.45 * len(meaningful_hits) * (len(meaningful_hits) / len(unique_q_tokens)),
+                        4,
+                    )
+
+            lexical_score = bm25_raw + acronym_boost + small_corpus_overlap
+            if lexical_score < MIN_BM25_LEXICAL_SCORE:
+                continue
+
+            # Apply wound_type tag boost ONLY after genuine lexical/acronym relevance is established
+            score = lexical_score
             if wound_upper and any(wound_upper in t.upper() for t in item.wound_tags):
                 score += 0.45
-            # Exact substring match boost for key biomedical acronyms (e.g., ZFMs, LACS, MRSA)
-            text_lower = f"{item.title} {item.section_title} {item.content}".lower()
-            for term in ("zfms", "lacs", "mrsa", "iwgdf", "ssi", "pod", "sod", "4320"):
-                if term in q_lower and term in text_lower:
-                    score += 0.6
-            if score > 0.0:
-                scored.append((item, score))
-
-        if not scored:
-            # Fallback to top chunks with minimal positive score when query has unseen terms
-            scored = [(item, 0.05) for item in self._items[:top_k]]
+            scored.append((item, score))
 
         scored.sort(key=lambda pair: pair[1], reverse=True)
         return scored[:top_k]
