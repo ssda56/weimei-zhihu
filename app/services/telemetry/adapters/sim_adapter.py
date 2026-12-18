@@ -2,6 +2,7 @@
 
 import asyncio
 import contextlib
+import math
 import random
 from dataclasses import dataclass
 
@@ -19,7 +20,11 @@ from app.schemas.telemetry import (
     SimulatorStreamStatusResponse,
     TelemetryIngestResponse,
 )
-from app.services.telemetry.parser import encode_hex20_frame, physical_to_raw_signals
+from app.services.telemetry.parser import (
+    conductivity_to_humidity,
+    encode_hex20_frame,
+    physical_to_raw_signals,
+)
 from app.services.telemetry.pipeline import TelemetryPipeline
 from app.services.telemetry.schemas import RawTelemetryEnvelope
 
@@ -42,7 +47,7 @@ SCENARIO_PROFILES: dict[str, dict[str, float]] = {
         "ros": 32.0,
         "glucose": 5.6,
         "temp": 36.45,
-        "humidity": 66.0,
+        "humidity": round(conductivity_to_humidity(5.8), 1),
         "conductivity": 5.8,
     },
     "BACTERIAL_INFECTION": {
@@ -50,7 +55,7 @@ SCENARIO_PROFILES: dict[str, dict[str, float]] = {
         "ros": 420.0,
         "glucose": 9.8,
         "temp": 38.45,
-        "humidity": 87.0,
+        "humidity": round(conductivity_to_humidity(15.8), 1),
         "conductivity": 15.8,
     },
     "HYPERGLYCEMIA_STRESS": {
@@ -58,7 +63,7 @@ SCENARIO_PROFILES: dict[str, dict[str, float]] = {
         "ros": 265.0,
         "glucose": 18.4,
         "temp": 37.65,
-        "humidity": 78.0,
+        "humidity": round(conductivity_to_humidity(11.4), 1),
         "conductivity": 11.4,
     },
     "PATCH_THERAPY_RESPONSE": {
@@ -66,7 +71,7 @@ SCENARIO_PROFILES: dict[str, dict[str, float]] = {
         "ros": 95.0,
         "glucose": 7.2,
         "temp": 36.85,
-        "humidity": 68.0,
+        "humidity": round(conductivity_to_humidity(7.1), 1),
         "conductivity": 7.1,
     },
 }
@@ -148,10 +153,9 @@ class SimulatorAdapter:
         add_jitter: bool = True,
     ) -> TelemetryIngestResponse:
         """Encode a simulated 20B Hex frame and feed it through TelemetryPipeline."""
-        device_uid, active_session_id = await self._resolve_device_uid(
-            session, req.device_uid, req.wound_id
-        )
-        seq_no = await self._next_seq_no(session, active_session_id)
+        custom = req.custom_metrics or {}
+        if not all(math.isfinite(value) for value in custom.values()):
+            raise HTTPException(status_code=422, detail="仿真指标必须为有限数值")
 
         canonical = SCENARIO_ALIASES.get(req.scenario, "NORMAL_HEALING")
         profile = dict(SCENARIO_PROFILES[canonical])
@@ -164,18 +168,44 @@ class SimulatorAdapter:
                 0.8, profile["conductivity"] + self._rng.uniform(-0.2, 0.2)
             )
 
-        if req.custom_metrics:
-            for key in ("ph", "ros", "glucose", "temp", "humidity", "conductivity"):
-                if key in req.custom_metrics:
-                    profile[key] = float(req.custom_metrics[key])
+            profile["humidity"] = round(conductivity_to_humidity(profile["conductivity"]), 1)
 
-        raw_ph, raw_glu, raw_ros, raw_ide = physical_to_raw_signals(
-            ph_value=profile["ph"],
-            ros_umol=profile["ros"],
-            glucose_mmol=profile["glucose"],
-            conductivity_ms=profile["conductivity"],
-            humidity_pct=profile["humidity"],
+        profile.update(custom)
+        control = req.ide_control or "conductivity"
+        cond = custom.get("conductivity")
+        hum = custom.get("humidity")
+        try:
+            if cond is None and hum is None:
+                cond = profile["conductivity"]
+                control = "conductivity"
+            elif cond is None:
+                control = "humidity"
+            elif hum is None:
+                control = "conductivity"
+            elif req.ide_control is None and abs(conductivity_to_humidity(cond) - hum) > 2.5:
+                raise HTTPException(
+                    status_code=422,
+                    detail="IDE 叉指电极为单通道，湿润度与电导率物理耦合。"
+                    "请单传其一、保持耦合或指定 ide_control。",
+                )
+
+            raw_ph, raw_glu, raw_ros, raw_ide = physical_to_raw_signals(
+                ph_value=profile["ph"],
+                ros_umol=profile["ros"],
+                glucose_mmol=profile["glucose"],
+                conductivity_ms=cond,
+                humidity_pct=hum,
+                ide_control=control,
+            )
+            if not all(math.isfinite(v) for v in (raw_ph, raw_glu, raw_ros, profile["temp"] * 100)):
+                raise ValueError("仿真指标超出可换算范围")
+        except (ValueError, ArithmeticError) as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+        device_uid, active_session_id = await self._resolve_device_uid(
+            session, req.device_uid, req.wound_id
         )
+        seq_no = await self._next_seq_no(session, active_session_id)
 
         battery_pct = 89
         battery_mv = 4040

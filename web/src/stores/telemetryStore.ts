@@ -53,7 +53,14 @@ import type {
 } from "@/api/types";
 import { useAuthStore, type UserRole } from "@/stores/authStore";
 
-const SCENARIO_PRESETS: Record<
+// cal-mxene-v1.0 uses a single IDE impedance for both measurements.
+export const conductivityToHumidity = (conductivity: number) =>
+  Math.max(5, Math.min(100, 160 - 31 * Math.log10(6500 / conductivity)));
+
+export const humidityToConductivity = (humidity: number) =>
+  6500 / 10 ** ((160 - humidity) / 31);
+
+export const SCENARIO_PRESETS: Record<
   SimulatorScenario,
   {
     label: string;
@@ -68,38 +75,38 @@ const SCENARIO_PRESETS: Record<
   NORMAL_HEALING: {
     label: "正常增殖愈合",
     ph: 6.72,
-    ros: 34.0,
-    glucose: 5.8,
-    temp: 36.4,
-    humidity: 63.5,
-    conductivity: 5.2,
+    ros: 32,
+    glucose: 5.6,
+    temp: 36.45,
+    conductivity: 5.8,
+    humidity: Number(conductivityToHumidity(5.8).toFixed(1)),
   },
   MRSA_INFECTION: {
     label: "MRSA 细菌感染恶化",
-    ph: 8.24,
-    ros: 428.0,
-    glucose: 9.4,
-    temp: 38.55,
-    humidity: 88.0,
-    conductivity: 15.6,
+    ph: 8.28,
+    ros: 420,
+    glucose: 9.8,
+    temp: 38.45,
+    conductivity: 15.8,
+    humidity: Number(conductivityToHumidity(15.8).toFixed(1)),
   },
   DIABETIC_OXIDATIVE: {
     label: "糖尿病高糖氧化应激",
-    ph: 7.76,
-    ros: 292.0,
+    ph: 7.68,
+    ros: 265,
     glucose: 18.4,
-    temp: 37.72,
-    humidity: 79.0,
-    conductivity: 12.1,
+    temp: 37.65,
+    conductivity: 11.4,
+    humidity: Number(conductivityToHumidity(11.4).toFixed(1)),
   },
   LACS_THERAPY_RESPONSE: {
     label: "贴片响应给药好转",
-    ph: 7.04,
-    ros: 88.5,
-    glucose: 7.4,
+    ph: 7.05,
+    ros: 95,
+    glucose: 7.2,
     temp: 36.85,
-    humidity: 68.0,
     conductivity: 7.1,
+    humidity: Number(conductivityToHumidity(7.1).toFixed(1)),
   },
 };
 
@@ -111,6 +118,7 @@ export interface InjectReadingInput {
   temp: number;
   humidity: number;
   conductivity: number;
+  ideControl?: "conductivity" | "humidity";
   faultSuspect?: boolean;
   faultCrcFail?: boolean;
   scenarioLabel?: string;
@@ -456,13 +464,11 @@ export const useTelemetryStore = create<TelemetryState>((set, get) => ({
       const temp = Number(
         Math.min(39.4, Math.max(34.5, (prevValid.tempC ?? 36.8) + jitter(0.12))).toFixed(2),
       );
-      const humidity = Number(
-        Math.min(96, Math.max(35, (prevValid.humidityPct ?? 68) + jitter(1.4))).toFixed(1),
-      );
       const conductivity = Number(
         Math.min(18, Math.max(2.2, (prevValid.conductivityMs ?? 7.5) + jitter(0.4))).toFixed(2),
       );
 
+      const humidity = Number(conductivityToHumidity(conductivity).toFixed(1));
       const raw = physicalToRawElectrochemical({ ph, ros, glucose, conductivity });
       const seqNo = (list[list.length - 1]?.seqNo ?? 100) + 1;
       const nowIso = new Date().toISOString();
@@ -565,6 +571,7 @@ export const useTelemetryStore = create<TelemetryState>((set, get) => ({
       const { ph, ros, glucose, temp, humidity, conductivity } = input;
       const result = await injectSimulatorApi({
         woundId: wound.id,
+        ideControl: input.ideControl,
         customMetrics: { ph, ros, glucose, temp, humidity, conductivity },
         injectSuspect: input.faultSuspect,
         injectBadCrc: input.faultCrcFail,

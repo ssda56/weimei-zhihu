@@ -13,7 +13,7 @@ import { DataProvenanceBadge } from "@/components/shared/DataProvenanceBadge";
 import { Button, Switch } from "@/components/ui/Primitives";
 import { METRIC_REGISTRY } from "@/config/metrics";
 import { formatShortTime } from "@/lib/formatters";
-import { useTelemetryStore } from "@/stores/telemetryStore";
+import { conductivityToHumidity, humidityToConductivity, SCENARIO_PRESETS, useTelemetryStore } from "@/stores/telemetryStore";
 import { cn } from "@/lib/utils";
 
 const SCENARIO_CARDS: Array<{
@@ -26,28 +26,28 @@ const SCENARIO_CARDS: Array<{
   {
     key: "NORMAL_HEALING",
     title: "正常增殖愈合",
-    desc: "pH 6.72 · ROS 34 · 温度 36.4°C · SOD 促愈主导",
+    desc: "pH 6.72 · ROS 32 · 温度 36.45°C · SOD 促愈主导",
     badge: "稳态缓释 ~26%",
     tone: "border-emerald-200 hover:border-emerald-400 bg-emerald-50/40",
   },
   {
     key: "MRSA_INFECTION",
     title: "MRSA 细菌感染恶化",
-    desc: "pH 8.24 · ROS 428 · 温度 38.55°C · 触发高危红警",
+    desc: "pH 8.28 · ROS 420 · 温度 38.45°C · 触发高危红警",
     badge: "POD 抗菌 + 爆发释药",
     tone: "border-red-200 hover:border-red-400 bg-red-50/40",
   },
   {
     key: "DIABETIC_OXIDATIVE",
     title: "糖尿病高糖氧化应激",
-    desc: "pH 7.76 · ROS 292 · 血糖 18.4 mmol/L · 三因子耦合",
+    desc: "pH 7.68 · ROS 265 · 血糖 18.4 mmol/L · 三因子耦合",
     badge: "高糖炎症预警",
     tone: "border-amber-200 hover:border-amber-400 bg-amber-50/40",
   },
   {
     key: "LACS_THERAPY_RESPONSE",
     title: "贴片响应给药好转",
-    desc: "pH 7.04 · ROS 88.5 · 温度 36.85°C · 风险显著回落",
+    desc: "pH 7.05 · ROS 95 · 温度 36.85°C · 风险显著回落",
     badge: "治疗有效过渡",
     tone: "border-teal-200 hover:border-teal-400 bg-teal-50/40",
   },
@@ -58,12 +58,17 @@ export function HardwareSimulatorView({ selectedWoundId }: { selectedWoundId: nu
   const injectSimulatedReading = useTelemetryStore((s) => s.injectSimulatedReading);
   const hexLogs = useTelemetryStore((s) => s.hexLogs).filter((log) => log.woundId === selectedWoundId);
 
-  const [ph, setPh] = useState(7.45);
-  const [ros, setRos] = useState(215);
-  const [glucose, setGlucose] = useState(11.6);
-  const [temp, setTemp] = useState(37.45);
-  const [humidity, setHumidity] = useState(75);
-  const [conductivity, setConductivity] = useState(10.8);
+  const initial = SCENARIO_PRESETS.NORMAL_HEALING;
+  const [ph, setPh] = useState(initial.ph);
+  const [ros, setRos] = useState(initial.ros);
+  const [glucose, setGlucose] = useState(initial.glucose);
+  const [temp, setTemp] = useState(initial.temp);
+  const [{ ideControl, value }, setIde] = useState<{
+    ideControl: "conductivity" | "humidity";
+    value: number;
+  }>({ ideControl: "conductivity", value: initial.conductivity });
+  const humidity = ideControl === "humidity" ? value : conductivityToHumidity(value);
+  const conductivity = ideControl === "conductivity" ? value : humidityToConductivity(value);
 
   const [faultSuspect, setFaultSuspect] = useState(false);
   const [faultCrcFail, setFaultCrcFail] = useState(false);
@@ -93,6 +98,7 @@ export function HardwareSimulatorView({ selectedWoundId }: { selectedWoundId: nu
       temp,
       humidity,
       conductivity,
+      ideControl,
       faultSuspect,
       faultCrcFail,
       scenarioLabel: faultCrcFail
@@ -151,18 +157,25 @@ export function HardwareSimulatorView({ selectedWoundId }: { selectedWoundId: nu
           <div className="space-y-2.5 text-xs">
             {(
               [
-                { key: "ph" as const, val: ph, set: setPh, min: 5.2, max: 8.8, step: 0.05 },
-                { key: "ros" as const, val: ros, set: setRos, min: 10, max: 480, step: 5 },
-                { key: "glucose" as const, val: glucose, set: setGlucose, min: 3.5, max: 22, step: 0.2 },
+                { key: "ph" as const, val: ph, set: setPh, min: 5.2, max: 8.8, step: 0.01 },
+                { key: "ros" as const, val: ros, set: setRos, min: 10, max: 480, step: 1 },
+                { key: "glucose" as const, val: glucose, set: setGlucose, min: 3.5, max: 22, step: 0.1 },
                 { key: "temp" as const, val: temp, set: setTemp, min: 34.0, max: 39.5, step: 0.05 },
-                { key: "humidity" as const, val: humidity, set: setHumidity, min: 30, max: 96, step: 1 },
+                {
+                  key: "humidity" as const,
+                  val: humidity,
+                  set: (value: number) => setIde({ ideControl: "humidity", value }),
+                  min: conductivityToHumidity(0.4),
+                  max: conductivityToHumidity(26),
+                  step: "any",
+                },
                 {
                   key: "conductivity" as const,
                   val: conductivity,
-                  set: setConductivity,
-                  min: 2.0,
-                  max: 18.0,
-                  step: 0.2,
+                  set: (value: number) => setIde({ ideControl: "conductivity", value }),
+                  min: 0.4,
+                  max: 26,
+                  step: "any",
                 },
               ] as const
             ).map((item) => {
@@ -183,6 +196,7 @@ export function HardwareSimulatorView({ selectedWoundId }: { selectedWoundId: nu
                   </div>
                   <input
                     type="range"
+                    aria-label={spec.label}
                     min={item.min}
                     max={item.max}
                     step={item.step}
@@ -193,6 +207,7 @@ export function HardwareSimulatorView({ selectedWoundId }: { selectedWoundId: nu
                 </div>
               );
             })}
+            <p className="text-ink-secondary">湿润度与电导率由同组 IDE 电极阻抗耦合测定</p>
           </div>
 
           <div className="rounded-xl bg-subtle/70 border border-hairline p-3 space-y-2">

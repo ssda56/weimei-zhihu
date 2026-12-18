@@ -3,7 +3,7 @@
 import math
 import struct
 from datetime import datetime
-from typing import Any, Literal
+from typing import Any, Literal, cast
 
 from app.schemas.telemetry import normalize_to_naive_utc
 from app.services.telemetry.schemas import ParsedFrame, RawTelemetryEnvelope
@@ -78,6 +78,35 @@ def decode_chrg_mux_flags(
     return charging, health
 
 
+def _finite_number(name: str, value: object) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+        raise ValueError(f"'{name}' must be a finite number")
+    return float(value)
+
+
+def _conductivity_impedance(conductivity_ms: float) -> float:
+    if _finite_number("conductivity_ms", conductivity_ms) <= 0:
+        raise ValueError("'conductivity_ms' must be positive")
+    return _finite_number("IDE impedance", 6500.0 / conductivity_ms)
+
+
+def conductivity_to_humidity(conductivity_ms: float) -> float:
+    imp = _conductivity_impedance(conductivity_ms)
+    return max(5.0, min(100.0, 160.0 - 31.0 * math.log10(imp)))
+
+
+def _humidity_impedance(humidity_pct: float) -> float:
+    _finite_number("humidity_pct", humidity_pct)
+    imp = 10.0 ** ((160.0 - humidity_pct) / 31.0)
+    if imp == 0:
+        raise ValueError("Humidity outside convertible range")
+    return _finite_number("IDE impedance", imp)
+
+
+def humidity_to_conductivity(humidity_pct: float) -> float:
+    return _finite_number("conductivity_ms", 6500.0 / _humidity_impedance(humidity_pct))
+
+
 def physical_to_raw_signals(
     *,
     ph_value: float,
@@ -85,19 +114,20 @@ def physical_to_raw_signals(
     glucose_mmol: float,
     conductivity_ms: float | None = None,
     humidity_pct: float | None = None,
+    ide_control: Literal["conductivity", "humidity"] = "conductivity",
 ) -> tuple[float, float, float, float]:
     """Inverse-calibrate physical biomarkers to AD5940/OPA377 raw signals (cal-mxene-v1.0)."""
     raw_ph_ocp_mv = round((7.0 - ph_value) * 59.16, 1)
     raw_glucose_na = round(glucose_mmol * 12.5, 1)
     raw_ros_dpv_na = round(ros_umol * 2.0, 1)
-    if conductivity_ms is not None and conductivity_ms > 0.1:
-        raw_ide_ohm = round(6500.0 / conductivity_ms, 1)
-    elif humidity_pct is not None:
-        exponent = max(1.5, min(4.8, (160.0 - humidity_pct) / 31.0))
-        raw_ide_ohm = round(math.pow(10.0, exponent), 1)
-    else:
-        raw_ide_ohm = 1000.0
-    raw_ide_ohm = max(10.0, min(65000.0, raw_ide_ohm))
+    if humidity_pct is not None:
+        _finite_number("humidity_pct", humidity_pct)
+    if conductivity_ms is not None:
+        raw_ide_ohm = _conductivity_impedance(conductivity_ms)
+    elif humidity_pct is None:
+        raise ValueError("Either 'conductivity_ms' or 'humidity_pct' must be provided")
+    if humidity_pct is not None and (conductivity_ms is None or ide_control == "humidity"):
+        raw_ide_ohm = _humidity_impedance(humidity_pct)
     return raw_ph_ocp_mv, raw_glucose_na, raw_ros_dpv_na, raw_ide_ohm
 
 
@@ -202,61 +232,62 @@ def parse_hex20_frame(device_uid: str, raw_hex: str) -> ParsedFrame:
     )
 
 
+def _integer(name: str, value: object, minimum: int = 0, maximum: int = 65535) -> int:
+    if type(value) is not int or not minimum <= value <= maximum:
+        raise ValueError(f"'{name}' must be an integer between {minimum} and {maximum}")
+    return value
+
+
 def _parse_json_payload(device_uid: str, payload: dict[str, Any]) -> ParsedFrame:
-    """Parse JSON telemetry payload (accepts either raw electrochemical or physical biomarkers)."""
-    if "seq_no" not in payload:
-        raise TelemetryParseError("JSON telemetry payload missing required field 'seq_no'")
     try:
-        seq_no = int(payload["seq_no"])
-    except (TypeError, ValueError) as exc:
-        raise TelemetryParseError("'seq_no' must be an integer") from exc
+        return _decode_json(device_uid, payload)
+    except (ValueError, ArithmeticError, TypeError) as exc:
+        raise TelemetryParseError(str(exc)) from exc
 
-    battery_pct = int(payload.get("battery_pct", 90))
-    battery_mv = int(payload.get("battery_mv", 4060))
-    raw_charging = str(payload.get("charging_state", "DISCHARGING")).upper()
-    charging_state: Literal["CHARGING", "FULL", "DISCHARGING"] = (
-        raw_charging if raw_charging in {"CHARGING", "FULL", "DISCHARGING"} else "DISCHARGING"  # type: ignore[assignment]
-    )
-    mux_health_raw = payload.get("mux_channel_health")
-    mux_health = (
-        {str(k): str(v).upper() for k, v in mux_health_raw.items()}
-        if isinstance(mux_health_raw, dict)
-        else {"glucose": "OK", "ros": "OK", "ph": "OK", "ide": "OK"}
-    )
 
-    has_raw = all(
-        k in payload
-        for k in ("raw_ph_ocp_mv", "raw_glucose_na", "raw_ros_dpv_na", "raw_ide_impedance_ohm")
-    )
-    if has_raw:
-        raw_ph = float(payload["raw_ph_ocp_mv"])
-        raw_glu = float(payload["raw_glucose_na"])
-        raw_ros = float(payload["raw_ros_dpv_na"])
-        raw_ide = float(payload["raw_ide_impedance_ohm"])
-        temp_c = float(payload.get("temp_c", 36.5))
+def _decode_json(device_uid: str, payload: dict[str, Any]) -> ParsedFrame:
+    seq_no = _integer("seq_no", payload.get("seq_no"))
+    battery_pct = _integer("battery_pct", payload.get("battery_pct", 90), maximum=100)
+    battery_mv = _integer("battery_mv", payload.get("battery_mv", 4060))
+    parsed_session_id = payload.get("session_id")
+    if parsed_session_id is not None:
+        _integer("session_id", parsed_session_id, 1, 2**63 - 1)
+
+    charging = payload.get("charging_state", "DISCHARGING")
+    if not isinstance(charging, str) or charging.upper() not in CHARGING_ENCODE:
+        raise ValueError("Invalid charging_state")
+    charging_state = cast(Literal["CHARGING", "FULL", "DISCHARGING"], charging.upper())
+    mux_health = dict.fromkeys(("glucose", "ros", "ph", "ide"), "OK")
+    health = payload.get("mux_channel_health", {})
+    if not isinstance(health, dict):
+        raise ValueError("mux_channel_health must be an object")
+    for key, value in health.items():
+        if (
+            key not in mux_health
+            or not isinstance(value, str)
+            or value.upper() not in {"OK", "HIGH_Z", "OPEN"}
+        ):
+            raise ValueError("Invalid mux_channel_health channel or state")
+        mux_health[key] = value.upper()
+
+    def number(key: str) -> float:
+        return _finite_number(key, payload.get(key))
+
+    temp_c = number("temp_c")
+    raw_keys = ("raw_ph_ocp_mv", "raw_glucose_na", "raw_ros_dpv_na", "raw_ide_impedance_ohm")
+    if any(key in payload for key in raw_keys):
+        raw_ph, raw_glu, raw_ros, raw_ide = map(number, raw_keys)
     else:
-        try:
-            ph_val = float(payload["ph_value"])
-            ros_val = float(payload["ros_umol"])
-            glu_val = float(payload["glucose_mmol"])
-            temp_c = float(payload["temp_c"])
-        except (KeyError, TypeError, ValueError) as exc:
-            raise TelemetryParseError(
-                "JSON payload requires either raw electrochemical fields or physical fields "
-                "(ph_value, ros_umol, glucose_mmol, temp_c)"
-            ) from exc
-        cond = (
-            float(payload["conductivity_ms"])
-            if payload.get("conductivity_ms") is not None
-            else None
-        )
-        hum = float(payload["humidity_pct"]) if payload.get("humidity_pct") is not None else None
         raw_ph, raw_glu, raw_ros, raw_ide = physical_to_raw_signals(
-            ph_value=ph_val,
-            ros_umol=ros_val,
-            glucose_mmol=glu_val,
-            conductivity_ms=cond,
-            humidity_pct=hum,
+            ph_value=number("ph_value"),
+            ros_umol=number("ros_umol"),
+            glucose_mmol=number("glucose_mmol"),
+            conductivity_ms=number("conductivity_ms")
+            if payload.get("conductivity_ms") is not None
+            else None,
+            humidity_pct=number("humidity_pct")
+            if payload.get("humidity_pct") is not None
+            else None,
         )
 
     hex_frame = encode_hex20_frame(
@@ -271,13 +302,6 @@ def _parse_json_payload(device_uid: str, payload: dict[str, Any]) -> ParsedFrame
         charging_state=charging_state,
         mux_channel_health=mux_health,
     )
-    parsed_session_id: int | None = None
-    if payload.get("session_id") is not None:
-        try:
-            parsed_session_id = int(payload["session_id"])
-        except (TypeError, ValueError) as exc:
-            raise TelemetryParseError("'session_id' must be an integer") from exc
-
     parsed_captured_at: datetime | None = None
     raw_captured = payload.get("captured_at")
     if isinstance(raw_captured, datetime):
@@ -289,7 +313,9 @@ def _parse_json_payload(device_uid: str, payload: dict[str, Any]) -> ParsedFrame
                 iso_str = iso_str[:-1] + "+00:00"
             parsed_captured_at = normalize_to_naive_utc(datetime.fromisoformat(iso_str))
         except ValueError as exc:
-            raise TelemetryParseError("'captured_at' must be a valid ISO-8601 datetime") from exc
+            raise ValueError("'captured_at' must be a valid ISO-8601 datetime") from exc
+    elif raw_captured is not None:
+        raise ValueError("'captured_at' must be a valid ISO-8601 datetime")
 
     return ParsedFrame(
         device_uid=device_uid,
