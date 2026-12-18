@@ -17,12 +17,15 @@ import {
   ShieldAlert,
   Sun,
 } from "lucide-react";
-import { buildAiDemoPayload, MODEL_VERSION } from "@/api/mockData";
-import { streamAiAnalysis } from "@/api/service";
+import { MODEL_VERSION } from "@/api/mockData";
+import { useWoundAiStream } from "@/features/ai/useWoundAiStream";
 import {
   VERIFICATION_META,
   type AiPipelineStep,
+  type AiChartSpec,
+  type LiteratureCitation,
   type VerificationStatus,
+  type WoundRecord,
 } from "@/api/types";
 import { PatchLogoMark } from "@/components/brand/BrandMotifs";
 import { DataProvenanceBadge } from "@/components/shared/DataProvenanceBadge";
@@ -77,10 +80,32 @@ const METRIC_GETTERS: Record<
 };
 
 export function ShowcaseScreen() {
+  const hydrated = useTelemetryStore((s) => s.hydrated);
+  const selectedWoundId = useUiStore((s) => s.selectedWoundId);
+  const wound = useTelemetryStore((s) => s.wounds.find((w) => w.id === selectedWoundId));
+  const [activeTab, setActiveTab] = useState<StageTab>(1);
+  if (!hydrated) return <p>正在获取创面资料…</p>;
+  if (!wound) return <p>请先选择患者和创面。</p>;
+  return (
+    <WoundShowcase
+      key={`${wound.patientId}:${wound.id}`}
+      wound={wound}
+      activeTab={activeTab}
+      setActiveTab={setActiveTab}
+    />
+  );
+}
+
+function WoundShowcase({
+  wound, activeTab, setActiveTab,
+}: {
+  wound: WoundRecord;
+  activeTab: StageTab;
+  setActiveTab: (tab: StageTab) => void;
+}) {
   const navigate = useNavigate();
   const showcaseTheme = useUiStore((s) => s.showcaseTheme);
   const toggleShowcaseTheme = useUiStore((s) => s.toggleShowcaseTheme);
-  const selectedWoundId = useUiStore((s) => s.selectedWoundId);
   const setSelectedWoundId = useUiStore((s) => s.setSelectedWoundId);
 
   const patients = useTelemetryStore((s) => s.patients);
@@ -94,7 +119,6 @@ export function ShowcaseScreen() {
   const autoStreamEnabled = useTelemetryStore((s) => s.autoStreamEnabled);
   const tickLiveTelemetry = useTelemetryStore((s) => s.tickLiveTelemetry);
 
-  const wound = wounds.find((w) => w.id === selectedWoundId) ?? wounds[0];
   const patient = patients.find((p) => p.id === wound.patientId);
   const session = sessions.find(
     (s) => s.woundId === wound.id && s.status === "ACTIVE",
@@ -111,42 +135,14 @@ export function ShowcaseScreen() {
   const [clock, setClock] = useState(() =>
     new Date().toLocaleTimeString("zh-CN", { hour12: false }),
   );
-  const [isFullscreen, setIsFullscreen] = useState(false);
-  const [activeTab, setActiveTab] = useState<StageTab>(1);
+  const [isFullscreen, setIsFullscreen] = useState(() => Boolean(document.fullscreenElement));
   const [exploded, setExploded] = useState(true);
-
-  // Dynamic 6-state AI execution (NEVER hardcoded PASSED!)
-  const [aiRunning, setAiRunning] = useState(false);
-  const [demoStatusMode, setDemoStatusMode] = useState<VerificationStatus | "auto">("auto");
-  const [aiSteps, setAiSteps] = useState<AiPipelineStep[]>([
-    { key: "intent", label: "意图理解", sublabel: "Intent Router", status: "done" },
-    { key: "parallel_evidence", label: "三路证据分析", sublabel: "趋势 / 愈合 / RAG", status: "done" },
-    { key: "aggregate", label: "证据汇总", sublabel: "GroundTruth JSON", status: "done" },
-    { key: "verify", label: "一致性校验", sublabel: "5-Layer Verifier", status: "done" },
-  ]);
-
-  // Initial AI state derived dynamically from wound's actual sufficiency / quality
-  const derivedInitialStatus: VerificationStatus = !wound.forecastEligible
-    ? "insufficient_evidence"
-    : latestValid?.qualityStatus === "SUSPECT"
-      ? "partial"
-      : "passed";
-
-  const [aiPayload, setAiPayload] = useState(() =>
-    buildAiDemoPayload(derivedInitialStatus, wound, latestValid, latestKinetics),
-  );
-
-  useEffect(() => {
-    const nextStatus: VerificationStatus =
-      demoStatusMode !== "auto"
-        ? demoStatusMode
-        : !wound.forecastEligible
-          ? "insufficient_evidence"
-          : latestValid?.qualityStatus === "SUSPECT"
-            ? "partial"
-            : "passed";
-    setAiPayload(buildAiDemoPayload(nextStatus, wound, latestValid, latestKinetics));
-  }, [wound.id]);
+  const { isStreaming: aiRunning, runStream } = useWoundAiStream(wound.id);
+  const [aiSteps, setAiSteps] = useState<AiPipelineStep[]>([]);
+  const [aiStatus, setAiStatus] = useState<VerificationStatus>();
+  const [aiContent, setAiContent] = useState("");
+  const [aiCharts, setAiCharts] = useState<AiChartSpec[]>([]);
+  const [aiCitations, setAiCitations] = useState<LiteratureCitation[]>([]);
 
   // Live clock + 3s telemetry ticker
   useEffect(() => {
@@ -199,58 +195,37 @@ export function ShowcaseScreen() {
     }
   };
 
-  const triggerLiveAi = async () => {
-    if (aiRunning) return;
-    setAiRunning(true);
-    let accContent = "";
-    let latestVer = aiPayload.verification;
-    let latestCharts = aiPayload.charts;
-    let latestCites = aiPayload.citations;
-    try {
-      await streamAiAnalysis(
-        {
-          question: "国创赛路演现场触发综合微环境与愈合分析",
-          wound,
-          latestReading: latestValid,
-          latestKinetics,
-          forcedStatus: demoStatusMode === "auto" ? undefined : demoStatusMode,
-        },
-        {
-          onStage: (steps) => {
-            setAiSteps(
-              steps.filter((s) =>
-                ["intent", "parallel_evidence", "aggregate", "verify"].includes(s.key),
-              ),
-            );
-          },
-          onVerification: (v) => {
-            latestVer = v;
-            setAiPayload((prev) => ({ ...prev, verification: v }));
-          },
-          onChunk: (txt) => {
-            accContent = txt;
-            setAiPayload((prev) => ({ ...prev, content: accContent }));
-          },
-          onCharts: (charts) => {
-            latestCharts = charts;
-            setAiPayload((prev) => ({ ...prev, charts: latestCharts }));
-          },
-          onCitations: (citations) => {
-            latestCites = citations;
-            setAiPayload({
-              content: accContent,
-              verification: latestVer,
-              charts: latestCharts,
-              citations: latestCites,
-            });
-          },
-          onDone: () => {},
-        },
-      );
-    } finally {
-      setAiRunning(false);
-    }
+  const clearAnalysis = () => {
+    setAiSteps([]);
+    setAiStatus(undefined);
+    setAiContent("");
+    setAiCharts([]);
+    setAiCitations([]);
   };
+
+  const triggerLiveAi = () =>
+    runStream(
+      {
+        question: "请综合分析当前创面微环境与愈合情况。",
+        wound,
+        latestReading: latestValid,
+        latestKinetics,
+      },
+      {
+        onStart: clearAnalysis,
+        onStage: (steps) => setAiSteps(
+          steps.filter((s) => ["intent", "parallel_evidence", "aggregate", "verify"].includes(s.key)),
+        ),
+        onVerification: (verification) => setAiStatus(verification.status),
+        onChunk: setAiContent,
+        onCharts: setAiCharts,
+        onCitations: setAiCitations,
+        onError: () => {
+          clearAnalysis();
+          setAiContent("分析未完成，请重试。");
+        },
+      },
+    );
 
   const isDark = showcaseTheme === "roadshow-dark";
   const axisColor = isDark ? "#9CC7B8" : "#4A655D";
@@ -443,7 +418,8 @@ export function ShowcaseScreen() {
     };
   }, [readings, axisColor, gridColor]);
 
-  const vMeta = VERIFICATION_META[aiPayload.verification.status];
+  const vMeta = aiStatus ? VERIFICATION_META[aiStatus] : undefined;
+  const verdict = vMeta?.label ?? (aiRunning ? "正在分析" : aiContent || "等待分析");
   const openAlerts = alerts.filter((a) => a.status !== "RESOLVED");
 
   return (
@@ -637,26 +613,14 @@ export function ShowcaseScreen() {
         <section className="col-span-3 rounded-2xl bg-surface border border-hairline p-3 flex flex-col justify-between gap-2 min-h-0 shadow-clinical">
           <div className="flex items-center justify-between gap-1">
             <h2 className="text-xs font-bold">AI 智能分析流程</h2>
-            <select
-              value={demoStatusMode}
-              onChange={(e) =>
-                setDemoStatusMode(e.target.value as VerificationStatus | "auto")
-              }
-              aria-label="选择核验状态场景"
-              className="px-1.5 py-0.5 rounded-lg bg-subtle border border-hairline text-[10px]"
-            >
-              <option value="auto">自动判定</option>
-              <option value="passed">校验通过</option>
-              <option value="partial">部分证据有限</option>
-              <option value="corrected">已自动修正</option>
-              <option value="failed">受限摘要</option>
-              <option value="insufficient_evidence">数据不足</option>
-              <option value="unverified">服务暂不可用</option>
-            </select>
+            <span className="text-xs text-ink-secondary">{wound.woundCode}</span>
           </div>
 
           {/* Vertical Node Chain */}
           <div className="flex-1 min-h-0 flex flex-col justify-between py-0.5">
+            {!aiSteps.length && (
+              <p className="m-auto text-xs text-ink-secondary">开始分析后展示核验进度</p>
+            )}
             {aiSteps.map((step, idx) => (
               <div key={step.key} className="flex flex-col items-center">
                 <div
@@ -681,9 +645,9 @@ export function ShowcaseScreen() {
                     <ShieldAlert className="w-3.5 h-3.5 text-red-500" />
                   ) : step.status === "warn" ? (
                     <AlertTriangle className="w-3.5 h-3.5 text-amber-500" />
-                  ) : (
+                  ) : step.status === "done" ? (
                     <CheckCircle2 className="w-3.5 h-3.5 text-emerald-500" />
-                  )}
+                  ) : null}
                 </div>
                 {idx < aiSteps.length - 1 ? (
                   <ArrowDown className="w-3 h-3 text-brand/60 my-0.5" />
@@ -697,17 +661,14 @@ export function ShowcaseScreen() {
             <div
               className={cn(
                 "rounded-xl border px-2.5 py-1.5 text-[11px]",
-                vMeta.tone === "emerald" && "bg-emerald-500/15 border-emerald-400/40",
-                vMeta.tone === "amber" && "bg-amber-500/15 border-amber-400/40",
-                vMeta.tone === "blue" && "bg-blue-500/15 border-blue-400/40",
-                vMeta.tone === "red" && "bg-red-500/15 border-red-400/40",
-                vMeta.tone === "slate" && "bg-slate-500/15 border-slate-400/40",
+                vMeta?.tone === "emerald" && "bg-emerald-500/15 border-emerald-400/40",
+                vMeta?.tone === "amber" && "bg-amber-500/15 border-amber-400/40",
+                vMeta?.tone === "blue" && "bg-blue-500/15 border-blue-400/40",
+                vMeta?.tone === "red" && "bg-red-500/15 border-red-400/40",
+                vMeta?.tone === "slate" && "bg-slate-500/15 border-slate-400/40",
               )}
             >
-              <div className="font-bold truncate">{vMeta.label}</div>
-              <div className="text-[9.5px] opacity-80 font-mono uppercase">
-                status: {aiPayload.verification.status}
-              </div>
+              <div className="font-bold truncate">{verdict}</div>
             </div>
 
             <Button
@@ -843,26 +804,26 @@ export function ShowcaseScreen() {
             <div className="h-full grid grid-cols-12 gap-2.5 overflow-hidden">
               <div className="col-span-7 rounded-xl bg-subtle/70 border border-hairline p-3 overflow-y-auto">
                 <div className="flex items-center justify-between gap-2 mb-1.5">
-                  <span className="text-xs font-bold text-brand">{vMeta.label}</span>
+                  <span className="text-xs font-bold text-brand">{verdict}</span>
                   <span className="text-[10px] font-mono text-ink-secondary">
-                    {aiPayload.citations.length} 篇 RAG 文献已核验
+                    参考文献 {aiCitations.length} 篇
                   </span>
                 </div>
                 <SafeMarkdown
-                  content={aiPayload.content}
-                  citations={aiPayload.citations}
+                  content={aiContent || (aiRunning ? "正在分析…" : "请先发起当前创面的分析。")}
+                  citations={aiCitations}
                 />
               </div>
               <div className="col-span-5 h-full min-h-0">
-                {aiPayload.charts[0] ? (
+                {aiCharts[0] ? (
                   <AiEmbeddedChart
-                    spec={aiPayload.charts[0]}
+                    spec={aiCharts[0]}
                     theme={showcaseTheme}
                     height={165}
                   />
                 ) : (
                   <div className="h-full rounded-xl bg-subtle/70 border border-hairline p-4 flex items-center justify-center text-xs text-ink-secondary">
-                    当前校验状态 ({aiPayload.verification.status}) 未附带预测图表，已执行医疗安全降级。
+                    当前创面暂无分析图表。
                   </div>
                 )}
               </div>

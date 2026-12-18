@@ -1,6 +1,7 @@
 import { apiFetch } from "@/api/client";
 import {
   mapAiReport,
+  mapAiText,
   mapAlert,
   mapAuthUser,
   mapBackendChart,
@@ -474,10 +475,15 @@ export interface StreamAiCallbacks {
   onDone: (totalDurationMs: number) => void;
 }
 
-/**
- * Consume live FastAPI Verify-Before-Emit SSE stream (`/api/v1/ai/chat/stream`),
- * with optional scenario preview when a judge selects a specific `forcedStatus`.
- */
+const STAGE_DESCRIPTIONS: Record<AiPipelineStep["key"], string> = {
+  intent: "识别分析问题",
+  parallel_evidence: "趋势分析、愈合评估与文献检索",
+  aggregate: "汇总监测事实与文献证据",
+  draft: "整理待核验内容",
+  verify: "核对数值、引用、证据、数据充分性与安全范围",
+  emit: "展示核验结果",
+};
+
 export async function streamAiAnalysis(
   params: {
     question: string;
@@ -490,7 +496,7 @@ export async function streamAiAnalysis(
   callbacks: StreamAiCallbacks,
   signal?: AbortSignal,
 ): Promise<void> {
-  if (!USE_MOCK_DATA && !params.forcedStatus) {
+  if (!USE_MOCK_DATA) {
     const start = performance.now();
     const token = currentToken();
     const resp = await fetch("/api/v1/ai/chat/stream", {
@@ -531,7 +537,7 @@ export async function streamAiAnalysis(
         latestSteps = (rawData.steps as Record<string, unknown>[]).map((s) => ({
           key: String(s.key) as AiPipelineStep["key"],
           label: String(s.label ?? ""),
-          sublabel: String(s.sublabel ?? ""),
+          sublabel: STAGE_DESCRIPTIONS[s.key as AiPipelineStep["key"]] ?? "",
           status: (String(s.status ?? "pending") as AiPipelineStep["status"]) || "pending",
           durationMs: s.duration_ms ? Number(s.duration_ms) : undefined,
         }));
@@ -539,7 +545,7 @@ export async function streamAiAnalysis(
       } else if (eventName === "verification") {
         callbacks.onVerification(mapVerification(rawData));
       } else if (eventName === "verified_chunk") {
-        callbacks.onChunk(String(rawData.accumulated ?? rawData.delta ?? ""));
+        callbacks.onChunk(mapAiText(String(rawData.accumulated ?? rawData.delta ?? "")));
       } else if (eventName === "charts" && Array.isArray(rawData.charts)) {
         callbacks.onCharts((rawData.charts as Record<string, unknown>[]).map(mapBackendChart));
       } else if (eventName === "citations" && Array.isArray(rawData.citations)) {

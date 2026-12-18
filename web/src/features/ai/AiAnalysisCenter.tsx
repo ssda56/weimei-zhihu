@@ -4,18 +4,16 @@ import {
   Database,
   FileCheck2,
   Send,
-  ShieldCheck,
   Sparkles,
 } from "lucide-react";
-import { generateAiReportApi, streamAiAnalysis, USE_MOCK_DATA } from "@/api/service";
+import { generateAiReportApi, USE_MOCK_DATA } from "@/api/service";
 import {
-  VERIFICATION_META,
+  EVIDENCE_LEVEL_LABELS,
   WOUND_STAGE_LABELS,
   WOUND_TYPE_LABELS,
   type AiMessage,
-  type AiPipelineStep,
+  type WoundRecord,
   type LiteratureCitation,
-  type VerificationStatus,
 } from "@/api/types";
 import { DataProvenanceBadge } from "@/components/shared/DataProvenanceBadge";
 import { SafeMarkdown } from "@/components/shared/SafeMarkdown";
@@ -29,18 +27,21 @@ import { VerificationBanner } from "@/features/ai/VerificationBanner";
 import { resolveSourceProvenance } from "@/lib/formatters";
 import { useTelemetryStore } from "@/stores/telemetryStore";
 import { useUiStore } from "@/stores/uiStore";
-import { cn } from "@/lib/utils";
+import { useWoundAiStream } from "@/features/ai/useWoundAiStream";
 
 type CenterTab = "workspace" | "rag";
 
-const ALL_SIX_STATUSES: VerificationStatus[] = [
-  "passed",
-  "partial",
-  "corrected",
-  "failed",
-  "insufficient_evidence",
-  "unverified",
-];
+type WorkspaceMessage = AiMessage & { archived?: boolean };
+
+function hasEligibleStatus(msg: WorkspaceMessage) {
+  const status = msg.verification?.status;
+  return status === "passed" || status === "partial" || status === "corrected";
+}
+
+function canArchive(msg: WorkspaceMessage) {
+  return !USE_MOCK_DATA && !msg.archived && hasEligibleStatus(msg)
+    && msg.totalDurationMs != null && !!msg.content.trim();
+}
 
 const QUICK_PROMPTS = [
   "评估近 24h 感染风险趋势与关键微环境拐点",
@@ -50,17 +51,30 @@ const QUICK_PROMPTS = [
 ];
 
 export function AiAnalysisCenter() {
-  const patients = useTelemetryStore((s) => s.patients);
-  const wounds = useTelemetryStore((s) => s.wounds);
+  const hydrated = useTelemetryStore((s) => s.hydrated);
+  const selectedWoundId = useUiStore((s) => s.selectedWoundId);
+  const wound = useTelemetryStore((s) => s.wounds.find((w) => w.id === selectedWoundId));
+  const patient = useTelemetryStore((s) => s.patients.find((p) => p.id === wound?.patientId));
+  if (!hydrated) return <p>正在获取创面资料…</p>;
+  if (!wound || !patient) return <p>请先选择患者和创面。</p>;
+
+  // A new key discards the entire conversation, including chart and drawer state, before paint.
+  return (
+    <WoundAiWorkspace
+      key={`${wound.patientId}:${wound.id}`}
+      wound={wound}
+      patientName={patient.name}
+    />
+  );
+}
+
+function WoundAiWorkspace({ wound, patientName }: { wound: WoundRecord; patientName: string }) {
   const devices = useTelemetryStore((s) => s.devices);
   const sessions = useTelemetryStore((s) => s.sessions);
   const readingsByWound = useTelemetryStore((s) => s.readingsByWound);
   const kineticsByWound = useTelemetryStore((s) => s.kineticsByWound);
   const addAiReport = useTelemetryStore((s) => s.addAiReport);
-  const selectedWoundId = useUiStore((s) => s.selectedWoundId);
 
-  const wound = wounds.find((w) => w.id === selectedWoundId) ?? wounds[0];
-  const patient = patients.find((p) => p.id === wound.patientId);
   const activeSession = sessions.find(
     (s) => s.woundId === wound.id && s.status === "ACTIVE",
   );
@@ -75,127 +89,76 @@ export function AiAnalysisCenter() {
 
   const [activeTab, setActiveTab] = useState<CenterTab>("workspace");
   const [question, setQuestion] = useState("");
-  const [forcedStatus, setForcedStatus] = useState<VerificationStatus | "auto">("auto");
-  const [isStreaming, setIsStreaming] = useState(false);
-  const [pipelineSteps, setPipelineSteps] = useState<AiPipelineStep[]>([]);
-  const [lastStatus, setLastStatus] = useState<VerificationStatus | undefined>(undefined);
-  const [lastDurationMs, setLastDurationMs] = useState<number | undefined>(undefined);
-  const [lastCitationCount, setLastCitationCount] = useState(0);
+  const { isStreaming, runStream } = useWoundAiStream(wound.id);
   const [activeCitation, setActiveCitation] = useState<LiteratureCitation | null>(null);
-  const [savedNotice, setSavedNotice] = useState<string | null>(null);
-
-  const abortRef = useRef<AbortController | null>(null);
-
-  const [messages, setMessages] = useState<AiMessage[]>(() => [
+  const [savedNotice, setSavedNotice] = useState<{ text: string; error: boolean } | null>(null);
+  const [archivingMsgId, setArchivingMsgId] = useState<string | null>(null);
+  const archiveLock = useRef(false);
+  const [messages, setMessages] = useState<WorkspaceMessage[]>(() => [
     {
       id: "welcome-msg",
       role: "assistant",
+      woundId: wound.id,
+      woundCode: wound.woundCode,
+      patientName,
       createdAt: new Date().toISOString(),
-      content: `### 欢迎使用微酶智护可验证 AI 临床决策工作台
+      content: `### 欢迎使用微酶智护 AI 临床决策工作台
 
-- 当前已绑定上下文：**${patient?.name ?? ""} · ${wound.woundCode} (${wound.woundSite})**。
-- 所有回答均严格遵循 **先校验、后输出** 医疗安全规范：系统实时展示各分析节点进度，仅在完成五项内容一致性检查后才向界面呈现正文、内嵌图表与文献引用。
-- 您可点击下方临床快捷提问，或在左侧栏体验系统在不同证据条件下的 **6 种核验状态**。`,
+当前创面部位为 **${wound.woundSite}**。请选择下方快捷提问或输入临床问题。系统将在完成一致性检查后展示分析结果与参考文献。`,
     },
   ]);
+  const visibleMessages = messages.filter((msg) =>
+    msg.woundId === wound.id && msg.woundCode === wound.woundCode && msg.patientName === patientName,
+  );
+  const latest = visibleMessages.at(-1);
 
-  const runAnalysis = async (promptText: string, overrideStatus?: VerificationStatus) => {
+  const runAnalysis = (promptText: string) => {
     const cleanPrompt = promptText.trim();
     if (!cleanPrompt || isStreaming) return;
 
-    abortRef.current?.abort();
-    const controller = new AbortController();
-    abortRef.current = controller;
-
-    const userMsg: AiMessage = {
-      id: `user-${Date.now()}`,
-      role: "user",
-      content: cleanPrompt,
+    const { id: requestWoundId, woundCode: requestWoundCode } = wound;
+    const requestPatientName = patientName;
+    const context = {
+      woundId: requestWoundId,
+      woundCode: requestWoundCode,
+      patientName: requestPatientName,
       createdAt: new Date().toISOString(),
     };
-    const assistantId = `ai-${Date.now() + 1}`;
-    const placeholderMsg: AiMessage = {
-      id: assistantId,
-      role: "assistant",
-      content: "",
-      createdAt: new Date().toISOString(),
-      modelUsed: "微酶智护临床推理引擎 v1.0",
-    };
-
-    setMessages((prev) => [...prev, userMsg, placeholderMsg]);
-    setQuestion("");
-    setIsStreaming(true);
-    setSavedNotice(null);
-    setLastStatus(undefined);
-
-    try {
-      await streamAiAnalysis(
-        {
-          question: cleanPrompt,
-          wound,
-          latestReading: latestValid,
-          latestKinetics,
-          forcedStatus:
-            overrideStatus ?? (forcedStatus === "auto" ? undefined : forcedStatus),
-        },
-        {
-          onStage: (steps) => {
-            setPipelineSteps(steps);
-          },
-          onVerification: (verification) => {
-            setLastStatus(verification.status);
-            setMessages((prev) =>
-              prev.map((m) =>
-                m.id === assistantId ? { ...m, verification } : m,
-              ),
-            );
-          },
-          onChunk: (accumulatedText) => {
-            setMessages((prev) =>
-              prev.map((m) =>
-                m.id === assistantId ? { ...m, content: accumulatedText } : m,
-              ),
-            );
-          },
-          onCharts: (charts) => {
-            setMessages((prev) =>
-              prev.map((m) =>
-                m.id === assistantId ? { ...m, charts } : m,
-              ),
-            );
-          },
-          onCitations: (citations) => {
-            setLastCitationCount(citations.length);
-            setMessages((prev) =>
-              prev.map((m) =>
-                m.id === assistantId ? { ...m, citations } : m,
-              ),
-            );
-          },
-          onDone: (totalDurationMs) => {
-            setLastDurationMs(totalDurationMs);
-            setMessages((prev) =>
-              prev.map((m) =>
-                m.id === assistantId ? { ...m, totalDurationMs } : m,
-              ),
-            );
-          },
-        },
-        controller.signal,
+    const assistantId = `ai-${messages.length}`;
+    const updateAnswer = (patch: Partial<AiMessage>) =>
+      setMessages((prev) =>
+        prev.map((m) =>
+          m.id === assistantId && m.woundId === requestWoundId ? { ...m, ...patch } : m,
+        ),
       );
-    } catch (err) {
-      if ((err as Error).name !== "AbortError") {
-        setMessages((prev) =>
-          prev.map((m) =>
-            m.id === assistantId
-              ? { ...m, content: "分析请求中断，请重试。" }
-              : m,
-          ),
-        );
-      }
-    } finally {
-      setIsStreaming(false);
-    }
+
+    return runStream(
+      { question: cleanPrompt, wound, latestReading: latestValid, latestKinetics },
+      {
+        onStart: () => {
+          setMessages((prev) => [
+            ...prev,
+            { ...context, id: `user-${prev.length}`, role: "user", content: cleanPrompt },
+            { ...context, id: assistantId, role: "assistant", content: "" },
+          ]);
+          setQuestion("");
+          setSavedNotice(null);
+        },
+        onStage: (pipelineSteps) => updateAnswer({ pipelineSteps }),
+        onVerification: (verification) => updateAnswer({ verification }),
+        onChunk: (content) => updateAnswer({ content }),
+        onCharts: (charts) => updateAnswer({ charts }),
+        onCitations: (citations) => updateAnswer({ citations }),
+        onDone: (totalDurationMs) => updateAnswer({ totalDurationMs }),
+        onError: () => updateAnswer({
+          content: "分析未完成，请重试。",
+          verification: undefined,
+          pipelineSteps: [],
+          charts: [],
+          citations: [],
+        }),
+      },
+    );
   };
 
   const handleSubmit = (e: FormEvent) => {
@@ -203,34 +166,36 @@ export function AiAnalysisCenter() {
     void runAnalysis(question);
   };
 
-  const handleSaveLatestAsReport = async (msg: AiMessage) => {
-    if (!msg.verification) return;
-    if (!USE_MOCK_DATA) {
-      try {
-        const persisted = await generateAiReportApi(wound.id);
-        addAiReport(wound.id, persisted);
-        setSavedNotice("已通过后端校验并持久化保存至该创面「AI 报告」历史列表！");
+  const handleSaveLatestAsReport = async (msg: WorkspaceMessage) => {
+    if (!msg.verification || msg.woundId !== wound.id) return;
+    if (
+      useUiStore.getState().selectedWoundId !== msg.woundId ||
+      msg.woundCode !== wound.woundCode || msg.patientName !== patientName ||
+      !canArchive(msg) || archiveLock.current
+    ) return;
+
+    const targetId = msg.woundId;
+    const target = `${msg.patientName}（${msg.woundCode}）`;
+    archiveLock.current = true;
+    setArchivingMsgId(msg.id);
+    setSavedNotice(null);
+    try {
+      const report = await generateAiReportApi(targetId);
+      if (report.woundId !== targetId || !report.id) {
+        setSavedNotice({ error: true, text: `无法确认${target}的报告归属，请核对报告列表。` });
         return;
-      } catch {
-        // fallback to local archival if offline
       }
+      addAiReport(targetId, report);
+      setMessages((prev) => prev.map((m) =>
+        m.id === msg.id && m.woundId === targetId ? { ...m, archived: true } : m,
+      ));
+      setSavedNotice({ error: false, text: `已生成并保存至${target}「AI 报告」列表。` });
+    } catch {
+      setSavedNotice({ error: true, text: `${target}报告归档失败，请核对报告列表后重试。` });
+    } finally {
+      archiveLock.current = false;
+      setArchivingMsgId(null);
     }
-    addAiReport(wound.id, {
-      id: Math.floor(4000 + Math.random() * 5000),
-      woundId: wound.id,
-      sessionId: activeSession?.id ?? 501,
-      woundStage: latestKinetics?.woundStage ?? wound.currentStage,
-      infectionRiskScore: latestKinetics?.riskScore ?? 50,
-      predictedHealingDays: wound.predictedHealingDays,
-      lacsReleaseAdvice: "已由 AI 分析中心持久化归档至创面报告历史。",
-      summaryMd: msg.content,
-      verification: msg.verification,
-      citations: msg.citations ?? [],
-      charts: msg.charts ?? [],
-      modelUsed: msg.modelUsed ?? "微酶智护临床推理引擎 v1.0",
-      createdAt: new Date().toISOString(),
-    });
-    setSavedNotice("已持久化保存至该创面「AI 报告」历史列表！");
   };
 
   return (
@@ -257,7 +222,7 @@ export function AiAnalysisCenter() {
             },
             {
               value: "rag",
-              label: "医学知识库管理 (RAG)",
+              label: "医学知识库管理",
               icon: <Database className="w-3.5 h-3.5" />,
             },
           ]}
@@ -268,7 +233,7 @@ export function AiAnalysisCenter() {
         <RagKnowledgeTab />
       ) : (
         <div className="grid grid-cols-1 xl:grid-cols-12 gap-5 items-start">
-          {/* Left 4 Cols: Clinical Context + 6-State Verification Demo Switcher */}
+          {/* Left 4 Cols: Clinical Context */}
           <aside className="xl:col-span-4 space-y-4">
             <div className="rounded-2xl bg-surface border border-hairline shadow-clinical p-4 space-y-3">
               <div className="flex items-center justify-between gap-2">
@@ -282,7 +247,7 @@ export function AiAnalysisCenter() {
 
               <div className="rounded-xl bg-subtle/70 border border-hairline p-3 text-xs space-y-1">
                 <div className="font-semibold text-ink-primary">
-                  {patient?.name} · {wound.woundCode}
+                  {patientName} · {wound.woundCode}
                 </div>
                 <div className="text-ink-secondary">
                   {WOUND_TYPE_LABELS[wound.woundType]} · {wound.woundSite} ·{" "}
@@ -317,91 +282,22 @@ export function AiAnalysisCenter() {
                 </div>
               </div>
             </div>
-
-            {/* Interactive 6-State VerificationStatus Demo Panel */}
-            <div className="rounded-2xl bg-surface border border-hairline shadow-clinical p-4 space-y-3">
-              <div className="flex items-center gap-2">
-                <ShieldCheck className="w-4 h-4 text-brand" />
-                <h3 className="text-sm font-semibold text-ink-primary">
-                  内容一致性核验场景体验
-                </h3>
-              </div>
-              <p className="text-[11px] text-ink-secondary leading-relaxed">
-                默认按当前创面真实数据充分性与质控状态自动判定；也可切换以下场景，直观查看五项内容一致性检查在不同条件下的处理结果：
-              </p>
-
-              <div className="space-y-1.5">
-                <button
-                  type="button"
-                  onClick={() => setForcedStatus("auto")}
-                  className={cn(
-                    "w-full text-left px-3 py-2 rounded-xl border text-xs transition-colors flex items-center justify-between",
-                    forcedStatus === "auto"
-                      ? "bg-brand-soft border-brand text-brand font-semibold"
-                      : "bg-subtle/50 border-hairline text-ink-primary hover:border-brand/40",
-                  )}
-                >
-                  <span>按当前创面数据自动判定</span>
-                  <span className="text-[10px]">推荐</span>
-                </button>
-
-                {ALL_SIX_STATUSES.map((st) => {
-                  const meta = VERIFICATION_META[st];
-                  const active = forcedStatus === st;
-                  return (
-                    <div
-                      key={st}
-                      className={cn(
-                        "rounded-xl border px-3 py-2 text-xs flex items-center justify-between gap-2 transition-colors",
-                        active
-                          ? "bg-brand-soft/60 border-brand"
-                          : "bg-subtle/40 border-hairline",
-                      )}
-                    >
-                      <button
-                        type="button"
-                        onClick={() => setForcedStatus(st)}
-                        className="text-left min-w-0 flex-1"
-                      >
-                        <div className="font-semibold text-ink-primary truncate">
-                          {meta.label}
-                        </div>
-                      </button>
-                      <Button
-                        size="xs"
-                        variant="outline"
-                        disabled={isStreaming}
-                        onClick={() => {
-                          setForcedStatus(st);
-                          void runAnalysis(
-                            `请结合当前创面数据生成分析（场景：${meta.label}）`,
-                            st,
-                          );
-                        }}
-                      >
-                        体验
-                      </Button>
-                    </div>
-                  );
-                })}
-              </div>
-            </div>
           </aside>
 
-          {/* Right 8 Cols: Perplexity-Style Conversation & Report Area */}
+          {/* Right 8 Cols: Conversation & Report Area */}
           <section className="xl:col-span-8 space-y-4">
             {/* Persistent Auto-Collapsing Verify-Before-Emit Pipeline Tracker */}
             <AiPipelineTracker
-              steps={pipelineSteps}
+              steps={latest?.pipelineSteps ?? []}
               isRunning={isStreaming}
-              verificationStatus={lastStatus}
-              totalDurationMs={lastDurationMs}
-              citationCount={lastCitationCount}
+              verificationStatus={latest?.verification?.status}
+              totalDurationMs={latest?.totalDurationMs}
+              citationCount={latest?.citations?.length}
             />
 
             {/* Message Feed */}
             <div className="space-y-4">
-              {messages.map((msg) => {
+              {visibleMessages.map((msg) => {
                 if (msg.role === "user") {
                   return (
                     <div key={msg.id} className="flex justify-end">
@@ -417,17 +313,20 @@ export function AiAnalysisCenter() {
                     key={msg.id}
                     className="rounded-2xl bg-surface border border-hairline shadow-clinical p-4 sm:p-5 space-y-4"
                   >
+                    <div className="text-xs font-semibold text-ink-secondary">
+                      归属上下文：{msg.patientName} · {msg.woundCode}
+                    </div>
                     {/* 1. Six-State Verification Banner */}
                     {msg.verification ? (
                       <VerificationBanner verification={msg.verification} />
                     ) : null}
 
-                    {/* 2. Perplexity Horizontal Sources Strip */}
+                    {/* 2. Horizontal Sources Strip */}
                     {msg.citations && msg.citations.length > 0 ? (
                       <div className="space-y-1.5">
                         <div className="text-[11px] font-semibold text-ink-secondary flex items-center gap-1.5">
                           <BookOpen className="w-3.5 h-3.5 text-brand" />
-                          <span>参考来源文献（点击滑出原文高亮抽屉）</span>
+                          <span>参考文献（点击查看原文）</span>
                         </div>
                         <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
                           {msg.citations.map((cite) => (
@@ -442,7 +341,7 @@ export function AiAnalysisCenter() {
                                   [{cite.id}]
                                 </span>
                                 <span className="text-[10px] font-mono text-ink-secondary">
-                                  {cite.evidenceLevel} · {cite.year}
+                                  {EVIDENCE_LEVEL_LABELS[cite.evidenceLevel] ?? "证据等级未标注"} · {cite.year}
                                 </span>
                               </div>
                               <div className="text-xs font-semibold text-ink-primary line-clamp-2 leading-snug">
@@ -463,7 +362,7 @@ export function AiAnalysisCenter() {
                       />
                     ) : (
                       <div className="text-xs text-ink-secondary py-2">
-                        服务端正在执行三路并行取证与五层一致性校验（校验完成前绝不输出未校验草稿）...
+                        正在分析创面资料并核验结果…
                       </div>
                     )}
 
@@ -479,19 +378,27 @@ export function AiAnalysisCenter() {
                     {/* Save as persisted report action */}
                     {msg.verification ? (
                       <div className="pt-2.5 border-t border-hairline flex flex-wrap items-center justify-between gap-2 text-[11px] text-ink-secondary">
-                        <span className="font-mono">
-                          {msg.modelUsed}
-                          {msg.totalDurationMs
-                            ? ` · ${(msg.totalDurationMs / 1000).toFixed(1)}s`
-                            : ""}
+                        <span>
+                          {!hasEligibleStatus(msg)
+                            ? "当前结果未通过核验或数据不足，暂不可归档为正式报告。"
+                            : msg.totalDurationMs == null
+                              ? "分析完成后可生成报告。"
+                              : `分析耗时 ${(msg.totalDurationMs / 1000).toFixed(1)} 秒`}
                         </span>
                         <Button
                           size="xs"
                           variant="outline"
-                          onClick={() => handleSaveLatestAsReport(msg)}
+                          disabled={!canArchive(msg) || archivingMsgId !== null}
+                          onClick={() => void handleSaveLatestAsReport(msg)}
                         >
                           <FileCheck2 className="w-3.5 h-3.5" />
-                          <span>归档为创面 AI 报告</span>
+                          <span>
+                            {msg.archived
+                              ? `${msg.woundCode} 正式报告已归档`
+                              : archivingMsgId === msg.id
+                                ? `正在生成并归档 ${msg.woundCode} 正式报告…`
+                                : `生成并归档 ${msg.woundCode} 正式报告`}
+                          </span>
                         </Button>
                       </div>
                     ) : null}
@@ -501,8 +408,15 @@ export function AiAnalysisCenter() {
             </div>
 
             {savedNotice ? (
-              <div className="rounded-xl bg-emerald-50 border border-emerald-200 px-3.5 py-2 text-xs text-emerald-800 font-medium">
-                {savedNotice}
+              <div
+                role={savedNotice.error ? "alert" : "status"}
+                className={`rounded-xl border px-3.5 py-2 text-xs font-medium ${
+                  savedNotice.error
+                    ? "bg-red-50 border-red-200 text-red-800"
+                    : "bg-emerald-50 border-emerald-200 text-emerald-800"
+                }`}
+              >
+                {savedNotice.text}
               </div>
             ) : null}
 

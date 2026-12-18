@@ -227,7 +227,7 @@ export function ClinicianLayout() {
                   {user?.fullName ?? "林舒言"}
                 </div>
                 <div className="text-[10px] text-ink-secondary truncate">
-                  DOCTOR · 临床权限
+                  医护人员 · 临床权限
                 </div>
               </div>
             ) : null}
@@ -314,7 +314,7 @@ export function ClinicianLayout() {
                           </div>
                         </div>
                         <span className="text-[10px] font-mono text-ink-secondary shrink-0">
-                          #{wound.id}
+                          {isSelected ? "当前创面" : ""}
                         </span>
                       </button>
                     );
@@ -333,7 +333,7 @@ export function ClinicianLayout() {
                   wsConnected ? "bg-emerald-500 animate-pulse" : "bg-slate-400",
                 )}
               />
-              <span>{wsConnected ? "WS 遥测在线" : "WS 已断开"}</span>
+              <span>{wsConnected ? "遥测在线" : "遥测已断开"}</span>
               <span className="text-hairline">|</span>
               <Switch
                 checked={autoStreamEnabled}
