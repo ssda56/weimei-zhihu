@@ -1,0 +1,50 @@
+"""Pydantic v2 API schemas for the independent medical RAG routes."""
+
+from datetime import datetime
+from typing import Literal
+
+from pydantic import BaseModel, Field
+
+from app.services.rag.schemas import IngestResult, LiteratureEvidence
+
+
+class KnowledgeDocumentResponse(BaseModel):
+    """Serialized knowledge base document metadata."""
+
+    id: int
+    file_sha256: str
+    title: str
+    source_type: str
+    evidence_level: str
+    wound_tags: list[str] = Field(default_factory=list)
+    year: int
+    doi_or_ref: str
+    chunk_count: int = 0
+    status: str
+    created_at: datetime
+
+
+class RagSearchRequest(BaseModel):
+    """Debug/standalone RAG retrieval request (DOCTOR only)."""
+
+    query: str = Field(min_length=1, max_length=500)
+    wound_type: str | None = None
+    top_k: int = Field(default=5, ge=1, le=20)
+    mode: Literal["HYBRID", "BM25_ONLY"] | None = None
+
+
+class RagSearchResponse(BaseModel):
+    """Structured RAG search result with retrieval mode and latency."""
+
+    mode: str
+    latency_ms: int
+    hits: list[LiteratureEvidence] = Field(default_factory=list)
+
+
+__all__ = [
+    "IngestResult",
+    "KnowledgeDocumentResponse",
+    "LiteratureEvidence",
+    "RagSearchRequest",
+    "RagSearchResponse",
+]

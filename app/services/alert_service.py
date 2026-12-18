@@ -1,0 +1,233 @@
+"""Alert listing, clinician acknowledgement/resolution, and patient SOS workflow service."""
+
+from fastapi import HTTPException, status
+from sqlalchemy import desc, select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.core.logging import get_logger
+from app.core.security import TokenPayload, UserRole
+from app.models import Alert, CareEvent, MonitoringSession, Patient, Wound
+from app.models.base import now_mysql_naive
+from app.schemas.telemetry import AlertResponse, AlertUpdateRequest, SosCreateRequest
+from app.services.telemetry.consumers.broker import TelemetryBroker
+
+logger = get_logger(__name__)
+
+
+async def _serialize_alert(
+    session: AsyncSession,
+    alert: Alert,
+) -> AlertResponse:
+    mon_sess = await session.scalar(
+        select(MonitoringSession).where(MonitoringSession.id == alert.session_id)
+    )
+    wound = (
+        await session.scalar(select(Wound).where(Wound.id == mon_sess.wound_id))
+        if mon_sess is not None
+        else None
+    )
+    patient = (
+        await session.scalar(select(Patient).where(Patient.id == wound.patient_id))
+        if wound is not None
+        else None
+    )
+    return AlertResponse(
+        id=alert.id,
+        wound_id=wound.id if wound else 0,
+        patient_id=patient.id if patient else 0,
+        patient_name=patient.name if patient else "",
+        patient_code=patient.patient_code if patient else "",
+        wound_site=wound.wound_site if wound else "",
+        session_id=alert.session_id,
+        reading_id=alert.reading_id,
+        alert_type=alert.alert_type,
+        severity=alert.severity,
+        metric_name=alert.metric_name,
+        metric_value=alert.metric_value,
+        threshold_desc=alert.threshold_desc,
+        title=alert.title,
+        recommendation=alert.recommendation,
+        status=alert.status,
+        acknowledged_by_user_id=alert.acknowledged_by_user_id,
+        acknowledged_by_name=alert.acknowledged_by_name,
+        acknowledged_at=alert.acknowledged_at,
+        created_at=alert.created_at,
+        resolved_at=alert.resolved_at,
+    )
+
+
+async def trigger_sos(
+    session: AsyncSession,
+    wound: Wound,
+    current_user: TokenPayload,
+    req: SosCreateRequest,
+    broker: TelemetryBroker,
+) -> AlertResponse:
+    """Create a CRITICAL SOS alert + SOS_RESPONSE care event and broadcast via WebSocket."""
+    active_sess = await session.scalar(
+        select(MonitoringSession)
+        .where(MonitoringSession.wound_id == wound.id, MonitoringSession.status == "ACTIVE")
+        .order_by(desc(MonitoringSession.started_at))
+        .limit(1)
+    )
+    if active_sess is None:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Cannot trigger SOS: wound has no ACTIVE monitoring session",
+        )
+
+    now = now_mysql_naive()
+    tags_text = "、".join(t.strip() for t in req.symptom_tags if t.strip())
+    detail_parts = []
+    if tags_text:
+        detail_parts.append(f"自报症状：{tags_text}")
+    if req.note.strip():
+        detail_parts.append(f"补充说明：{req.note.strip()}")
+    summary = "；".join(detail_parts) or "患者端一键紧急呼救，请值班医护立即响应。"
+
+    alert = Alert(
+        session_id=active_sess.id,
+        reading_id=None,
+        alert_type="SOS",
+        severity="CRITICAL",
+        metric_name="sos",
+        metric_value=tags_text or "紧急呼救",
+        threshold_desc="患者端一键 SOS 触发",
+        title=f"患者紧急 SOS 呼救 ({wound.wound_site})",
+        recommendation=f"{summary} 请医护尽快确认回执并联系患者。",
+        status="OPEN",
+        created_at=now,
+    )
+    session.add(alert)
+
+    care_event = CareEvent(
+        wound_id=wound.id,
+        session_id=active_sess.id,
+        operator_user_id=current_user.user_id,
+        event_type="SOS_RESPONSE",
+        title="患者发起一键 SOS 呼救",
+        detail=summary,
+        occurred_at=now,
+    )
+    session.add(care_event)
+
+    await session.commit()
+    await session.refresh(alert)
+
+    resp = await _serialize_alert(session, alert)
+    await broker.broadcast_event(
+        event_type="sos",
+        patient_id=wound.patient_id,
+        wound_id=wound.id,
+        payload=resp.model_dump(mode="json"),
+    )
+    logger.warning(
+        "patient_sos_triggered",
+        alert_id=alert.id,
+        wound_id=wound.id,
+        user_id=current_user.user_id,
+    )
+    return resp
+
+
+async def list_alerts_for_user(
+    session: AsyncSession,
+    current_user: TokenPayload,
+    *,
+    status_filter: str | None = None,
+    wound_id: int | None = None,
+    alert_type: str | None = None,
+) -> list[AlertResponse]:
+    """List alerts with strict RBAC filtering (PATIENT only sees own wounds)."""
+    stmt = (
+        select(Alert, MonitoringSession, Wound, Patient)
+        .join(MonitoringSession, Alert.session_id == MonitoringSession.id)
+        .join(Wound, MonitoringSession.wound_id == Wound.id)
+        .join(Patient, Wound.patient_id == Patient.id)
+        .order_by(desc(Alert.created_at), desc(Alert.id))
+    )
+
+    if current_user.role == UserRole.PATIENT:
+        if current_user.linked_patient_id is None:
+            return []
+        stmt = stmt.where(Wound.patient_id == current_user.linked_patient_id)
+
+    if status_filter:
+        stmt = stmt.where(Alert.status == status_filter.upper())
+    if wound_id is not None:
+        stmt = stmt.where(Wound.id == wound_id)
+    if alert_type:
+        stmt = stmt.where(Alert.alert_type == alert_type.upper())
+
+    rows = (await session.execute(stmt)).all()
+    return [
+        AlertResponse(
+            id=alert.id,
+            wound_id=wound.id,
+            patient_id=patient.id,
+            patient_name=patient.name,
+            patient_code=patient.patient_code,
+            wound_site=wound.wound_site,
+            session_id=alert.session_id,
+            reading_id=alert.reading_id,
+            alert_type=alert.alert_type,
+            severity=alert.severity,
+            metric_name=alert.metric_name,
+            metric_value=alert.metric_value,
+            threshold_desc=alert.threshold_desc,
+            title=alert.title,
+            recommendation=alert.recommendation,
+            status=alert.status,
+            acknowledged_by_user_id=alert.acknowledged_by_user_id,
+            acknowledged_by_name=alert.acknowledged_by_name,
+            acknowledged_at=alert.acknowledged_at,
+            created_at=alert.created_at,
+            resolved_at=alert.resolved_at,
+        )
+        for alert, _sess, wound, patient in rows
+    ]
+
+
+async def update_alert_status(
+    session: AsyncSession,
+    alert_id: int,
+    doctor: TokenPayload,
+    req: AlertUpdateRequest,
+    broker: TelemetryBroker,
+) -> AlertResponse:
+    """Clinician acknowledges (writes ack user/name/time) or resolves an alert and broadcasts WS."""
+    alert = await session.scalar(select(Alert).where(Alert.id == alert_id))
+    if alert is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Alert not found")
+
+    now = now_mysql_naive()
+    if req.status == "ACKNOWLEDGED":
+        alert.status = "ACKNOWLEDGED"
+        alert.acknowledged_by_user_id = doctor.user_id
+        alert.acknowledged_by_name = doctor.full_name
+        alert.acknowledged_at = now
+    elif req.status == "RESOLVED":
+        alert.status = "RESOLVED"
+        if alert.acknowledged_at is None:
+            alert.acknowledged_by_user_id = doctor.user_id
+            alert.acknowledged_by_name = doctor.full_name
+            alert.acknowledged_at = now
+        alert.resolved_at = now
+
+    await session.commit()
+    await session.refresh(alert)
+
+    resp = await _serialize_alert(session, alert)
+    await broker.broadcast_event(
+        event_type="alert_updated",
+        patient_id=resp.patient_id,
+        wound_id=resp.wound_id,
+        payload=resp.model_dump(mode="json"),
+    )
+    logger.info(
+        "alert_status_updated",
+        alert_id=alert.id,
+        status=alert.status,
+        doctor_id=doctor.user_id,
+    )
+    return resp

@@ -1,0 +1,935 @@
+"""Verify-Before-Emit AI Clinical Decision Pipeline Orchestrator (3-way parallel + SSE)."""
+
+import asyncio
+import json
+import re
+import time
+from collections.abc import AsyncIterator
+from dataclasses import dataclass
+from typing import Any
+
+import httpx
+from sqlalchemy import desc, select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.core.config import Settings
+from app.core.database import DatabaseManager
+from app.core.logging import get_logger
+from app.core.metrics import METRIC_REGISTRY
+from app.core.security import TokenPayload, UserRole
+from app.models import AiMessage, AiReport, AiSession, Wound
+from app.models.base import now_mysql_naive
+from app.schemas.ai import AiMessageResponse, AiReportResponse, AiSessionResponse
+from app.schemas.common import VerificationStatus
+from app.services.ai.chart_builder import build_whitelisted_charts
+from app.services.ai.healing_service import HealingAssessmentResult, analyze_wound_healing
+from app.services.ai.intent_router import IntentPlan, route_intent
+from app.services.ai.schemas import (
+    DraftClaim,
+    MetricReference,
+    StructuredClinicalDraft,
+    VerificationResult,
+)
+from app.services.ai.trend_service import TrendAnalysisResult, analyze_wound_trends
+from app.services.ai.verifier import (
+    ClinicalGroundTruth,
+    verify_clinical_draft,
+)
+from app.services.rag import retrieve_evidence
+from app.services.rag.schemas import LiteratureEvidence
+
+logger = get_logger(__name__)
+
+_STAGE_LABELS: dict[str, tuple[str, str]] = {
+    "intent": ("意图理解", "Intent Router 结构化路由"),
+    "parallel_evidence": ("三路证据分析", "趋势分析 / 愈合预测 / 独立 RAG 并行"),
+    "aggregate": ("证据汇总", "生成不可篡改 GroundTruth JSON"),
+    "draft": ("结构化草稿", "服务端缓冲，绝不裸推未校验正文"),
+    "verify": ("五层一致性校验", "数值·引用·证据·充分性·红线"),
+    "emit": ("裁决并输出", "Verify-Before-Emit 门禁放行"),
+}
+
+
+@dataclass(slots=True)
+class PipelineExecutionBundle:
+    """Complete verified pipeline output used by both SSE streaming and persisted reports."""
+
+    ground_truth: ClinicalGroundTruth
+    verification: VerificationResult
+    charts: list[dict[str, Any]]
+    citations: list[LiteratureEvidence]
+    pipeline_trace: list[dict[str, Any]]
+    model_used: str
+    repair_retry_count: int
+    total_duration_ms: int
+
+
+def _format_sse(event: str, data: Any) -> str:
+    payload = json.dumps(data, ensure_ascii=False, default=str)
+    return f"event: {event}\ndata: {payload}\n\n"
+
+
+def _build_local_clinical_draft(
+    question: str,
+    gt: ClinicalGroundTruth,
+) -> StructuredClinicalDraft:
+    """Deterministic GroundTruth-grounded draft synthesis (zero-network offline fallback)."""
+    window_str = f"{gt.intent.time_window_hours}h"
+    claims: list[DraftClaim] = []
+    sections: list[str] = []
+
+    cite_ids = [ev.citation_id for ev in gt.evidences[:2]]
+    cite_suffix = "".join(f"[{cid}]" for cid in cite_ids)
+
+    if gt.role == UserRole.PATIENT:
+        sections.append(f"### 居家创面护理客观解读（创面 `{gt.wound_code}`）")
+        if gt.trend.metrics:
+            ph_stat = gt.trend.metrics.get("ph")
+            temp_stat = gt.trend.metrics.get("temp")
+            refs: list[MetricReference] = []
+            snap_parts: list[str] = []
+            if ph_stat is not None:
+                refs.append(
+                    MetricReference(
+                        metric_key="ph",
+                        value=ph_stat.latest,
+                        unit=METRIC_REGISTRY["ph"].unit,
+                        time_window=window_str,
+                    )
+                )
+                snap_parts.append(f"创面酸碱度 **pH {ph_stat.latest:.2f}**")
+            if temp_stat is not None:
+                refs.append(
+                    MetricReference(
+                        metric_key="temp",
+                        value=temp_stat.latest,
+                        unit=METRIC_REGISTRY["temp"].unit,
+                        time_window=window_str,
+                    )
+                )
+                snap_parts.append(f"局部温度 **{temp_stat.latest:.2f} °C**")
+            stmt = (
+                f"近 {window_str} 本人授权监测快照（VALID {gt.trend.valid_count} 条）："
+                + "、".join(snap_parts)
+                + "。"
+            )
+            claims.append(
+                DraftClaim(
+                    statement=stmt,
+                    claim_type="OBSERVATION",
+                    metric_refs=refs,
+                    citation_ids=[],
+                )
+            )
+            sections.append(f"- **监测快照**：{stmt}")
+
+        if "洗澡" in question or "防水" in question:
+            care_stmt = (
+                "贴片最外层为医用级 Parylene 防水透湿封装，可应对日常轻微飞溅，"
+                "但建议避免长时间浸泡或高压淋浴直冲边缘。"
+            )
+        elif "换药" in question:
+            care_stmt = (
+                "请严格遵循主管医护设定的复诊换药时间；"
+                "贴片 72 小时仅为耗材参考使用上限，不可替代医嘱换药安排。"
+            )
+        else:
+            care_stmt = (
+                "请保持贴片周边皮肤干燥洁净，避免压迫牵拉创面，"
+                "并在「护理记录」中记录主观疼痛或渗液变化供医护参考。"
+            )
+        claims.append(
+            DraftClaim(
+                statement=care_stmt,
+                claim_type="CARE_ADVICE",
+                metric_refs=[],
+                citation_ids=cite_ids[:1],
+            )
+        )
+        sections.append(f"- **居家护理提示**：{care_stmt}{f'[{cite_ids[0]}]' if cite_ids else ''}")
+        sections.append(
+            "- **居家安全提醒**：AI 护理助手不提供确诊诊断或处方药物调整；"
+            "如出现红肿加剧、发热或明显跳痛，请立即点击「一键 SOS」或前往医院就诊。"
+        )
+        return StructuredClinicalDraft(claims=claims, summary_md="\n\n".join(sections))
+
+    # Clinician (DOCTOR) structured draft
+    sections.append(f"### {gt.wound_site}（`{gt.wound_code}`）近 {window_str} 微环境与临床辅助分析")
+
+    if gt.trend.metrics:
+        obs_refs: list[MetricReference] = []
+        obs_parts: list[str] = []
+        for key in ("ph", "ros", "glucose", "temp", "humidity", "conductivity"):
+            stat = gt.trend.metrics.get(key)
+            if stat is None:
+                continue
+            spec = METRIC_REGISTRY[key]
+            obs_refs.append(
+                MetricReference(
+                    metric_key=key,
+                    value=stat.latest,
+                    unit=spec.unit,
+                    time_window=window_str,
+                )
+            )
+            dir_cn = {"rising": "上升", "falling": "下降", "stable": "平稳"}.get(
+                stat.direction, "平稳"
+            )
+            obs_parts.append(
+                f"{spec.label} **{stat.latest:.{spec.precision}f} {spec.unit}**"
+                f"（均值 {stat.mean:.{spec.precision}f}，趋势{dir_cn}）"
+            )
+
+        obs_stmt = (
+            f"基于近 {window_str} 非 INVALID 实测数据（VALID {gt.trend.valid_count} 条，"
+            f"SUSPECT {gt.trend.suspect_count} 条，"
+            f"已隔离 INVALID {gt.trend.invalid_excluded_count} 条）：" + "；".join(obs_parts) + "。"
+        )
+        claims.append(
+            DraftClaim(
+                statement=obs_stmt,
+                claim_type="OBSERVATION",
+                metric_refs=obs_refs,
+                citation_ids=[],
+            )
+        )
+        sections.append(f"#### 1. 五维微环境实测与趋势\n- {obs_stmt}")
+
+        if gt.trend.temporal_associations:
+            assoc_lines = [a.association_note for a in gt.trend.temporal_associations[-2:]]
+            assoc_stmt = "；".join(assoc_lines) + "。"
+            claims.append(
+                DraftClaim(
+                    statement=assoc_stmt,
+                    claim_type="TREND",
+                    metric_refs=[],
+                    citation_ids=[],
+                )
+            )
+            sections.append(f"- **干预前后时间关联**：{assoc_stmt}")
+
+    # Branch 2: LACS/ZFMs kinetics & longitudinal area healing
+    kin_lines: list[str] = [
+        f"- **贴片动力学状态（`{gt.healing.model_version}`）**：{gt.healing.lacs_release_advice}"
+    ]
+    if gt.healing.latest_area_cm2 is not None:
+        area_note = (
+            f"最新实测面积 **{gt.healing.latest_area_cm2:.2f} cm²**"
+            f"（基线 {gt.healing.initial_area_cm2:.2f} cm²"
+        )
+        if gt.healing.area_change_pct is not None:
+            area_note += f"，较基线变化 {gt.healing.area_change_pct:+.1f}%"
+        area_note += f"，累计随访 {gt.healing.measurement_count} 次）。"
+        if gt.healing.forecast_eligible and gt.healing.predicted_healing_days is not None:
+            lo, hi = gt.healing.predicted_healing_range_days or (
+                gt.healing.predicted_healing_days,
+                gt.healing.predicted_healing_days,
+            )
+            area_note += (
+                " 依据个体纵向测量序列线性外推，预计参考愈合周期约 "
+                f"**{gt.healing.predicted_healing_days:.1f} 天**"
+                f"（区间 {lo:.1f}–{hi:.1f} 天，需持续随访校准）。"
+            )
+        kin_lines.append(f"- **纵向宏观测量**：{area_note}")
+        claims.append(
+            DraftClaim(
+                statement=area_note,
+                claim_type="FORECAST",
+                metric_refs=[],
+                citation_ids=[],
+            )
+        )
+    sections.append("#### 2. 4% LACS / ZFMs 动力学与创面愈合评估\n" + "\n".join(kin_lines))
+
+    # Branch 3: Literature evidence summary
+    if gt.evidences:
+        lit_lines: list[str] = []
+        for ev in gt.evidences[:3]:
+            assertion = ev.supported_assertions[0] if ev.supported_assertions else ev.excerpt[:100]
+            lit_lines.append(
+                f"- [{ev.citation_id}] 《{ev.title}》（{ev.evidence_level}）：{assertion}"
+            )
+        advice_stmt = (
+            f"结合临床指南与项目纳米酶实验证据{cite_suffix}，"
+            "建议持续追踪 pH/ROS 变化并结合床旁查体与检验指标综合调整换药或清创计划。"
+        )
+        claims.append(
+            DraftClaim(
+                statement=advice_stmt,
+                claim_type="CARE_ADVICE",
+                metric_refs=[],
+                citation_ids=cite_ids,
+            )
+        )
+        sections.append(
+            "#### 3. 循证文献与临床辅助建议\n"
+            + "\n".join(lit_lines)
+            + f"\n- **综合建议**：{advice_stmt}"
+        )
+    else:
+        sections.append(
+            "#### 3. 临床辅助建议\n- 当前知识库未匹配到高相关文献片段，"
+            "建议结合本科室诊疗规范与床旁查体综合决策。"
+        )
+
+    return StructuredClinicalDraft(claims=claims, summary_md="\n\n".join(sections))
+
+
+async def _synthesize_draft_via_llm(
+    question: str,
+    gt: ClinicalGroundTruth,
+    settings: Settings,
+    *,
+    repair_feedback: str | None = None,
+    transport: httpx.AsyncBaseTransport | None = None,
+) -> tuple[StructuredClinicalDraft, str]:
+    """Buffer a `StructuredClinicalDraft` from LLM, falling back seamlessly to local engine."""
+    if not settings.ai_llm_enabled:
+        return _build_local_clinical_draft(question, gt), "local-deterministic-v1"
+
+    gt_compact = {
+        "wound_code": gt.wound_code,
+        "wound_type": gt.wound_type,
+        "wound_site": gt.wound_site,
+        "role": gt.role.value,
+        "time_window_hours": gt.intent.time_window_hours,
+        "valid_count": gt.trend.valid_count,
+        "suspect_count": gt.trend.suspect_count,
+        "metrics": {
+            k: {
+                "label": v.label,
+                "unit": v.unit,
+                "latest": v.latest,
+                "mean": v.mean,
+                "min": v.min_val,
+                "max": v.max_val,
+                "direction": v.direction,
+            }
+            for k, v in gt.trend.metrics.items()
+        },
+        "healing": {
+            "current_stage": gt.healing.current_stage,
+            "initial_area_cm2": gt.healing.initial_area_cm2,
+            "latest_area_cm2": gt.healing.latest_area_cm2,
+            "measurement_count": gt.healing.measurement_count,
+            "forecast_eligible": gt.healing.forecast_eligible,
+            "predicted_healing_days": gt.healing.predicted_healing_days,
+            "lacs_release_rate_pct": gt.healing.latest_lacs_release_rate_pct,
+            "zfms_pod_activity": gt.healing.latest_zfms_pod_activity,
+            "zfms_sod_activity": gt.healing.latest_zfms_sod_activity,
+        },
+        "citations": [
+            {
+                "citation_id": ev.citation_id,
+                "title": ev.title,
+                "assertions": ev.supported_assertions[:2],
+            }
+            for ev in gt.evidences
+        ],
+    }
+
+    system_prompt = (
+        "You are the Verify-Before-Emit clinical wound decision synthesizer for Weimei Zhihu. "
+        "Output ONLY valid JSON matching StructuredClinicalDraft: "
+        '{"claims": [{"statement": str, "claim_type": '
+        '"OBSERVATION"|"TREND"|"FORECAST"|"CARE_ADVICE", '
+        '"metric_refs": [{"metric_key": str, "value": float, "unit": str, '
+        '"time_window": str}], "citation_ids": [int]}], "summary_md": str}. '
+        "Rules: (1) Use exact numbers & units from GroundTruth; "
+        "(2) Only cite existing citation_ids; "
+        "(3) Never make definitive diagnoses, prescription dosing orders, "
+        "causal proof claims, or fixed -40% individual healing forecasts; "
+        "(4) If role=PATIENT, keep advice strictly home-care safe with SOS reminder."
+    )
+    user_msg = (
+        f"Question: {question}\nGroundTruth JSON:\n{json.dumps(gt_compact, ensure_ascii=False)}"
+    )
+    if repair_feedback:
+        user_msg += f"\nPrevious draft failed verification. Fix strictly:\n{repair_feedback}"
+
+    payload = {
+        "model": settings.ai_model,
+        "temperature": 0.1,
+        "max_tokens": settings.ai_max_tokens,
+        "messages": [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": user_msg},
+        ],
+    }
+    headers = {
+        "Authorization": f"Bearer {settings.ai_api_key}",
+        "Content-Type": "application/json",
+    }
+    try:
+        async with httpx.AsyncClient(
+            timeout=settings.ai_timeout_seconds,
+            transport=transport,
+        ) as client:
+            resp = await client.post(
+                f"{settings.ai_base_url}/chat/completions",
+                headers=headers,
+                json=payload,
+            )
+            resp.raise_for_status()
+            raw_content = resp.json()["choices"][0]["message"]["content"]
+            cleaned = re.sub(
+                r"^```(?:json)?|```$", "", raw_content.strip(), flags=re.MULTILINE
+            ).strip()
+            draft = StructuredClinicalDraft.model_validate(json.loads(cleaned))
+            return draft, settings.ai_model
+    except Exception as exc:
+        logger.warning("ai_draft_llm_fallback_local", error=str(exc))
+        return _build_local_clinical_draft(question, gt), "local-deterministic-v1"
+
+
+async def _gather_three_way_evidence(
+    db: DatabaseManager,
+    *,
+    wound: Wound,
+    intent: IntentPlan,
+    settings: Settings,
+    transport: httpx.AsyncBaseTransport | None = None,
+) -> tuple[TrendAnalysisResult, HealingAssessmentResult, list[LiteratureEvidence]]:
+    """Run Trend, Healing, and RAG branches concurrently via `asyncio.gather()`."""
+
+    async def _branch_trend() -> TrendAnalysisResult:
+        async with db.sessionmaker() as s:
+            return await analyze_wound_trends(
+                s,
+                wound_id=wound.id,
+                time_window_hours=intent.time_window_hours,
+            )
+
+    async def _branch_healing() -> HealingAssessmentResult:
+        async with db.sessionmaker() as s:
+            return await analyze_wound_healing(s, wound_id=wound.id)
+
+    async def _branch_rag() -> list[LiteratureEvidence]:
+        async with db.sessionmaker() as s:
+            rag_query = " ".join(intent.rag_keywords) or wound.wound_type
+            return await retrieve_evidence(
+                s,
+                query=rag_query,
+                wound_type=wound.wound_type,
+                top_k=4,
+                settings=settings,
+                transport=transport,
+            )
+
+    trend_res, healing_res, evidences = await asyncio.gather(
+        _branch_trend(),
+        _branch_healing(),
+        _branch_rag(),
+    )
+
+    # Reconcile recent 24h valid reading sufficiency into HealingAssessmentResult
+    if trend_res.recent_24h_valid_count < 3:
+        msg = (
+            "近 24 小时有效 (VALID) 遥测样本不足 3 条"
+            f"（当前仅 {trend_res.recent_24h_valid_count} 条）"
+        )
+        if msg not in healing_res.missing_sufficiency_items:
+            healing_res.missing_sufficiency_items.append(msg)
+        healing_res.forecast_eligible = False
+        healing_res.predicted_healing_days = None
+        healing_res.predicted_healing_range_days = None
+
+    return trend_res, healing_res, evidences
+
+
+async def execute_verified_pipeline(
+    db: DatabaseManager,
+    *,
+    wound: Wound,
+    question: str,
+    current_user: TokenPayload,
+    settings: Settings,
+    explicit_hours: int | None = None,
+    transport: httpx.AsyncBaseTransport | None = None,
+    simulate_verifier_error: bool = False,
+) -> PipelineExecutionBundle:
+    """Execute the full Verify-Before-Emit pipeline and return the verified bundle."""
+    started = time.perf_counter()
+    trace: list[dict[str, Any]] = []
+
+    def _record_step(key: str, status_str: str, dur_ms: int) -> None:
+        label, sublabel = _STAGE_LABELS[key]
+        trace.append(
+            {
+                "key": key,
+                "label": label,
+                "sublabel": sublabel,
+                "status": status_str,
+                "duration_ms": dur_ms,
+            }
+        )
+
+    # Node 1: Intent Router
+    t0 = time.perf_counter()
+    intent = await route_intent(
+        question=question,
+        wound_type=wound.wound_type,
+        role=current_user.role,
+        settings=settings,
+        explicit_hours=explicit_hours,
+        transport=transport,
+    )
+    _record_step("intent", "done", max(1, int((time.perf_counter() - t0) * 1000)))
+
+    # Node 2-3: 3-Way Parallel Evidence Gathering
+    t1 = time.perf_counter()
+    trend_res, healing_res, evidences = await _gather_three_way_evidence(
+        db,
+        wound=wound,
+        intent=intent,
+        settings=settings,
+        transport=transport,
+    )
+    _record_step("parallel_evidence", "done", max(1, int((time.perf_counter() - t1) * 1000)))
+
+    # Node 4: GroundTruth Aggregator
+    t2 = time.perf_counter()
+    gt = ClinicalGroundTruth(
+        wound_id=wound.id,
+        wound_code=wound.wound_code,
+        wound_type=wound.wound_type,
+        wound_site=wound.wound_site,
+        role=current_user.role,
+        intent=intent,
+        trend=trend_res,
+        healing=healing_res,
+        evidences=evidences,
+    )
+    _record_step("aggregate", "done", max(1, int((time.perf_counter() - t2) * 1000)))
+
+    # Node 5: Buffered StructuredClinicalDraft Synthesis
+    t3 = time.perf_counter()
+    draft, model_used = await _synthesize_draft_via_llm(question, gt, settings, transport=transport)
+    _record_step("draft", "done", max(1, int((time.perf_counter() - t3) * 1000)))
+
+    # Node 6: 5-Layer Verifier + up to 1 silent Repair Retry on FAILED
+    t4 = time.perf_counter()
+    verification = verify_clinical_draft(draft, gt, simulate_internal_error=simulate_verifier_error)
+    repair_retries = 0
+    if (
+        verification.status == VerificationStatus.FAILED
+        and settings.ai_max_repair_retries > 0
+        and settings.ai_llm_enabled
+    ):
+        repair_retries = 1
+        failed_feedback = "；".join(
+            layer.message for layer in verification.layers if not layer.passed
+        )
+        repaired_draft, model_used = await _synthesize_draft_via_llm(
+            question,
+            gt,
+            settings,
+            repair_feedback=failed_feedback,
+            transport=transport,
+        )
+        verification = verify_clinical_draft(repaired_draft, gt)
+
+    verify_step_status = (
+        "done"
+        if verification.status == VerificationStatus.PASSED
+        else (
+            "warn"
+            if verification.status in {VerificationStatus.PARTIAL, VerificationStatus.CORRECTED}
+            else "error"
+        )
+    )
+    _record_step("verify", verify_step_status, max(1, int((time.perf_counter() - t4) * 1000)))
+
+    charts = build_whitelisted_charts(gt)
+    total_ms = max(1, int((time.perf_counter() - started) * 1000))
+    _record_step("emit", "done", 1)
+
+    return PipelineExecutionBundle(
+        ground_truth=gt,
+        verification=verification,
+        charts=charts,
+        citations=evidences,
+        pipeline_trace=trace,
+        model_used=model_used,
+        repair_retry_count=repair_retries,
+        total_duration_ms=total_ms,
+    )
+
+
+async def stream_verified_chat_sse(
+    db: DatabaseManager,
+    *,
+    wound: Wound,
+    question: str,
+    current_user: TokenPayload,
+    settings: Settings,
+    ai_session_id: int | None = None,
+    explicit_hours: int | None = None,
+    transport: httpx.AsyncBaseTransport | None = None,
+) -> AsyncIterator[str]:
+    """Verify-Before-Emit SSE stream enforcing strict order:
+
+    `stage` -> `verification` -> `verified_chunk` -> `charts` -> `citations` -> `done`.
+    """
+    started = time.perf_counter()
+    steps: list[dict[str, Any]] = [
+        {"key": k, "label": lbl, "sublabel": sub, "status": "pending"}
+        for k, (lbl, sub) in _STAGE_LABELS.items()
+    ]
+
+    def _step_event(idx: int, status_str: str, duration_ms: int | None = None) -> str:
+        steps[idx] = {**steps[idx], "status": status_str}
+        if duration_ms is not None:
+            steps[idx]["duration_ms"] = duration_ms
+        return _format_sse("stage", {"steps": list(steps), "active_stage": steps[idx]["key"]})
+
+    # Stage 0: Intent
+    yield _step_event(0, "running")
+    t0 = time.perf_counter()
+    intent = await route_intent(
+        question=question,
+        wound_type=wound.wound_type,
+        role=current_user.role,
+        settings=settings,
+        explicit_hours=explicit_hours,
+        transport=transport,
+    )
+    yield _step_event(0, "done", max(1, int((time.perf_counter() - t0) * 1000)))
+
+    # Stage 1: 3-Way Parallel Evidence
+    yield _step_event(1, "running")
+    t1 = time.perf_counter()
+    trend_res, healing_res, evidences = await _gather_three_way_evidence(
+        db,
+        wound=wound,
+        intent=intent,
+        settings=settings,
+        transport=transport,
+    )
+    yield _step_event(1, "done", max(1, int((time.perf_counter() - t1) * 1000)))
+
+    # Stage 2: Aggregate GroundTruth
+    yield _step_event(2, "running")
+    t2 = time.perf_counter()
+    gt = ClinicalGroundTruth(
+        wound_id=wound.id,
+        wound_code=wound.wound_code,
+        wound_type=wound.wound_type,
+        wound_site=wound.wound_site,
+        role=current_user.role,
+        intent=intent,
+        trend=trend_res,
+        healing=healing_res,
+        evidences=evidences,
+    )
+    yield _step_event(2, "done", max(1, int((time.perf_counter() - t2) * 1000)))
+
+    # Stage 3: Buffered StructuredClinicalDraft (NEVER streamed before verification!)
+    yield _step_event(3, "running")
+    t3 = time.perf_counter()
+    draft, model_used = await _synthesize_draft_via_llm(question, gt, settings, transport=transport)
+    yield _step_event(3, "done", max(1, int((time.perf_counter() - t3) * 1000)))
+
+    # Stage 4: 5-Layer Deterministic Verification + max 1 silent Repair Retry
+    yield _step_event(4, "running")
+    t4 = time.perf_counter()
+    verification = verify_clinical_draft(draft, gt)
+    repair_retry_count = 0
+    if (
+        verification.status == VerificationStatus.FAILED
+        and settings.ai_max_repair_retries > 0
+        and settings.ai_llm_enabled
+    ):
+        repair_retry_count = 1
+        failed_feedback = "；".join(
+            layer.message for layer in verification.layers if not layer.passed
+        )
+        repaired_draft, model_used = await _synthesize_draft_via_llm(
+            question,
+            gt,
+            settings,
+            repair_feedback=failed_feedback,
+            transport=transport,
+        )
+        verification = verify_clinical_draft(repaired_draft, gt)
+
+    verify_step_status = (
+        "done"
+        if verification.status == VerificationStatus.PASSED
+        else (
+            "warn"
+            if verification.status in {VerificationStatus.PARTIAL, VerificationStatus.CORRECTED}
+            else "error"
+        )
+    )
+    yield _step_event(4, verify_step_status, max(1, int((time.perf_counter() - t4) * 1000)))
+
+    # === STRICT VERIFY-BEFORE-EMIT ORDER ===
+    # 1) Emit `verification` FIRST (before any response text!)
+    ver_payload = verification.model_dump(mode="json")
+    ver_payload["repair_retry_count"] = repair_retry_count
+    yield _format_sse("verification", ver_payload)
+
+    # 2) Emit `verified_chunk` ONLY with verified_markdown
+    full_md = verification.verified_markdown
+    chunk_size = 120
+    for idx in range(0, max(1, len(full_md)), chunk_size):
+        piece = full_md[idx : idx + chunk_size]
+        yield _format_sse(
+            "verified_chunk",
+            {
+                "delta": piece,
+                "accumulated": full_md[: idx + chunk_size],
+            },
+        )
+
+    # 3) Emit `charts`
+    charts = build_whitelisted_charts(gt)
+    yield _format_sse("charts", {"charts": charts})
+
+    # 4) Emit `citations`
+    citations_payload = [ev.model_dump(mode="json") for ev in evidences]
+    yield _format_sse("citations", {"citations": citations_payload})
+
+    # Persist session & messages
+    total_ms = max(1, int((time.perf_counter() - started) * 1000))
+    steps[5] = {**steps[5], "status": "done", "duration_ms": max(1, total_ms // 10)}
+    session_id_out, assistant_msg_id = await _persist_chat_turn(
+        db,
+        user_id=current_user.user_id,
+        wound_id=wound.id,
+        ai_session_id=ai_session_id,
+        question=question,
+        verification=verification,
+        pipeline_trace=steps,
+        charts=charts,
+        citations=citations_payload,
+        model_used=model_used,
+    )
+
+    # 5) Emit `done`
+    yield _format_sse(
+        "done",
+        {
+            "ai_session_id": session_id_out,
+            "message_id": assistant_msg_id,
+            "verification_status": verification.status.value,
+            "model_used": model_used,
+            "total_duration_ms": total_ms,
+        },
+    )
+
+
+async def _persist_chat_turn(
+    db: DatabaseManager,
+    *,
+    user_id: int,
+    wound_id: int,
+    ai_session_id: int | None,
+    question: str,
+    verification: VerificationResult,
+    pipeline_trace: list[dict[str, Any]],
+    charts: list[dict[str, Any]],
+    citations: list[dict[str, Any]],
+    model_used: str,
+) -> tuple[int, int]:
+    async with db.sessionmaker() as session:
+        ai_sess: AiSession | None = None
+        if ai_session_id is not None:
+            ai_sess = await session.scalar(
+                select(AiSession).where(
+                    AiSession.id == ai_session_id,
+                    AiSession.user_id == user_id,
+                )
+            )
+        if ai_sess is None:
+            ai_sess = AiSession(
+                user_id=user_id,
+                wound_id=wound_id,
+                title=question.strip()[:60] or "临床辅助分析",
+            )
+            session.add(ai_sess)
+            await session.flush()
+        else:
+            ai_sess.updated_at = now_mysql_naive()
+
+        user_msg = AiMessage(
+            ai_session_id=ai_sess.id,
+            role="user",
+            content=question,
+            verification_status=VerificationStatus.PASSED.value,
+            model_used="user",
+        )
+        session.add(user_msg)
+
+        assistant_msg = AiMessage(
+            ai_session_id=ai_sess.id,
+            role="assistant",
+            content=verification.verified_markdown,
+            verification_status=verification.status.value,
+            pipeline_trace_json=json.dumps(pipeline_trace, ensure_ascii=False),
+            charts_json=json.dumps(charts, ensure_ascii=False),
+            verification_json=json.dumps(verification.model_dump(mode="json"), ensure_ascii=False),
+            citations_json=json.dumps(citations, ensure_ascii=False),
+            model_used=model_used,
+        )
+        session.add(assistant_msg)
+        await session.commit()
+        await session.refresh(assistant_msg)
+        return ai_sess.id, assistant_msg.id
+
+
+async def generate_and_persist_report(
+    db: DatabaseManager,
+    session: AsyncSession,
+    *,
+    wound: Wound,
+    doctor: TokenPayload,
+    settings: Settings,
+    transport: httpx.AsyncBaseTransport | None = None,
+) -> AiReportResponse:
+    """Run the Verify-Before-Emit pipeline and persist a structured `t_ai_report` (DOCTOR only)."""
+    bundle = await execute_verified_pipeline(
+        db,
+        wound=wound,
+        question=(
+            f"请生成创面 {wound.wound_code}（{wound.wound_site}）的综合微环境评估、"
+            "4% LACS/ZFMs 动力学分析与愈合随访报告。"
+        ),
+        current_user=doctor,
+        settings=settings,
+        transport=transport,
+    )
+    healing = bundle.ground_truth.healing
+    ver_dict = bundle.verification.model_dump(mode="json")
+    cites_list = [ev.model_dump(mode="json") for ev in bundle.citations]
+
+    report = AiReport(
+        wound_id=wound.id,
+        session_id=healing.active_session_id,
+        wound_stage=healing.current_stage,
+        infection_risk_score=healing.latest_risk_score or 15,
+        predicted_healing_days=healing.predicted_healing_days,
+        lacs_release_advice=healing.lacs_release_advice[:255],
+        verification_status=bundle.verification.status.value,
+        summary_md=bundle.verification.verified_markdown,
+        charts_json=json.dumps(bundle.charts, ensure_ascii=False),
+        verification_json=json.dumps(ver_dict, ensure_ascii=False),
+        citations_json=json.dumps(cites_list, ensure_ascii=False),
+        model_used=bundle.model_used,
+    )
+    session.add(report)
+    await session.commit()
+    await session.refresh(report)
+
+    return AiReportResponse(
+        id=report.id,
+        wound_id=report.wound_id,
+        session_id=report.session_id,
+        wound_stage=report.wound_stage,
+        infection_risk_score=report.infection_risk_score,
+        predicted_healing_days=report.predicted_healing_days,
+        lacs_release_advice=report.lacs_release_advice,
+        verification_status=VerificationStatus(report.verification_status),
+        summary_md=report.summary_md,
+        charts=bundle.charts,
+        verification=bundle.verification,
+        citations=bundle.citations,
+        model_used=report.model_used,
+        created_at=report.created_at,
+    )
+
+
+async def list_wound_reports(
+    session: AsyncSession,
+    wound_id: int,
+) -> list[AiReportResponse]:
+    """List persisted verified AI reports for an authorized wound."""
+    rows = list(
+        (
+            await session.scalars(
+                select(AiReport)
+                .where(AiReport.wound_id == wound_id)
+                .order_by(desc(AiReport.created_at), desc(AiReport.id))
+            )
+        ).all()
+    )
+    results: list[AiReportResponse] = []
+    for r in rows:
+        results.append(
+            AiReportResponse(
+                id=r.id,
+                wound_id=r.wound_id,
+                session_id=r.session_id,
+                wound_stage=r.wound_stage,
+                infection_risk_score=r.infection_risk_score,
+                predicted_healing_days=r.predicted_healing_days,
+                lacs_release_advice=r.lacs_release_advice,
+                verification_status=VerificationStatus(r.verification_status),
+                summary_md=r.summary_md,
+                charts=json.loads(r.charts_json) if r.charts_json else [],
+                verification=json.loads(r.verification_json) if r.verification_json else {},
+                citations=json.loads(r.citations_json) if r.citations_json else [],
+                model_used=r.model_used,
+                created_at=r.created_at,
+            )
+        )
+    return results
+
+
+async def list_user_ai_sessions(
+    session: AsyncSession,
+    user_id: int,
+) -> list[AiSessionResponse]:
+    """List historical AI conversation sessions and turns owned by `user_id`."""
+    sessions = list(
+        (
+            await session.scalars(
+                select(AiSession)
+                .where(AiSession.user_id == user_id)
+                .order_by(desc(AiSession.updated_at), desc(AiSession.id))
+            )
+        ).all()
+    )
+    results: list[AiSessionResponse] = []
+    for s in sessions:
+        msgs = list(
+            (
+                await session.scalars(
+                    select(AiMessage)
+                    .where(AiMessage.ai_session_id == s.id)
+                    .order_by(AiMessage.created_at.asc(), AiMessage.id.asc())
+                )
+            ).all()
+        )
+        results.append(
+            AiSessionResponse(
+                id=s.id,
+                user_id=s.user_id,
+                wound_id=s.wound_id,
+                title=s.title,
+                created_at=s.created_at,
+                updated_at=s.updated_at,
+                messages=[
+                    AiMessageResponse(
+                        id=m.id,
+                        ai_session_id=m.ai_session_id,
+                        role=m.role,
+                        content=m.content,
+                        verification_status=VerificationStatus(m.verification_status),
+                        pipeline_trace=(
+                            json.loads(m.pipeline_trace_json) if m.pipeline_trace_json else []
+                        ),
+                        charts=json.loads(m.charts_json) if m.charts_json else [],
+                        verification=(
+                            json.loads(m.verification_json) if m.verification_json else {}
+                        ),
+                        citations=json.loads(m.citations_json) if m.citations_json else [],
+                        model_used=m.model_used,
+                        created_at=m.created_at,
+                    )
+                    for m in msgs
+                ],
+            )
+        )
+    return results

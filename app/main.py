@@ -12,6 +12,10 @@ from app.api.routes import router as api_router
 from app.core.config import Settings, get_settings
 from app.core.database import DatabaseManager
 from app.core.logging import configure_logging, get_logger
+from app.services.seed_service import seed_demo_data_if_empty
+from app.services.telemetry.adapters.mqtt_adapter import MqttTelemetryAdapter
+from app.services.telemetry.adapters.sim_adapter import SimulatorAdapter
+from app.services.telemetry.pipeline import TelemetryPipeline
 
 logger = get_logger(__name__)
 WEB_DIST_DIR = Path(__file__).resolve().parent.parent / "web" / "dist"
@@ -19,13 +23,30 @@ WEB_DIST_DIR = Path(__file__).resolve().parent.parent / "web" / "dist"
 
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
-    """Manage DB engine pool and clean shutdown."""
+    """Manage DB engine pool, telemetry adapters, optional demo seeding, and clean shutdown."""
     configure_logging()
     settings: Settings = getattr(app.state, "settings", None) or get_settings()
     db: DatabaseManager = getattr(app.state, "db", None) or DatabaseManager(settings)
 
+    pipeline = getattr(app.state, "telemetry_pipeline", None) or TelemetryPipeline()
+    simulator = getattr(app.state, "simulator_adapter", None) or SimulatorAdapter(pipeline)
+    mqtt_adapter = getattr(app.state, "mqtt_adapter", None) or MqttTelemetryAdapter(
+        settings, pipeline
+    )
+
     app.state.settings = settings
     app.state.db = db
+    app.state.telemetry_pipeline = pipeline
+    app.state.simulator_adapter = simulator
+    app.state.mqtt_adapter = mqtt_adapter
+
+    await mqtt_adapter.start()
+
+    if settings.auto_seed_demo_data:
+        try:
+            await seed_demo_data_if_empty(db, settings)
+        except Exception as exc:
+            logger.warning("demo_seed_failed", error=str(exc))
 
     logger.info(
         "weimei_zhihu_started",
@@ -36,6 +57,8 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     )
     yield
 
+    await simulator.shutdown_all()
+    await mqtt_adapter.stop()
     await db.close()
     logger.info("weimei_zhihu_stopped")
 
@@ -48,15 +71,17 @@ def create_app(
     app = FastAPI(
         title="微酶智护 (Weimei Zhihu)",
         version="0.1.0",
-        description=(
-            "ZFMs 纳米酶智能促愈贴片五维可视化监测与 Verify-Before-Emit AI 临床决策平台"
-        ),
+        description=("ZFMs 纳米酶智能促愈贴片五维可视化监测与 Verify-Before-Emit AI 临床决策平台"),
         lifespan=lifespan,
     )
     if settings is not None:
         app.state.settings = settings
     if db is not None:
         app.state.db = db
+
+    pipeline = TelemetryPipeline()
+    app.state.telemetry_pipeline = pipeline
+    app.state.simulator_adapter = SimulatorAdapter(pipeline)
 
     app.include_router(api_router)
 
