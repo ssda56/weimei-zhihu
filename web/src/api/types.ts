@@ -168,6 +168,12 @@ export interface WoundMeasurement {
   notes: string;
 }
 
+export const EXUDATE_LEVEL_LABELS: Record<WoundMeasurement["exudateLevel"], string> = {
+  LOW: "少量",
+  MODERATE: "中等",
+  HIGH: "较多",
+};
+
 export interface CareEvent {
   id: number;
   woundId: number;

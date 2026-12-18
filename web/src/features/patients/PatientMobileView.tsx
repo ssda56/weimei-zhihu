@@ -32,6 +32,7 @@ import { useAuthStore } from "@/stores/authStore";
 import { useTelemetryStore } from "@/stores/telemetryStore";
 import { useUiStore } from "@/stores/uiStore";
 import { cn } from "@/lib/utils";
+import { useClinicalSave } from "./useClinicalSave";
 
 type PatientTab = "overview" | "records" | "assistant";
 
@@ -112,6 +113,9 @@ export function PatientMobileView() {
   const [tab, setTab] = useState<PatientTab>("overview");
 
   // Patient self-report symptom state
+  const { saving, error, setError, save } = useClinicalSave(
+    "症状提交失败，请核对护理记录后重试。已保留本次输入。",
+  );
   const [symptomTitle, setSymptomTitle] = useState("");
   const [symptomDetail, setSymptomDetail] = useState("");
   const [showSymptomForm, setShowSymptomForm] = useState(false);
@@ -144,16 +148,19 @@ export function PatientMobileView() {
   const circumference = 2 * Math.PI * radius;
   const strokeOffset = circumference * (1 - coveragePct / 100);
 
-  const handleAddSymptom = (e: FormEvent) => {
+  const handleAddSymptom = async (e: FormEvent) => {
     e.preventDefault();
-    if (!symptomTitle.trim()) return;
-    addCareEvent(wound.id, {
-      eventType: "PATIENT_SYMPTOM",
-      title: symptomTitle.trim(),
-      detail: symptomDetail.trim() || "患者居家移动端自报主观感受。",
-      operatorName: patient.name,
-      operatorRole: "PATIENT",
-    });
+    if (!symptomTitle.trim()) return setError("请输入症状描述。");
+    const saved = await save(() =>
+      addCareEvent(wound.id, {
+        eventType: "PATIENT_SYMPTOM",
+        title: symptomTitle.trim(),
+        detail: symptomDetail.trim(),
+        operatorName: patient.name,
+        operatorRole: "PATIENT",
+      }),
+    );
+    if (!saved) return;
     setSymptomTitle("");
     setSymptomDetail("");
     setShowSymptomForm(false);
@@ -452,7 +459,11 @@ export function PatientMobileView() {
               <Button
                 size="xs"
                 variant="secondary"
-                onClick={() => setShowSymptomForm((v) => !v)}
+                disabled={saving}
+                onClick={() => {
+                  setError("");
+                  setShowSymptomForm((v) => !v);
+                }}
               >
                 <Plus className="w-3 h-3" />
                 <span>自报症状</span>
@@ -462,11 +473,14 @@ export function PatientMobileView() {
             {showSymptomForm ? (
               <form
                 onSubmit={handleAddSymptom}
+                onInput={() => setError("")}
                 className="rounded-2xl bg-surface border border-brand/30 p-3 space-y-2 text-xs"
               >
                 <input
                   type="text"
                   required
+                  disabled={saving}
+                  maxLength={128}
                   value={symptomTitle}
                   onChange={(e) => setSymptomTitle(e.target.value)}
                   placeholder="简要描述感受（如：今日轻度瘙痒/无渗液）"
@@ -474,22 +488,25 @@ export function PatientMobileView() {
                 />
                 <textarea
                   rows={2}
+                  disabled={saving}
                   value={symptomDetail}
                   onChange={(e) => setSymptomDetail(e.target.value)}
                   placeholder="补充说明（选填）..."
                   className="w-full px-3 py-1.5 rounded-xl bg-subtle border border-hairline"
                 />
+                {error && <p role="alert" className="text-red-700">{error}</p>}
                 <div className="flex justify-end gap-1.5">
                   <Button
                     type="button"
                     size="xs"
                     variant="outline"
+                    disabled={saving}
                     onClick={() => setShowSymptomForm(false)}
                   >
                     取消
                   </Button>
-                  <Button type="submit" size="xs">
-                    提交给主管医护
+                  <Button type="submit" size="xs" disabled={saving}>
+                    {saving ? "正在提交…" : "提交给主管医护"}
                   </Button>
                 </div>
               </form>
