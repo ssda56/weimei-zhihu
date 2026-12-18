@@ -1,7 +1,7 @@
 """Alert listing, clinician acknowledgement/resolution, and patient SOS workflow service."""
 
 from fastapi import HTTPException, status
-from sqlalchemy import desc, select
+from sqlalchemy import CursorResult, case, desc, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.logging import get_logger
@@ -13,6 +13,29 @@ from app.services.data_provenance import SIMULATOR_SOURCE
 from app.services.telemetry.consumers.broker import TelemetryBroker
 
 logger = get_logger(__name__)
+
+ALERT_METRIC_VALUE_MAX_LEN = 64
+ALERT_TITLE_MAX_LEN = 160
+
+
+def _build_sos_metric_value(clean_tags: list[str]) -> str:
+    """Build a compact SOS symptom summary strictly within MySQL String(64)."""
+    if not clean_tags:
+        return "紧急呼救"
+    tags_text = "、".join(clean_tags)
+    if len(tags_text) <= ALERT_METRIC_VALUE_MAX_LEN:
+        return tags_text
+    suffix = f"…(共{len(clean_tags)}项)"
+    budget = max(1, ALERT_METRIC_VALUE_MAX_LEN - len(suffix))
+    prefix = tags_text[:budget].rstrip("、")
+    return f"{prefix}{suffix}"
+
+
+def _truncate_safe(text: str, max_len: int) -> str:
+    """Safely bound a string to `max_len` characters with a trailing ellipsis."""
+    if len(text) <= max_len:
+        return text
+    return f"{text[: max_len - 1]}…"
 
 
 def _derive_alert_provenance(alert: Alert, reading_source: str | None) -> tuple[str, bool]:
@@ -97,13 +120,17 @@ async def trigger_sos(
         )
 
     now = now_mysql_naive()
-    tags_text = "、".join(t.strip() for t in req.symptom_tags if t.strip())
+    clean_tags = [t.strip() for t in req.symptom_tags if t.strip()]
+    tags_text = "、".join(clean_tags)
+    metric_value = _build_sos_metric_value(clean_tags)
+    clean_note = req.note.strip()
     detail_parts = []
     if tags_text:
         detail_parts.append(f"自报症状：{tags_text}")
-    if req.note.strip():
-        detail_parts.append(f"补充说明：{req.note.strip()}")
+    if clean_note:
+        detail_parts.append(f"补充说明：{clean_note}")
     summary = "；".join(detail_parts) or "患者端一键紧急呼救，请值班医护立即响应。"
+    alert_title = _truncate_safe(f"患者紧急 SOS 呼救 ({wound.wound_site})", ALERT_TITLE_MAX_LEN)
 
     alert = Alert(
         session_id=active_sess.id,
@@ -111,9 +138,9 @@ async def trigger_sos(
         alert_type="SOS",
         severity="CRITICAL",
         metric_name="sos",
-        metric_value=tags_text or "紧急呼救",
+        metric_value=metric_value,
         threshold_desc="患者端一键 SOS 触发",
-        title=f"患者紧急 SOS 呼救 ({wound.wound_site})",
+        title=alert_title,
         recommendation=f"{summary} 请医护尽快确认回执并联系患者。",
         status="OPEN",
         created_at=now,
@@ -221,24 +248,82 @@ async def update_alert_status(
     req: AlertUpdateRequest,
     broker: TelemetryBroker,
 ) -> AlertResponse:
-    """Clinician acknowledges (writes ack user/name/time) or resolves an alert and broadcasts WS."""
-    alert = await session.scalar(select(Alert).where(Alert.id == alert_id))
+    """Enforce monotonic alert transitions (OPEN -> ACKNOWLEDGED -> RESOLVED) safely."""
+    bind = session.get_bind()
+    use_row_locks = bind.dialect.name != "sqlite"
+
+    stmt = select(Alert).where(Alert.id == alert_id)
+    if use_row_locks:
+        stmt = stmt.with_for_update()
+    alert = await session.scalar(stmt)
     if alert is None:
+        await session.rollback()
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Alert not found")
+
+    if alert.status == "RESOLVED" and req.status == "ACKNOWLEDGED":
+        await session.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="已解除告警不可退回已确认状态（RESOLVED 为终态）",
+        )
+
+    if alert.status == req.status:
+        # Idempotent no-op: preserve original audit fields and do not broadcast fake updates.
+        resp = await _serialize_alert(session, alert)
+        await session.rollback()
+        return resp
 
     now = now_mysql_naive()
     if req.status == "ACKNOWLEDGED":
-        alert.status = "ACKNOWLEDGED"
-        alert.acknowledged_by_user_id = doctor.user_id
-        alert.acknowledged_by_name = doctor.full_name
-        alert.acknowledged_at = now
-    elif req.status == "RESOLVED":
-        alert.status = "RESOLVED"
-        if alert.acknowledged_at is None:
-            alert.acknowledged_by_user_id = doctor.user_id
-            alert.acknowledged_by_name = doctor.full_name
-            alert.acknowledged_at = now
-        alert.resolved_at = now
+        upd = await session.execute(
+            update(Alert)
+            .where(Alert.id == alert_id, Alert.status == "OPEN")
+            .values(
+                status="ACKNOWLEDGED",
+                acknowledged_by_user_id=doctor.user_id,
+                acknowledged_by_name=doctor.full_name,
+                acknowledged_at=now,
+            )
+        )
+    else:
+        upd = await session.execute(
+            update(Alert)
+            .where(Alert.id == alert_id, Alert.status.in_(("OPEN", "ACKNOWLEDGED")))
+            .values(
+                status="RESOLVED",
+                acknowledged_by_user_id=case(
+                    (Alert.acknowledged_at.is_(None), doctor.user_id),
+                    else_=Alert.acknowledged_by_user_id,
+                ),
+                acknowledged_by_name=case(
+                    (Alert.acknowledged_at.is_(None), doctor.full_name),
+                    else_=Alert.acknowledged_by_name,
+                ),
+                acknowledged_at=case(
+                    (Alert.acknowledged_at.is_(None), now),
+                    else_=Alert.acknowledged_at,
+                ),
+                resolved_at=now,
+            )
+        )
+
+    updated_rows = upd.rowcount if isinstance(upd, CursorResult) else 0
+    if updated_rows == 0:
+        await session.rollback()
+        latest = await session.scalar(select(Alert).where(Alert.id == alert_id))
+        if latest is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Alert not found")
+        if latest.status == "RESOLVED" and req.status == "ACKNOWLEDGED":
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="已解除告警不可退回已确认状态（RESOLVED 为终态）",
+            )
+        if latest.status == req.status:
+            return await _serialize_alert(session, latest)
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"告警状态冲突：当前状态为 {latest.status}，无法迁移至 {req.status}",
+        )
 
     await session.commit()
     await session.refresh(alert)

@@ -707,14 +707,19 @@ async def create_monitoring_session(
             active_stmt = active_stmt.with_for_update()
         existing_active = list((await session.scalars(active_stmt)).all())
 
-        new_patch = await session.scalar(select(Patch).where(Patch.id == req.patch_id))
+        patch_stmt = select(Patch).where(Patch.id == req.patch_id)
+        if use_row_locks:
+            patch_stmt = patch_stmt.with_for_update()
+        new_patch = await session.scalar(patch_stmt)
         if new_patch is None:
             await session.rollback()
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Patch not found")
 
+        now = now_mysql_naive()
         new_patch_sn = new_patch.patch_sn
         new_patch_batch_no = new_patch.batch_no
         new_patch_status = new_patch.status
+        new_patch_expires_at = new_patch.expires_at
 
         if new_patch_status != "UNUSED":
             await session.rollback()
@@ -723,9 +728,23 @@ async def create_monitoring_session(
                 detail=f"Patch '{new_patch_sn}' is not available (status={new_patch_status})",
             )
 
+        if new_patch_expires_at is not None and new_patch_expires_at <= now:
+            await session.rollback()
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=(
+                    f"贴片 '{new_patch_sn}' 已过库存有效期"
+                    f"（expires_at={new_patch_expires_at.isoformat(sep=' ')}），禁止启用"
+                ),
+            )
+
         claim = await session.execute(
             update(Patch)
-            .where(Patch.id == req.patch_id, Patch.status == "UNUSED")
+            .where(
+                Patch.id == req.patch_id,
+                Patch.status == "UNUSED",
+                or_(Patch.expires_at.is_(None), Patch.expires_at > now),
+            )
             .values(status="IN_USE")
         )
         claimed_rows = claim.rowcount if isinstance(claim, CursorResult) else 0
@@ -735,11 +754,10 @@ async def create_monitoring_session(
                 status_code=status.HTTP_409_CONFLICT,
                 detail=(
                     f"Patch '{new_patch_sn}' is not available "
-                    "(already claimed by another concurrent session)"
+                    "(expired or already claimed by another concurrent session)"
                 ),
             )
 
-        now = now_mysql_naive()
         closed_ids: list[int] = []
         replaced_patch_sns: list[str] = []
         for old_sess in existing_active:
