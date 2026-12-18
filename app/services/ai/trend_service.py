@@ -139,21 +139,39 @@ async def analyze_wound_trends(
     cutoff = now - timedelta(hours=time_window_hours)
     cutoff_24h = now - timedelta(hours=24)
 
-    all_readings = list(
-        (
-            await session.scalars(
-                select(SensorReading)
-                .where(
-                    SensorReading.session_id.in_(session_ids),
-                    SensorReading.recorded_at.between(cutoff, now),
-                )
-                .order_by(SensorReading.recorded_at.asc(), SensorReading.id.asc())
-            )
-        ).all()
+    query_lower = min(cutoff, cutoff_24h)
+    # A wider chart must not switch a wound with clinical history to/from demo
+    # evidence. Resolve historical source presence in the same SQL round trip.
+    clinical_source = (
+        select(SensorReading.data_source)
+        .where(
+            SensorReading.session_id.in_(session_ids),
+            SensorReading.recorded_at <= now,
+            SensorReading.data_source.in_(REAL_TELEMETRY_SOURCES),
+        )
+        .correlate(None)
+        .limit(1)
+        .scalar_subquery()
     )
+    rows = (
+        await session.execute(
+            select(SensorReading, clinical_source)
+            .where(
+                SensorReading.session_id.in_(session_ids),
+                SensorReading.recorded_at.between(query_lower, now),
+            )
+            .order_by(SensorReading.recorded_at.asc(), SensorReading.id.asc())
+        )
+    ).all()
+    all_readings = [row[0] for row in rows]
+    display_readings = [r for r in all_readings if r.recorded_at >= cutoff]
+    sources = {r.data_source.upper() for r in all_readings}
+    if rows and rows[0][1] is not None:
+        sources.add(rows[0][1])
+    context_mode, allowed_sources = resolve_telemetry_context(sources, policy=source_policy)
 
     source_breakdown: dict[str, int] = {}
-    for r in all_readings:
+    for r in display_readings:
         src = r.data_source.upper()
         source_breakdown[src] = source_breakdown.get(src, 0) + 1
 
@@ -161,13 +179,10 @@ async def analyze_wound_trends(
     has_sim_any = SIMULATOR_SOURCE in source_breakdown
     has_mixed_sources = has_real_any and has_sim_any
 
-    context_mode, allowed_sources = resolve_telemetry_context(
-        source_breakdown.keys(), policy=source_policy
-    )
-    scoped_readings = [r for r in all_readings if r.data_source.upper() in allowed_sources]
+    scoped_readings = [r for r in display_readings if r.data_source.upper() in allowed_sources]
     simulated_excluded_count = sum(
         1
-        for r in all_readings
+        for r in display_readings
         if r.data_source.upper() == SIMULATOR_SOURCE and SIMULATOR_SOURCE not in allowed_sources
     )
 
@@ -181,7 +196,11 @@ async def analyze_wound_trends(
     )
     suspect_cnt = sum(1 for r in usable if r.quality_status == "SUSPECT")
     recent_24h_valid = sum(
-        1 for r in usable if r.quality_status == "VALID" and cutoff_24h <= r.recorded_at <= now
+        1
+        for r in all_readings
+        if r.data_source.upper() in allowed_sources
+        and r.quality_status == "VALID"
+        and cutoff_24h <= r.recorded_at <= now
     )
 
     span_hours = (
