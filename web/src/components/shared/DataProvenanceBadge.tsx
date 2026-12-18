@@ -1,10 +1,11 @@
-import { AlertTriangle, Ban, Clock, Cpu, PencilLine, WifiOff } from "lucide-react";
+import { AlertTriangle, Ban, Clock, Cpu, Layers, PencilLine, WifiOff } from "lucide-react";
 import { cn } from "@/lib/utils";
 
 export type ProvenanceKind =
   | "LIVE_DEVICE"
   | "HISTORICAL"
   | "SIMULATED"
+  | "MIXED"
   | "MODEL_INFERENCE"
   | "MANUAL_ENTRY"
   | "QUALITY_SUSPECT"
@@ -37,6 +38,11 @@ const BADGE_META: Record<
     label: "模拟演示",
     lightStyle: "bg-violet-50 text-violet-700 border border-dashed border-violet-400",
     darkStyle: "bg-violet-950/60 text-violet-300 border border-dashed border-violet-400/60",
+  },
+  MIXED: {
+    label: "混合来源",
+    lightStyle: "bg-amber-50 text-amber-800 border border-dashed border-amber-400",
+    darkStyle: "bg-amber-950/60 text-amber-300 border border-dashed border-amber-400/60",
   },
   MODEL_INFERENCE: {
     label: "模型推演",
@@ -93,6 +99,7 @@ export function DataProvenanceBadge({
         <span className="w-1.5 h-1.5 rounded-full bg-teal-400" />
       )}
       {kind === "HISTORICAL" && <Clock className={iconCls} />}
+      {kind === "MIXED" && <Layers className={iconCls} />}
       {kind === "MODEL_INFERENCE" && <Cpu className={iconCls} />}
       {kind === "MANUAL_ENTRY" && <PencilLine className={iconCls} />}
       {kind === "QUALITY_SUSPECT" && <AlertTriangle className={iconCls} />}

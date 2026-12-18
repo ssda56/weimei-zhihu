@@ -11,6 +11,12 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.metrics import METRIC_REGISTRY
 from app.models import CareEvent, MonitoringSession, SensorReading
 from app.models.base import now_mysql_naive
+from app.services.data_provenance import (
+    REAL_TELEMETRY_SOURCES,
+    SIMULATOR_SOURCE,
+    SourcePolicy,
+    resolve_telemetry_context,
+)
 
 METRIC_TO_ATTR: dict[str, str] = {
     "ph": "ph_value",
@@ -63,6 +69,11 @@ class TrendAnalysisResult(BaseModel):
     span_hours: float
     latest_recorded_at: datetime | None = None
     latest_data_source: str = "SIMULATOR"
+    context_mode: str = "EMPTY"
+    source_breakdown: dict[str, int] = Field(default_factory=dict)
+    real_valid_count: int = 0
+    simulated_excluded_count: int = 0
+    has_mixed_sources: bool = False
     metrics: dict[str, MetricTrendStat] = Field(default_factory=dict)
     temporal_associations: list[CareEventTemporalAssociation] = Field(default_factory=list)
     series_points: list[dict[str, Any]] = Field(default_factory=list)
@@ -101,6 +112,7 @@ async def analyze_wound_trends(
     *,
     wound_id: int,
     time_window_hours: int = 48,
+    source_policy: SourcePolicy = "auto",
 ) -> TrendAnalysisResult:
     """Analyze non-INVALID sensor readings and care-event temporal associations for a wound."""
     session_ids = list(
@@ -111,6 +123,7 @@ async def analyze_wound_trends(
         ).all()
     )
     if not session_ids:
+        empty_mode, _ = resolve_telemetry_context([], policy=source_policy)
         return TrendAnalysisResult(
             wound_id=wound_id,
             time_window_hours=time_window_hours,
@@ -119,6 +132,7 @@ async def analyze_wound_trends(
             invalid_excluded_count=0,
             recent_24h_valid_count=0,
             span_hours=0.0,
+            context_mode=empty_mode,
         )
 
     now = now_mysql_naive()
@@ -138,9 +152,33 @@ async def analyze_wound_trends(
         ).all()
     )
 
-    usable = [r for r in all_readings if r.quality_status != "INVALID"]
-    invalid_cnt = len(all_readings) - len(usable)
+    source_breakdown: dict[str, int] = {}
+    for r in all_readings:
+        src = r.data_source.upper()
+        source_breakdown[src] = source_breakdown.get(src, 0) + 1
+
+    has_real_any = any(src in REAL_TELEMETRY_SOURCES for src in source_breakdown)
+    has_sim_any = SIMULATOR_SOURCE in source_breakdown
+    has_mixed_sources = has_real_any and has_sim_any
+
+    context_mode, allowed_sources = resolve_telemetry_context(
+        source_breakdown.keys(), policy=source_policy
+    )
+    scoped_readings = [r for r in all_readings if r.data_source.upper() in allowed_sources]
+    simulated_excluded_count = sum(
+        1
+        for r in all_readings
+        if r.data_source.upper() == SIMULATOR_SOURCE and SIMULATOR_SOURCE not in allowed_sources
+    )
+
+    usable = [r for r in scoped_readings if r.quality_status != "INVALID"]
+    invalid_cnt = len(scoped_readings) - len(usable)
     valid_cnt = sum(1 for r in usable if r.quality_status == "VALID")
+    real_valid_cnt = sum(
+        1
+        for r in usable
+        if r.quality_status == "VALID" and r.data_source.upper() in REAL_TELEMETRY_SOURCES
+    )
     suspect_cnt = sum(1 for r in usable if r.quality_status == "SUSPECT")
     recent_24h_valid = sum(
         1 for r in usable if r.quality_status == "VALID" and r.recorded_at >= cutoff_24h
@@ -242,11 +280,12 @@ async def analyze_wound_trends(
 
     # Preserve INVALID readings as nulls so ECharts enforces `connectNulls: false`!
     series_points: list[dict[str, Any]] = []
-    for r in all_readings[-96:]:
+    for r in scoped_readings[-96:]:
         is_inv = r.quality_status == "INVALID"
         series_points.append(
             {
                 "recorded_at": r.recorded_at.strftime("%m-%d %H:%M"),
+                "data_source": r.data_source,
                 "quality_status": r.quality_status,
                 "ph": None if is_inv else r.ph_value,
                 "ros": None if is_inv else r.ros_umol,
@@ -267,6 +306,11 @@ async def analyze_wound_trends(
         span_hours=span_hours,
         latest_recorded_at=usable[-1].recorded_at if usable else None,
         latest_data_source=usable[-1].data_source if usable else "SIMULATOR",
+        context_mode=context_mode,
+        source_breakdown=source_breakdown,
+        real_valid_count=real_valid_cnt,
+        simulated_excluded_count=simulated_excluded_count,
+        has_mixed_sources=has_mixed_sources,
         metrics=metrics_stats,
         temporal_associations=associations,
         series_points=series_points,

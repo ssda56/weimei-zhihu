@@ -15,12 +15,13 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.logging import get_logger
 from app.models import Alert, Device, KineticsAssessment, MonitoringSession, SensorReading, Wound
-from app.schemas.common import QualityStatus
+from app.schemas.common import DataSource, QualityStatus
 from app.schemas.telemetry import (
     KineticsResponse,
     SensorReadingResponse,
     TelemetryIngestResponse,
 )
+from app.services.data_provenance import REAL_TELEMETRY_SOURCES
 from app.services.telemetry.consumers.alert_engine import evaluate_alerts
 from app.services.telemetry.consumers.analytics import run_kinetics_assessment
 from app.services.telemetry.consumers.broker import TelemetryBroker
@@ -228,6 +229,7 @@ class TelemetryPipeline:
         committed_cum_release = 0.0
         committed_wound_stage = ""
         is_out_of_order = False
+        is_simulator_isolated = False
         effective_is_historical_backfill = is_historical_backfill
         latest_session_recorded_at: datetime | None = None
 
@@ -295,16 +297,38 @@ class TelemetryPipeline:
                 effective_recorded_at = (
                     frame.captured_at or envelope.captured_at or envelope.received_at
                 )
-                latest_session_recorded_at = await session.scalar(
-                    select(func.max(SensorReading.recorded_at)).where(
-                        SensorReading.session_id == target_session_id
+                real_reading_exists = await session.scalar(
+                    select(SensorReading.id)
+                    .where(
+                        SensorReading.session_id == target_session_id,
+                        SensorReading.data_source.in_(REAL_TELEMETRY_SOURCES),
                     )
+                    .limit(1)
                 )
+                session_has_real_telemetry = real_reading_exists is not None
+                is_simulator_isolated = (
+                    session_has_real_telemetry and envelope.data_source == DataSource.SIMULATOR
+                )
+
+                # When comparing ordering in a clinical session, compare against real readings
+                # so prior simulator injections cannot make real hardware look out-of-order.
+                latest_stmt = select(func.max(SensorReading.recorded_at)).where(
+                    SensorReading.session_id == target_session_id
+                )
+                if session_has_real_telemetry and envelope.data_source != DataSource.SIMULATOR:
+                    latest_stmt = latest_stmt.where(
+                        SensorReading.data_source.in_(REAL_TELEMETRY_SOURCES)
+                    )
+                latest_session_recorded_at = await session.scalar(latest_stmt)
                 is_out_of_order = (
                     latest_session_recorded_at is not None
                     and effective_recorded_at < latest_session_recorded_at
                 )
-                is_live_latest = (not effective_is_historical_backfill) and (not is_out_of_order)
+                is_live_latest = (
+                    (not effective_is_historical_backfill)
+                    and (not is_out_of_order)
+                    and (not is_simulator_isolated)
+                )
                 normalized, kalman_candidates = self.normalizer.normalize_with_candidate(
                     device_id=device.id,
                     session_id=target_session_id,
@@ -325,7 +349,9 @@ class TelemetryPipeline:
                     reading,
                     monitoring_session,
                     wound,
-                    update_wound_stage=(monitoring_session.status == "ACTIVE"),
+                    update_wound_stage=(
+                        monitoring_session.status == "ACTIVE" and not is_simulator_isolated
+                    ),
                 )
                 alerts = (
                     await evaluate_alerts(session, reading, monitoring_session)
@@ -391,6 +417,14 @@ class TelemetryPipeline:
                     reading_id=reading.id,
                     error=str(exc),
                 )
+        elif is_simulator_isolated:
+            logger.info(
+                "telemetry_simulator_isolated_in_clinical_session",
+                session_id=reading.session_id,
+                seq_no=reading.seq_no,
+                reading_id=reading.id,
+                recorded_at=reading.recorded_at.isoformat(),
+            )
         elif is_out_of_order and not effective_is_historical_backfill:
             logger.info(
                 "telemetry_out_of_order_backfill_persisted",
@@ -444,6 +478,7 @@ class TelemetryPipeline:
             },
         )
         for alert in bundle.alerts:
+            alert_source = bundle.reading_resp.data_source
             await self.broker.broadcast_event(
                 event_type="alert",
                 patient_id=bundle.patient_id,
@@ -457,6 +492,8 @@ class TelemetryPipeline:
                     "metric_value": alert.metric_value,
                     "title": alert.title,
                     "status": alert.status,
+                    "data_source": alert_source,
+                    "is_simulated": alert_source == DataSource.SIMULATOR.value,
                     "created_at": alert.created_at.isoformat(),
                 },
             )

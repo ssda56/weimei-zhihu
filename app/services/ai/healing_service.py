@@ -11,8 +11,16 @@ from app.models import (
     KineticsAssessment,
     MonitoringSession,
     Patch,
+    SensorReading,
     Wound,
     WoundMeasurement,
+)
+from app.services.data_provenance import (
+    SIMULATOR_SOURCE,
+    SourcePolicy,
+    resolve_measurement_context,
+    resolve_series_provenance,
+    resolve_telemetry_context,
 )
 
 
@@ -46,6 +54,11 @@ class HealingAssessmentResult(BaseModel):
     latest_zfms_sod_activity: float | None = None
     latest_risk_score: int | None = None
     lacs_release_advice: str = ""
+    context_mode: str = "EMPTY"
+    measurement_source_breakdown: dict[str, int] = Field(default_factory=dict)
+    measurement_provenance: str = "MANUAL_ENTRY"
+    kinetics_source_breakdown: dict[str, int] = Field(default_factory=dict)
+    simulated_measurements_excluded: int = 0
     kinetics_series: list[dict[str, Any]] = Field(default_factory=list)
     measurement_series: list[dict[str, Any]] = Field(default_factory=list)
 
@@ -55,13 +68,14 @@ async def analyze_wound_healing(
     *,
     wound_id: int,
     recent_24h_valid_readings: int | None = None,
+    source_policy: SourcePolicy = "auto",
 ) -> HealingAssessmentResult:
     """Assess individual longitudinal wound area trajectory and LACS/ZFMs release state."""
     wound = await session.scalar(select(Wound).where(Wound.id == wound_id))
     if wound is None:
         raise ValueError(f"Wound {wound_id} not found")
 
-    measurements = list(
+    all_measurements = list(
         (
             await session.scalars(
                 select(WoundMeasurement)
@@ -69,6 +83,24 @@ async def analyze_wound_healing(
                 .order_by(WoundMeasurement.measured_at.asc(), WoundMeasurement.id.asc())
             )
         ).all()
+    )
+    measurement_source_breakdown: dict[str, int] = {}
+    for m in all_measurements:
+        src = m.data_source.upper()
+        measurement_source_breakdown[src] = measurement_source_breakdown.get(src, 0) + 1
+
+    meas_mode, allowed_meas_sources = resolve_measurement_context(
+        measurement_source_breakdown.keys(), policy=source_policy
+    )
+    measurements = [m for m in all_measurements if m.data_source.upper() in allowed_meas_sources]
+    simulated_measurements_excluded = sum(
+        1
+        for m in all_measurements
+        if m.data_source.upper() == SIMULATOR_SOURCE
+        and SIMULATOR_SOURCE not in allowed_meas_sources
+    )
+    measurement_provenance = resolve_series_provenance(
+        [m.data_source for m in measurements], is_measurement=True
     )
 
     active_sess = await session.scalar(
@@ -80,17 +112,35 @@ async def analyze_wound_healing(
 
     patch: Patch | None = None
     kinetics_rows: list[KineticsAssessment] = []
+    kinetics_source_breakdown: dict[str, int] = {}
+    kin_mode = "EMPTY"
     if active_sess is not None:
         patch = await session.scalar(select(Patch).where(Patch.id == active_sess.patch_id))
-        kinetics_rows = list(
-            (
-                await session.scalars(
-                    select(KineticsAssessment)
-                    .where(KineticsAssessment.session_id == active_sess.id)
-                    .order_by(KineticsAssessment.assessed_at.asc(), KineticsAssessment.id.asc())
-                )
-            ).all()
+        kin_joined = (
+            await session.execute(
+                select(KineticsAssessment, SensorReading.data_source)
+                .join(SensorReading, KineticsAssessment.reading_id == SensorReading.id)
+                .where(KineticsAssessment.session_id == active_sess.id)
+                .order_by(KineticsAssessment.assessed_at.asc(), KineticsAssessment.id.asc())
+            )
+        ).all()
+        for _kin, src_raw in kin_joined:
+            src = str(src_raw).upper()
+            kinetics_source_breakdown[src] = kinetics_source_breakdown.get(src, 0) + 1
+
+        kin_mode, allowed_kin_sources = resolve_telemetry_context(
+            kinetics_source_breakdown.keys(), policy=source_policy
         )
+        kinetics_rows = [
+            kin for kin, src_raw in kin_joined if str(src_raw).upper() in allowed_kin_sources
+        ]
+
+    if kin_mode != "EMPTY":
+        context_mode = kin_mode
+    elif meas_mode != "EMPTY":
+        context_mode = meas_mode
+    else:
+        context_mode = "CLINICAL" if source_policy == "real_only" else "EMPTY"
 
     latest_kin = kinetics_rows[-1] if kinetics_rows else None
     measurement_count = len(measurements)
@@ -228,6 +278,11 @@ async def analyze_wound_healing(
         latest_zfms_sod_activity=latest_kin.zfms_sod_activity if latest_kin else None,
         latest_risk_score=latest_kin.risk_score if latest_kin else None,
         lacs_release_advice=release_advice,
+        context_mode=context_mode,
+        measurement_source_breakdown=measurement_source_breakdown,
+        measurement_provenance=measurement_provenance,
+        kinetics_source_breakdown=kinetics_source_breakdown,
+        simulated_measurements_excluded=simulated_measurements_excluded,
         kinetics_series=kinetics_series,
         measurement_series=measurement_series,
     )

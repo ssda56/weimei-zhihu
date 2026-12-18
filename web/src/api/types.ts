@@ -208,6 +208,8 @@ export interface AlertRecord {
   title: string;
   recommendation: string;
   status: AlertStatus;
+  dataSource?: string;
+  isSimulated?: boolean;
   symptomTags?: string[];
   acknowledgedByUserId: number | null;
   acknowledgedByName: string | null;
@@ -303,7 +305,7 @@ export interface AiChartSpec {
   id: string;
   title: string;
   subtitle?: string;
-  provenance: "LIVE_DEVICE" | "SIMULATED" | "MODEL_INFERENCE" | "MANUAL_ENTRY";
+  provenance: "LIVE_DEVICE" | "SIMULATED" | "MIXED" | "MODEL_INFERENCE" | "MANUAL_ENTRY";
   modelVersion?: string;
   xAxis: string[];
   yAxisLeftName: string;

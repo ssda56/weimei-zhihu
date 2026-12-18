@@ -4,16 +4,9 @@ from typing import Any
 
 from app.core.metrics import METRIC_REGISTRY
 from app.services.ai.verifier import ClinicalGroundTruth
+from app.services.data_provenance import resolve_series_provenance
 
 WHITELISTED_CHART_TYPES = frozenset({"microenv_trend", "lacs_kinetics", "area_healing"})
-
-
-def _resolve_provenance(data_source: str) -> str:
-    if data_source in {"HARDWARE_WIFI", "HARDWARE_BLE"}:
-        return "LIVE_DEVICE"
-    if data_source == "MANUAL":
-        return "MANUAL_ENTRY"
-    return "SIMULATED"
 
 
 def build_whitelisted_charts(gt: ClinicalGroundTruth) -> list[dict[str, Any]]:
@@ -25,6 +18,24 @@ def build_whitelisted_charts(gt: ClinicalGroundTruth) -> list[dict[str, Any]]:
 
     if "microenv_trend" in requested and gt.trend.series_points:
         x_axis = [pt["recorded_at"] for pt in gt.trend.series_points]
+        point_sources = [
+            str(pt["data_source"]) for pt in gt.trend.series_points if pt.get("data_source")
+        ]
+        trend_provenance = resolve_series_provenance(
+            point_sources or [gt.trend.latest_data_source],
+            is_measurement=False,
+        )
+        trend_subtitle = "无效异常采样区间已自动断开，避免掩盖缺失"
+        if trend_provenance == "MIXED":
+            source_counts: dict[str, int] = {}
+            for src in point_sources:
+                key = src.upper()
+                source_counts[key] = source_counts.get(key, 0) + 1
+            parts = "、".join(f"{src} {cnt} 条" for src, cnt in sorted(source_counts.items()))
+            trend_subtitle = f"混合来源序列（{parts}）；无效异常采样区间已自动断开"
+        elif trend_provenance == "SIMULATED":
+            trend_subtitle = "当前为仿真演示序列，非真机实测；无效异常采样区间已自动断开"
+
         ph_spec = METRIC_REGISTRY["ph"]
         ros_spec = METRIC_REGISTRY["ros"]
         temp_spec = METRIC_REGISTRY["temp"]
@@ -33,8 +44,8 @@ def build_whitelisted_charts(gt: ClinicalGroundTruth) -> list[dict[str, Any]]:
                 "id": f"microenv-trend-{gt.wound_id}",
                 "chart_type": "microenv_trend",
                 "title": f"{gt.wound_site} · 近 {gt.intent.time_window_hours}h 核心微环境趋势",
-                "subtitle": "无效异常采样区间已自动断开，避免掩盖缺失",
-                "provenance": _resolve_provenance(gt.trend.latest_data_source),
+                "subtitle": trend_subtitle,
+                "provenance": trend_provenance,
                 "xAxis": x_axis,
                 "yAxisLeftName": (
                     f"{ph_spec.label} ({ph_spec.unit}) / {temp_spec.label} ({temp_spec.unit})"
@@ -128,13 +139,20 @@ def build_whitelisted_charts(gt: ClinicalGroundTruth) -> list[dict[str, Any]]:
 
     if "area_healing" in requested and gt.healing.measurement_series:
         x_axis = [pt["measured_at"] for pt in gt.healing.measurement_series]
+        meas_provenance = gt.healing.measurement_provenance
+        if meas_provenance == "SIMULATED":
+            area_subtitle = "基于仿真演示测量序列，非医护实测"
+        elif meas_provenance == "MIXED":
+            area_subtitle = "混合来源测量序列（含人工与仿真记录），不套用固定缩短比例"
+        else:
+            area_subtitle = "仅基于医护实测随访记录，不套用固定缩短比例"
         charts.append(
             {
                 "id": f"area-healing-{gt.wound_id}",
                 "chart_type": "area_healing",
                 "title": f"{gt.wound_site} · 创面宏观面积随访变化",
-                "subtitle": "仅基于医护实测随访记录，不套用固定缩短比例",
-                "provenance": "MANUAL_ENTRY",
+                "subtitle": area_subtitle,
+                "provenance": meas_provenance,
                 "modelVersion": gt.healing.model_version,
                 "xAxis": x_axis,
                 "yAxisLeftName": "创面面积 (cm²)",

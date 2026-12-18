@@ -257,6 +257,14 @@ export function mapAlert(raw: RawObj): AlertRecord {
     | MetricKey
     | "sos"
     | "device";
+  const alertSource = asStr(
+    raw.data_source,
+    asStr(raw.alert_type) === "SOS" ? "PATIENT_SOS" : "SIMULATOR",
+  );
+  const isSimulated =
+    typeof raw.is_simulated === "boolean"
+      ? raw.is_simulated
+      : alertSource.toUpperCase() === "SIMULATOR";
   return {
     id: asNum(raw.id),
     woundId: asNum(raw.wound_id),
@@ -273,6 +281,8 @@ export function mapAlert(raw: RawObj): AlertRecord {
     title: asStr(raw.title),
     recommendation: asStr(raw.recommendation),
     status: (asStr(raw.status, "OPEN") as AlertStatus) || "OPEN",
+    dataSource: alertSource,
+    isSimulated,
     acknowledgedByUserId: asOptNum(raw.acknowledged_by_user_id),
     acknowledgedByName: raw.acknowledged_by_name ? asStr(raw.acknowledged_by_name) : null,
     acknowledgedAt: asOptIso(raw.acknowledged_at),
@@ -438,6 +448,7 @@ export function mapBackendChart(raw: RawObj): AiChartSpec {
   const provRaw = asStr(raw.provenance, "SIMULATED");
   const provenance: AiChartSpec["provenance"] =
     provRaw === "LIVE_DEVICE" ||
+    provRaw === "MIXED" ||
     provRaw === "MODEL_INFERENCE" ||
     provRaw === "MANUAL_ENTRY"
       ? provRaw
