@@ -1,5 +1,6 @@
+import { buildWoundRoute, useRouteWoundContext, WoundSelectionPrompt } from "@/components/shared/WoundRoute";
 import { useEffect, useMemo, useState } from "react";
-import { useNavigate, useParams } from "react-router-dom";
+import { useNavigate } from "react-router-dom";
 import type { EChartsOption } from "echarts";
 import {
   ArrowLeft,
@@ -52,7 +53,6 @@ import {
   resolveSourceProvenance,
 } from "@/lib/formatters";
 import { useTelemetryStore } from "@/stores/telemetryStore";
-import { useUiStore } from "@/stores/uiStore";
 import { cn } from "@/lib/utils";
 
 type TimeWindow = "6h" | "24h" | "72h" | "all";
@@ -79,9 +79,8 @@ const METRIC_FIELD_GETTER: Record<
 };
 
 export function WoundDetailView() {
-  const { woundId } = useParams();
-  const wound = useTelemetryStore((s) => s.wounds.find((w) => w.id === Number(woundId)));
-  if (!wound) return <p>未找到该创面，请重新选择患者。</p>;
+  const { wound } = useRouteWoundContext();
+  if (!wound) return <WoundSelectionPrompt />;
   return <WoundDetail key={wound.id} wound={wound} />;
 }
 
@@ -97,13 +96,8 @@ function WoundDetail({ wound }: { wound: WoundRecord }) {
   const careEventsByWound = useTelemetryStore((s) => s.careEventsByWound);
   const aiReportsByWound = useTelemetryStore((s) => s.aiReportsByWound);
   const liveTick = useTelemetryStore((s) => s.liveTick);
-  const setSelectedWoundId = useUiStore((s) => s.setSelectedWoundId);
 
   const patient = patients.find((p) => p.id === wound.patientId);
-
-  useEffect(() => {
-    setSelectedWoundId(wound.id);
-  }, [wound.id, setSelectedWoundId]);
 
   const woundSessions = useMemo(
     () => sessions.filter((s) => s.woundId === wound.id),
@@ -911,7 +905,7 @@ function WoundDetail({ wound }: { wound: WoundRecord }) {
                 size="sm"
                 variant="primary"
                 className="w-full"
-                onClick={() => navigate("/clinician/ai")}
+                onClick={() => navigate(buildWoundRoute("/clinician/ai", wound.id))}
               >
                 <Sparkles className="w-3.5 h-3.5" />
                 <span>进入完整 AI 分析中心</span>

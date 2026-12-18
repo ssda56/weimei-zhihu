@@ -386,6 +386,7 @@ export interface RagSearchHit {
 }
 
 export interface HexFrameLogEntry {
+  woundId?: number;
   id: string;
   timestamp: string;
   deviceUid: string;

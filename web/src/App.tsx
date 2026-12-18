@@ -1,5 +1,5 @@
 import { useEffect, type ReactNode } from "react";
-import { BrowserRouter, Navigate, Route, Routes } from "react-router-dom";
+import { BrowserRouter, Navigate, Route, Routes, useLocation } from "react-router-dom";
 import { ClinicianLayout } from "@/components/layout/ClinicianLayout";
 import { AiAnalysisCenter } from "@/features/ai/AiAnalysisCenter";
 import { DigitalTwinPage } from "@/features/digital-twin/DigitalTwinPage";
@@ -11,6 +11,11 @@ import { LoginPage } from "@/pages/LoginPage";
 import { useAuthStore, type UserRole } from "@/stores/authStore";
 import { useTelemetryStore } from "@/stores/telemetryStore";
 
+function LoginRedirect() {
+  const { pathname, search } = useLocation();
+  return <Navigate to="/login" replace state={{ from: pathname + search }} />;
+}
+
 function RequireAuth({
   allowedRoles,
   children,
@@ -20,7 +25,7 @@ function RequireAuth({
 }) {
   const user = useAuthStore((s) => s.user);
   if (!user) {
-    return <Navigate to="/login" replace />;
+    return <LoginRedirect />;
   }
   if (!allowedRoles.includes(user.role)) {
     return (
@@ -35,7 +40,7 @@ function RequireAuth({
 
 function PatientRouteWrapper() {
   const user = useAuthStore((s) => s.user);
-  if (!user) return <Navigate to="/login" replace />;
+  if (!user) return <LoginRedirect />;
   // DOCTOR previews inside ClinicianLayout; PATIENT gets isolated fullscreen mobile shell
   if (user.role === "DOCTOR") {
     return <ClinicianLayout />;
@@ -75,7 +80,7 @@ export default function App() {
           }
         >
           <Route path="/clinician/monitor" element={<MultiPatientMonitor />} />
-          <Route path="/clinician/wounds/:woundId" element={<WoundDetailView />} />
+          <Route path="/clinician/wounds/:woundId?" element={<WoundDetailView />} />
           <Route path="/clinician/ai" element={<AiAnalysisCenter />} />
           <Route path="/digital-twin" element={<DigitalTwinPage />} />
           <Route path="/digital-twin/*" element={<DigitalTwinPage />} />

@@ -1,3 +1,4 @@
+import { useRouteWoundContext, WoundSelectionPrompt } from "@/components/shared/WoundRoute";
 import { useEffect, useMemo, useState } from "react";
 import {
   ChevronLeft,
@@ -21,7 +22,6 @@ import {
 import { SignalChainView } from "@/features/digital-twin/SignalChainView";
 import { resolveSourceProvenance } from "@/lib/formatters";
 import { useTelemetryStore } from "@/stores/telemetryStore";
-import { useUiStore } from "@/stores/uiStore";
 import { cn } from "@/lib/utils";
 
 type TwinSubView = "structure" | "signal" | "simulator";
@@ -143,7 +143,12 @@ const GUIDED_STEPS: Array<{
 ];
 
 export function DigitalTwinPage() {
-  const selectedWoundId = useUiStore((s) => s.selectedWoundId);
+  const { wound } = useRouteWoundContext();
+  if (!wound) return <WoundSelectionPrompt />;
+  return <WoundTwin key={wound.id} selectedWoundId={wound.id} />;
+}
+
+function WoundTwin({ selectedWoundId }: { selectedWoundId: number }) {
   const sessions = useTelemetryStore((s) => s.sessions);
   const devices = useTelemetryStore((s) => s.devices);
   const readingsByWound = useTelemetryStore((s) => s.readingsByWound);
@@ -476,7 +481,7 @@ export function DigitalTwinPage() {
         <SignalChainView readings={readings} device={device} />
       ) : null}
 
-      {subView === "simulator" ? <HardwareSimulatorView key={selectedWoundId} /> : null}
+      {subView === "simulator" ? <HardwareSimulatorView selectedWoundId={selectedWoundId} /> : null}
     </div>
   );
 }

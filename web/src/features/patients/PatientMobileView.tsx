@@ -1,3 +1,4 @@
+import { useRouteWoundContext, WoundSelectionPrompt } from "@/components/shared/WoundRoute";
 import { ClinicalDataStatus } from "@/components/shared/ClinicalDataStatus";
 import { useMemo, useState, type FormEvent } from "react";
 import { useNavigate } from "react-router-dom";
@@ -73,21 +74,14 @@ export function PatientMobileView() {
   const [tab, setTab] = useState<PatientTab>("overview");
   const user = useAuthStore((s) => s.user);
   const hydrated = useTelemetryStore((s) => s.hydrated);
-  const selectedWoundId = useUiStore((s) => s.selectedWoundId);
-  const patients = useTelemetryStore((s) => s.patients);
-  const wounds = useTelemetryStore((s) => s.wounds);
   const isDoctorPreview = user?.role === "DOCTOR";
-  const accessible = isDoctorPreview
-    ? wounds
-    : wounds.filter((w) => w.patientId === user?.linkedPatientId);
-  const wound = accessible.find((w) => w.id === selectedWoundId)
-    ?? (isDoctorPreview ? undefined : accessible[0]);
-  const patient = patients.find((p) => p.id === wound?.patientId);
-  if (!hydrated || !wound || !patient) return <ClinicalDataStatus />;
+  const { wound, patient } = useRouteWoundContext();
+  if (!hydrated) return <ClinicalDataStatus />;
+  if (!wound || !patient) return isDoctorPreview ? <WoundSelectionPrompt /> : <ClinicalDataStatus />;
 
   return (
     <PatientWoundView
-      key={`${user?.userId}:${patient.id}:${wound.id}:${selectedWoundId}`}
+      key={`${user?.userId}:${patient.id}:${wound.id}`}
       wound={wound}
       patient={patient}
       isDoctorPreview={isDoctorPreview}

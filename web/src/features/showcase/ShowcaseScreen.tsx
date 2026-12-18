@@ -1,3 +1,4 @@
+import { buildWoundRoute, useRouteWoundContext, WoundSelectionPrompt } from "@/components/shared/WoundRoute";
 import { ClinicalDataStatus } from "@/components/shared/ClinicalDataStatus";
 import { useEffect, useMemo, useState } from "react";
 import { useNavigate } from "react-router-dom";
@@ -84,11 +85,10 @@ const METRIC_GETTERS: Record<
 
 export function ShowcaseScreen() {
   const hydrated = useTelemetryStore((s) => s.hydrated);
-  const selectedWoundId = useUiStore((s) => s.selectedWoundId);
-  const wound = useTelemetryStore((s) => s.wounds.find((w) => w.id === selectedWoundId));
+  const { wound } = useRouteWoundContext();
   const [activeTab, setActiveTab] = useState<StageTab>(1);
-  const hasPatient = useTelemetryStore((s) => s.patients.some((p) => p.id === wound?.patientId));
-  if (!hydrated || !wound || !hasPatient) return <ClinicalDataStatus />;
+  if (!hydrated) return <ClinicalDataStatus />;
+  if (!wound) return <WoundSelectionPrompt />;
   return (
     <WoundShowcase
       key={`${wound.patientId}:${wound.id}`}
@@ -109,7 +109,7 @@ function WoundShowcase({
   const navigate = useNavigate();
   const showcaseTheme = useUiStore((s) => s.showcaseTheme);
   const toggleShowcaseTheme = useUiStore((s) => s.toggleShowcaseTheme);
-  const setSelectedWoundId = useUiStore((s) => s.setSelectedWoundId);
+
 
   const patients = useTelemetryStore((s) => s.patients);
   const wounds = useTelemetryStore((s) => s.wounds);
@@ -118,7 +118,7 @@ function WoundShowcase({
   const readingsByWound = useTelemetryStore((s) => s.readingsByWound);
   const kineticsByWound = useTelemetryStore((s) => s.kineticsByWound);
   const alerts = useTelemetryStore((s) => s.alerts);
-  const hexLogs = useTelemetryStore((s) => s.hexLogs);
+  const hexLogs = useTelemetryStore((s) => s.hexLogs).filter((log) => log.woundId === wound.id);
   const autoStreamEnabled = useTelemetryStore((s) => s.autoStreamEnabled);
   const tickLiveTelemetry = useTelemetryStore((s) => s.tickLiveTelemetry);
 
@@ -442,7 +442,7 @@ function WoundShowcase({
         <div className="flex items-center gap-2">
           <select
             value={wound.id}
-            onChange={(e) => setSelectedWoundId(Number(e.target.value))}
+            onChange={(e) => navigate(buildWoundRoute("/showcase", Number(e.target.value)))}
             aria-label="选择展示创面"
             className="px-2.5 py-1 rounded-xl bg-subtle border border-hairline text-xs text-ink-primary focus:outline-none"
           >

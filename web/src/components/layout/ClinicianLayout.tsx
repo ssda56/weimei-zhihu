@@ -1,3 +1,4 @@
+import { buildWoundRoute, useRouteWoundContext } from "@/components/shared/WoundRoute";
 import { ClinicalDataStatus } from "@/components/shared/ClinicalDataStatus";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { NavLink, Outlet, useLocation, useNavigate } from "react-router-dom";
@@ -41,7 +42,8 @@ export function ClinicianLayout() {
   const autoStreamEnabled = useTelemetryStore((s) => s.autoStreamEnabled);
   const tickLiveTelemetry = useTelemetryStore((s) => s.tickLiveTelemetry);
 
-  const selectedWoundId = useUiStore((s) => s.selectedWoundId);
+  const { wound: currentWound, patient: currentPatient, overview } = useRouteWoundContext();
+  const selectedWoundId = currentWound?.id ?? 0;
   const setSelectedWoundId = useUiStore((s) => s.setSelectedWoundId);
   const sidebarCollapsed = useUiStore((s) => s.sidebarCollapsed);
   const toggleSidebar = useUiStore((s) => s.toggleSidebar);
@@ -76,9 +78,6 @@ export function ClinicianLayout() {
     [alerts],
   );
 
-  const currentWound = wounds.find((w) => w.id === selectedWoundId) ?? wounds[0];
-  const currentPatient = patients.find((p) => p.id === currentWound?.patientId);
-
   const switcherItems = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     return wounds
@@ -108,31 +107,31 @@ export function ClinicianLayout() {
     },
     {
       label: "创面详情",
-      to: `/clinician/wounds/${selectedWoundId}`,
+      to: buildWoundRoute("/clinician/wounds", selectedWoundId),
       icon: Stethoscope,
       matchPrefix: "/clinician/wounds",
     },
     {
       label: "AI 分析中心",
-      to: "/clinician/ai",
+      to: buildWoundRoute("/clinician/ai", selectedWoundId),
       icon: Sparkles,
       matchPrefix: "/clinician/ai",
     },
     {
       label: "智能贴片数字孪生",
-      to: "/digital-twin",
+      to: buildWoundRoute("/digital-twin", selectedWoundId),
       icon: Cpu,
       matchPrefix: "/digital-twin",
     },
     {
       label: "患者移动端预览",
-      to: "/patient/overview",
+      to: buildWoundRoute("/patient/overview", selectedWoundId),
       icon: Smartphone,
       matchPrefix: "/patient",
     },
     {
       label: "可视化大屏",
-      to: "/showcase",
+      to: buildWoundRoute("/showcase", selectedWoundId),
       icon: MonitorPlay,
       matchPrefix: "/showcase",
       highlight: true,
@@ -266,11 +265,11 @@ export function ClinicianLayout() {
               <Activity className="w-3.5 h-3.5 text-brand shrink-0" />
               <div className="text-xs">
                 <span className="font-semibold text-ink-primary">
-                  {currentPatient?.name ?? "患者"}
+                  {currentPatient?.name ?? "请选择患者 / 创面"}
                 </span>
                 <span className="text-ink-secondary mx-1.5">→</span>
                 <span className="text-ink-secondary">
-                  {currentWound?.woundCode} · {currentWound?.woundSite}
+                  {currentWound && `${currentWound.woundCode} · ${currentWound.woundSite}`}
                 </span>
               </div>
               <ChevronDown className="w-3.5 h-3.5 text-ink-secondary ml-1" />
@@ -296,11 +295,9 @@ export function ClinicianLayout() {
                         key={wound.id}
                         type="button"
                         onClick={() => {
-                          setSelectedWoundId(wound.id);
                           setSwitcherOpen(false);
-                          if (location.pathname.startsWith("/clinician/wounds")) {
-                            navigate(`/clinician/wounds/${wound.id}`);
-                          }
+                          if (overview) setSelectedWoundId(wound.id);
+                          else navigate(buildWoundRoute(location.pathname, wound.id, location.search));
                         }}
                         className={cn(
                           "w-full text-left px-2.5 py-2 rounded-xl text-xs transition-colors flex items-center justify-between gap-2",
@@ -339,7 +336,7 @@ export function ClinicianLayout() {
               />
               <span>{wsConnected ? "遥测在线" : "遥测已断开"}</span>
               <span className="text-hairline">|</span>
-              <SimulatorStreamSwitch />
+              <SimulatorStreamSwitch woundId={selectedWoundId} />
             </div>
 
             <button
