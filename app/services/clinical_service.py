@@ -1,0 +1,703 @@
+"""Clinical profile, wound measurement, care event, and ternary monitoring session services."""
+
+import json
+from datetime import timedelta
+
+from fastapi import HTTPException, status
+from sqlalchemy import desc, func, or_, select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.core.logging import get_logger
+from app.core.security import TokenPayload, UserRole
+from app.models import (
+    Alert,
+    CareEvent,
+    Device,
+    KineticsAssessment,
+    MonitoringSession,
+    Patch,
+    Patient,
+    SensorReading,
+    User,
+    Wound,
+    WoundMeasurement,
+)
+from app.models.base import now_mysql_naive
+from app.schemas.clinical import (
+    CareEventCreateRequest,
+    CareEventResponse,
+    DeviceResponse,
+    LatestKineticsSummary,
+    LatestReadingSummary,
+    MonitoringSessionCreateRequest,
+    MonitoringSessionResponse,
+    PatchResponse,
+    PatientCreateRequest,
+    PatientWithWoundsResponse,
+    WoundCreateRequest,
+    WoundMeasurementCreateRequest,
+    WoundMeasurementResponse,
+    WoundSummaryResponse,
+)
+
+logger = get_logger(__name__)
+
+# Expected minimum valid readings per 24h window for coverage ring calculation.
+EXPECTED_DAILY_READINGS = 24
+
+
+def _parse_json_dict(raw: str) -> dict[str, str]:
+    try:
+        parsed = json.loads(raw)
+        if isinstance(parsed, dict):
+            return {str(k): str(v) for k, v in parsed.items()}
+    except (ValueError, TypeError):
+        pass
+    return {}
+
+
+def _parse_json_list(raw: str) -> list[str]:
+    try:
+        parsed = json.loads(raw)
+        if isinstance(parsed, list):
+            return [str(item) for item in parsed]
+    except (ValueError, TypeError):
+        pass
+    return []
+
+
+async def _build_wound_summary(session: AsyncSession, wound: Wound) -> WoundSummaryResponse:
+    active_sess = await session.scalar(
+        select(MonitoringSession)
+        .where(MonitoringSession.wound_id == wound.id, MonitoringSession.status == "ACTIVE")
+        .order_by(desc(MonitoringSession.started_at))
+        .limit(1)
+    )
+
+    session_resp: MonitoringSessionResponse | None = None
+    latest_reading_resp: LatestReadingSummary | None = None
+    latest_kinetics_resp: LatestKineticsSummary | None = None
+    open_alert_count = 0
+    today_coverage = 0.0
+
+    if active_sess is not None:
+        device = await session.scalar(select(Device).where(Device.id == active_sess.device_id))
+        patch = await session.scalar(select(Patch).where(Patch.id == active_sess.patch_id))
+        session_resp = MonitoringSessionResponse(
+            id=active_sess.id,
+            wound_id=active_sess.wound_id,
+            device_id=active_sess.device_id,
+            patch_id=active_sess.patch_id,
+            device_uid=device.device_uid if device else "",
+            patch_sn=patch.patch_sn if patch else "",
+            status=active_sess.status,
+            started_at=active_sess.started_at,
+            ended_at=active_sess.ended_at,
+            end_reason=active_sess.end_reason,
+            cumulative_lacs_release_pct=round(active_sess.cumulative_lacs_release_pct, 2),
+        )
+
+        latest_valid = await session.scalar(
+            select(SensorReading)
+            .where(
+                SensorReading.session_id == active_sess.id,
+                SensorReading.quality_status != "INVALID",
+            )
+            .order_by(desc(SensorReading.recorded_at), desc(SensorReading.id))
+            .limit(1)
+        )
+        if latest_valid is not None:
+            latest_reading_resp = LatestReadingSummary(
+                id=latest_valid.id,
+                session_id=latest_valid.session_id,
+                seq_no=latest_valid.seq_no,
+                recorded_at=latest_valid.recorded_at,
+                ph_value=latest_valid.ph_value,
+                ros_umol=latest_valid.ros_umol,
+                glucose_mmol=latest_valid.glucose_mmol,
+                temp_c=latest_valid.temp_c,
+                humidity_pct=latest_valid.humidity_pct,
+                conductivity_ms=latest_valid.conductivity_ms,
+                data_source=latest_valid.data_source,
+                calibration_version=latest_valid.calibration_version,
+                quality_status=latest_valid.quality_status,
+                metric_quality=_parse_json_dict(latest_valid.metric_quality_json),
+                quality_flags=_parse_json_list(latest_valid.quality_flags_json),
+            )
+
+        latest_kin = await session.scalar(
+            select(KineticsAssessment)
+            .where(KineticsAssessment.session_id == active_sess.id)
+            .order_by(desc(KineticsAssessment.assessed_at), desc(KineticsAssessment.id))
+            .limit(1)
+        )
+        if latest_kin is not None:
+            latest_kinetics_resp = LatestKineticsSummary(
+                id=latest_kin.id,
+                reading_id=latest_kin.reading_id,
+                session_id=latest_kin.session_id,
+                model_version=latest_kin.model_version,
+                lacs_release_rate_pct=latest_kin.lacs_release_rate_pct,
+                zfms_pod_activity=latest_kin.zfms_pod_activity,
+                zfms_sod_activity=latest_kin.zfms_sod_activity,
+                wound_stage=latest_kin.wound_stage,
+                risk_score=latest_kin.risk_score,
+                assessed_at=latest_kin.assessed_at,
+            )
+
+        open_count = await session.scalar(
+            select(func.count(Alert.id)).where(
+                Alert.session_id == active_sess.id,
+                Alert.status.in_(("OPEN", "ACKNOWLEDGED")),
+            )
+        )
+        open_alert_count = int(open_count or 0)
+
+        since_24h = now_mysql_naive() - timedelta(hours=24)
+        valid_count_24h = await session.scalar(
+            select(func.count(SensorReading.id)).where(
+                SensorReading.session_id == active_sess.id,
+                SensorReading.quality_status == "VALID",
+                SensorReading.recorded_at >= since_24h,
+            )
+        )
+        today_coverage = min(
+            100.0,
+            round((int(valid_count_24h or 0) / EXPECTED_DAILY_READINGS) * 100.0, 1),
+        )
+
+    latest_meas = await session.scalar(
+        select(WoundMeasurement)
+        .where(WoundMeasurement.wound_id == wound.id)
+        .order_by(desc(WoundMeasurement.measured_at), desc(WoundMeasurement.id))
+        .limit(1)
+    )
+    latest_meas_resp: WoundMeasurementResponse | None = None
+    if latest_meas is not None:
+        recorder_name = ""
+        if latest_meas.recorded_by_user_id is not None:
+            recorder = await session.scalar(
+                select(User).where(User.id == latest_meas.recorded_by_user_id)
+            )
+            recorder_name = recorder.full_name if recorder else ""
+        latest_meas_resp = WoundMeasurementResponse(
+            id=latest_meas.id,
+            wound_id=latest_meas.wound_id,
+            measured_at=latest_meas.measured_at,
+            area_cm2=latest_meas.area_cm2,
+            depth_mm=latest_meas.depth_mm,
+            exudate_level=latest_meas.exudate_level,
+            granulation_pct=latest_meas.granulation_pct,
+            stage_label=latest_meas.stage_label,
+            data_source=latest_meas.data_source,
+            recorded_by_user_id=latest_meas.recorded_by_user_id,
+            recorded_by_name=recorder_name,
+            notes=latest_meas.notes,
+        )
+
+    return WoundSummaryResponse(
+        id=wound.id,
+        patient_id=wound.patient_id,
+        wound_code=wound.wound_code,
+        wound_type=wound.wound_type,
+        wound_site=wound.wound_site,
+        initial_area_cm2=wound.initial_area_cm2,
+        current_stage=wound.current_stage,
+        next_dressing_due_at=wound.next_dressing_due_at,
+        status=wound.status,
+        onset_date=wound.onset_date,
+        notes=wound.notes,
+        active_session=session_resp,
+        latest_valid_reading=latest_reading_resp,
+        latest_kinetics=latest_kinetics_resp,
+        latest_measurement=latest_meas_resp,
+        open_alert_count=open_alert_count,
+        today_valid_coverage_pct=today_coverage,
+    )
+
+
+async def list_patients_for_user(
+    session: AsyncSession,
+    current_user: TokenPayload,
+) -> list[PatientWithWoundsResponse]:
+    """List authorized patients (DOCTOR: all, PATIENT: self only) with wound summaries."""
+    stmt = select(Patient).order_by(Patient.id)
+    if current_user.role == UserRole.PATIENT:
+        if current_user.linked_patient_id is None:
+            return []
+        stmt = stmt.where(Patient.id == current_user.linked_patient_id)
+
+    patients = list((await session.scalars(stmt)).all())
+    results: list[PatientWithWoundsResponse] = []
+    for patient in patients:
+        wounds = list(
+            (
+                await session.scalars(
+                    select(Wound).where(Wound.patient_id == patient.id).order_by(Wound.id)
+                )
+            ).all()
+        )
+        wound_summaries = [await _build_wound_summary(session, w) for w in wounds]
+        results.append(
+            PatientWithWoundsResponse(
+                id=patient.id,
+                patient_code=patient.patient_code,
+                name=patient.name,
+                age=patient.age,
+                gender=patient.gender,
+                ward=patient.ward,
+                baseline_glucose=patient.baseline_glucose,
+                attending_doctor=patient.attending_doctor,
+                care_mode=patient.care_mode,
+                status=patient.status,
+                notes=patient.notes,
+                created_at=patient.created_at,
+                wounds=wound_summaries,
+            )
+        )
+    return results
+
+
+async def create_patient(
+    session: AsyncSession,
+    req: PatientCreateRequest,
+) -> PatientWithWoundsResponse:
+    """Create a new patient profile (DOCTOR only)."""
+    existing = await session.scalar(
+        select(Patient).where(Patient.patient_code == req.patient_code.strip())
+    )
+    if existing is not None:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"Patient code '{req.patient_code}' already exists",
+        )
+
+    patient = Patient(
+        patient_code=req.patient_code.strip(),
+        name=req.name.strip(),
+        age=req.age,
+        gender=req.gender.strip(),
+        ward=req.ward.strip(),
+        baseline_glucose=req.baseline_glucose,
+        attending_doctor=req.attending_doctor.strip(),
+        care_mode=req.care_mode,
+        status=req.status,
+        notes=req.notes,
+    )
+    session.add(patient)
+    await session.commit()
+    await session.refresh(patient)
+    logger.info("patient_created", patient_id=patient.id, patient_code=patient.patient_code)
+    return PatientWithWoundsResponse(
+        id=patient.id,
+        patient_code=patient.patient_code,
+        name=patient.name,
+        age=patient.age,
+        gender=patient.gender,
+        ward=patient.ward,
+        baseline_glucose=patient.baseline_glucose,
+        attending_doctor=patient.attending_doctor,
+        care_mode=patient.care_mode,
+        status=patient.status,
+        notes=patient.notes,
+        created_at=patient.created_at,
+        wounds=[],
+    )
+
+
+async def create_wound(
+    session: AsyncSession,
+    patient_id: int,
+    req: WoundCreateRequest,
+) -> WoundSummaryResponse:
+    """Add a new wound aggregate under a patient (DOCTOR only)."""
+    patient = await session.scalar(select(Patient).where(Patient.id == patient_id))
+    if patient is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Patient not found")
+
+    existing = await session.scalar(select(Wound).where(Wound.wound_code == req.wound_code.strip()))
+    if existing is not None:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"Wound code '{req.wound_code}' already exists",
+        )
+
+    wound = Wound(
+        patient_id=patient_id,
+        wound_code=req.wound_code.strip(),
+        wound_type=req.wound_type,
+        wound_site=req.wound_site.strip(),
+        initial_area_cm2=req.initial_area_cm2,
+        current_stage=req.current_stage,
+        next_dressing_due_at=req.next_dressing_due_at,
+        onset_date=req.onset_date or now_mysql_naive(),
+        notes=req.notes,
+    )
+    session.add(wound)
+    await session.commit()
+    await session.refresh(wound)
+    logger.info("wound_created", wound_id=wound.id, wound_code=wound.wound_code)
+    return await _build_wound_summary(session, wound)
+
+
+async def list_wound_measurements(
+    session: AsyncSession,
+    wound_id: int,
+) -> list[WoundMeasurementResponse]:
+    """List macroscopic follow-up measurements ordered chronologically."""
+    rows = list(
+        (
+            await session.scalars(
+                select(WoundMeasurement)
+                .where(WoundMeasurement.wound_id == wound_id)
+                .order_by(WoundMeasurement.measured_at.asc(), WoundMeasurement.id.asc())
+            )
+        ).all()
+    )
+    user_ids = {r.recorded_by_user_id for r in rows if r.recorded_by_user_id is not None}
+    user_map: dict[int, str] = {}
+    if user_ids:
+        users = list((await session.scalars(select(User).where(User.id.in_(user_ids)))).all())
+        user_map = {u.id: u.full_name for u in users}
+
+    return [
+        WoundMeasurementResponse(
+            id=row.id,
+            wound_id=row.wound_id,
+            measured_at=row.measured_at,
+            area_cm2=row.area_cm2,
+            depth_mm=row.depth_mm,
+            exudate_level=row.exudate_level,
+            granulation_pct=row.granulation_pct,
+            stage_label=row.stage_label,
+            data_source=row.data_source,
+            recorded_by_user_id=row.recorded_by_user_id,
+            recorded_by_name=user_map.get(row.recorded_by_user_id or -1, ""),
+            notes=row.notes,
+        )
+        for row in rows
+    ]
+
+
+async def create_wound_measurement(
+    session: AsyncSession,
+    wound: Wound,
+    current_user: TokenPayload,
+    req: WoundMeasurementCreateRequest,
+) -> WoundMeasurementResponse:
+    """Record a clinician wound measurement and update current wound stage."""
+    measurement = WoundMeasurement(
+        wound_id=wound.id,
+        measured_at=req.measured_at or now_mysql_naive(),
+        area_cm2=req.area_cm2,
+        depth_mm=req.depth_mm,
+        exudate_level=req.exudate_level,
+        granulation_pct=req.granulation_pct,
+        stage_label=req.stage_label,
+        data_source=req.data_source,
+        recorded_by_user_id=current_user.user_id,
+        notes=req.notes,
+    )
+    wound.current_stage = req.stage_label
+    session.add(measurement)
+    await session.commit()
+    await session.refresh(measurement)
+    logger.info(
+        "wound_measurement_recorded",
+        wound_id=wound.id,
+        measurement_id=measurement.id,
+        area_cm2=measurement.area_cm2,
+        data_source=measurement.data_source,
+    )
+    return WoundMeasurementResponse(
+        id=measurement.id,
+        wound_id=measurement.wound_id,
+        measured_at=measurement.measured_at,
+        area_cm2=measurement.area_cm2,
+        depth_mm=measurement.depth_mm,
+        exudate_level=measurement.exudate_level,
+        granulation_pct=measurement.granulation_pct,
+        stage_label=measurement.stage_label,
+        data_source=measurement.data_source,
+        recorded_by_user_id=measurement.recorded_by_user_id,
+        recorded_by_name=current_user.full_name,
+        notes=measurement.notes,
+    )
+
+
+async def list_care_events(
+    session: AsyncSession,
+    wound_id: int,
+) -> list[CareEventResponse]:
+    """List clinical nursing events and patient-reported symptoms for a wound."""
+    rows = list(
+        (
+            await session.scalars(
+                select(CareEvent)
+                .where(CareEvent.wound_id == wound_id)
+                .order_by(desc(CareEvent.occurred_at), desc(CareEvent.id))
+            )
+        ).all()
+    )
+    user_ids = {r.operator_user_id for r in rows if r.operator_user_id is not None}
+    user_map: dict[int, User] = {}
+    if user_ids:
+        users = list((await session.scalars(select(User).where(User.id.in_(user_ids)))).all())
+        user_map = {u.id: u for u in users}
+
+    results: list[CareEventResponse] = []
+    for row in rows:
+        op = user_map.get(row.operator_user_id or -1)
+        results.append(
+            CareEventResponse(
+                id=row.id,
+                wound_id=row.wound_id,
+                session_id=row.session_id,
+                operator_user_id=row.operator_user_id,
+                operator_name=op.full_name if op else "系统",
+                operator_role=op.role if op else "DOCTOR",
+                event_type=row.event_type,
+                title=row.title,
+                detail=row.detail,
+                occurred_at=row.occurred_at,
+            )
+        )
+    return results
+
+
+async def create_care_event(
+    session: AsyncSession,
+    wound: Wound,
+    current_user: TokenPayload,
+    req: CareEventCreateRequest,
+) -> CareEventResponse:
+    """Create a care event; PATIENT role is strictly restricted to PATIENT_SYMPTOM."""
+    if current_user.role == UserRole.PATIENT and req.event_type != "PATIENT_SYMPTOM":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Patients may only submit PATIENT_SYMPTOM care events",
+        )
+
+    session_id = req.session_id
+    if session_id is None:
+        active_sess = await session.scalar(
+            select(MonitoringSession)
+            .where(MonitoringSession.wound_id == wound.id, MonitoringSession.status == "ACTIVE")
+            .limit(1)
+        )
+        session_id = active_sess.id if active_sess is not None else None
+
+    event = CareEvent(
+        wound_id=wound.id,
+        session_id=session_id,
+        operator_user_id=current_user.user_id,
+        event_type=req.event_type,
+        title=req.title.strip(),
+        detail=req.detail,
+        occurred_at=req.occurred_at or now_mysql_naive(),
+    )
+    session.add(event)
+    await session.commit()
+    await session.refresh(event)
+    logger.info(
+        "care_event_created",
+        wound_id=wound.id,
+        event_id=event.id,
+        event_type=event.event_type,
+        role=current_user.role.value,
+    )
+    return CareEventResponse(
+        id=event.id,
+        wound_id=event.wound_id,
+        session_id=event.session_id,
+        operator_user_id=event.operator_user_id,
+        operator_name=current_user.full_name,
+        operator_role=current_user.role.value,
+        event_type=event.event_type,
+        title=event.title,
+        detail=event.detail,
+        occurred_at=event.occurred_at,
+    )
+
+
+async def list_devices(session: AsyncSession) -> list[DeviceResponse]:
+    """Return all ESP32-S3 mainboards with their active session binding."""
+    devices = list((await session.scalars(select(Device).order_by(Device.id))).all())
+    active_sessions = list(
+        (
+            await session.scalars(
+                select(MonitoringSession).where(MonitoringSession.status == "ACTIVE")
+            )
+        ).all()
+    )
+    by_device = {s.device_id: s for s in active_sessions}
+
+    return [
+        DeviceResponse(
+            id=d.id,
+            device_uid=d.device_uid,
+            firmware_version=d.firmware_version,
+            comm_mode=d.comm_mode,
+            battery_pct=d.battery_pct,
+            battery_mv=d.battery_mv,
+            charging_state=d.charging_state,
+            mux_channel_health=_parse_json_dict(d.mux_channel_health_json),
+            sleep_duty_cycle=d.sleep_duty_cycle,
+            parylene_status=d.parylene_status,
+            last_seen_at=d.last_seen_at,
+            is_online=d.is_online,
+            active_session_id=by_device[d.id].id if d.id in by_device else None,
+            active_wound_id=by_device[d.id].wound_id if d.id in by_device else None,
+        )
+        for d in devices
+    ]
+
+
+async def list_patches(
+    session: AsyncSession,
+    status_filter: str | None = None,
+) -> list[PatchResponse]:
+    """Return disposable smart patch inventory with optional status filter."""
+    stmt = select(Patch).order_by(Patch.id)
+    if status_filter:
+        stmt = stmt.where(Patch.status == status_filter.upper())
+    patches = list((await session.scalars(stmt)).all())
+    return [
+        PatchResponse(
+            id=p.id,
+            patch_sn=p.patch_sn,
+            batch_no=p.batch_no,
+            patch_model=p.patch_model,
+            lacs_grafting_pct=p.lacs_grafting_pct,
+            zfms_loading_ug_ml=p.zfms_loading_ug_ml,
+            shelf_life_hours=p.shelf_life_hours,
+            status=p.status,
+            manufactured_at=p.manufactured_at,
+            expires_at=p.expires_at,
+        )
+        for p in patches
+    ]
+
+
+async def create_monitoring_session(
+    session: AsyncSession,
+    current_user: TokenPayload,
+    req: MonitoringSessionCreateRequest,
+) -> MonitoringSessionResponse:
+    """Atomically enforce Single Active Session invariant for both DEVICE and WOUND.
+
+    When replacing an active session/patch:
+    1. Closes any existing ACTIVE sessions on the target wound or target device.
+    2. Marks all replaced patches as `REPLACED`.
+    3. Marks the new patch as `IN_USE`.
+    4. Opens the new ACTIVE `t_monitoring_session`.
+    5. Inserts a `t_care_event(event_type='PATCH_CHANGE')` in the same transaction.
+    """
+    wound = await session.scalar(select(Wound).where(Wound.id == req.wound_id))
+    if wound is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Wound not found")
+
+    device = await session.scalar(select(Device).where(Device.id == req.device_id))
+    if device is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Device not found")
+
+    new_patch = await session.scalar(select(Patch).where(Patch.id == req.patch_id))
+    if new_patch is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Patch not found")
+
+    if new_patch.status != "UNUSED":
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"Patch '{new_patch.patch_sn}' is not available (status={new_patch.status})",
+        )
+
+    now = now_mysql_naive()
+    existing_active = list(
+        (
+            await session.scalars(
+                select(MonitoringSession).where(
+                    MonitoringSession.status == "ACTIVE",
+                    or_(
+                        MonitoringSession.wound_id == wound.id,
+                        MonitoringSession.device_id == device.id,
+                    ),
+                )
+            )
+        ).all()
+    )
+
+    closed_ids: list[int] = []
+    replaced_patch_sns: list[str] = []
+    for old_sess in existing_active:
+        old_sess.status = "CLOSED"
+        old_sess.ended_at = now
+        if old_sess.wound_id == wound.id:
+            old_sess.end_reason = req.end_reason
+        else:
+            old_sess.end_reason = "DEVICE_SWAP"
+        closed_ids.append(old_sess.id)
+
+        old_patch = await session.scalar(select(Patch).where(Patch.id == old_sess.patch_id))
+        if old_patch is not None and old_patch.id != new_patch.id:
+            old_patch.status = "REPLACED"
+            replaced_patch_sns.append(old_patch.patch_sn)
+
+    new_patch.status = "IN_USE"
+    new_session = MonitoringSession(
+        wound_id=wound.id,
+        device_id=device.id,
+        patch_id=new_patch.id,
+        status="ACTIVE",
+        started_at=now,
+        ended_at=None,
+        end_reason=None,
+        cumulative_lacs_release_pct=0.0,
+    )
+    session.add(new_session)
+    await session.flush()
+
+    detail_parts = [
+        f"主控板 {device.device_uid} 绑定新贴片 {new_patch.patch_sn} (批次 {new_patch.batch_no})"
+    ]
+    if replaced_patch_sns:
+        detail_parts.append(f"，替换旧贴片 {', '.join(replaced_patch_sns)}")
+    if req.detail.strip():
+        detail_parts.append(f"；备注：{req.detail.strip()}")
+
+    patch_event = CareEvent(
+        wound_id=wound.id,
+        session_id=new_session.id,
+        operator_user_id=current_user.user_id,
+        event_type="PATCH_CHANGE",
+        title=f"更换智能贴片 ({new_patch.patch_sn})",
+        detail="".join(detail_parts),
+        occurred_at=now,
+    )
+    session.add(patch_event)
+    await session.commit()
+    await session.refresh(new_session)
+    await session.refresh(patch_event)
+
+    logger.info(
+        "monitoring_session_started",
+        session_id=new_session.id,
+        wound_id=wound.id,
+        device_uid=device.device_uid,
+        patch_sn=new_patch.patch_sn,
+        closed_sessions=closed_ids,
+    )
+    return MonitoringSessionResponse(
+        id=new_session.id,
+        wound_id=new_session.wound_id,
+        device_id=new_session.device_id,
+        patch_id=new_session.patch_id,
+        device_uid=device.device_uid,
+        patch_sn=new_patch.patch_sn,
+        status=new_session.status,
+        started_at=new_session.started_at,
+        ended_at=new_session.ended_at,
+        end_reason=new_session.end_reason,
+        cumulative_lacs_release_pct=new_session.cumulative_lacs_release_pct,
+        closed_session_ids=closed_ids,
+        patch_change_event_id=patch_event.id,
+    )
