@@ -140,7 +140,7 @@ class SimulatorAdapter:
         last_seq = await session.scalar(
             select(SensorReading.seq_no)
             .where(SensorReading.session_id == session_id)
-            .order_by(desc(SensorReading.seq_no))
+            .order_by(desc(SensorReading.seq_epoch), desc(SensorReading.id))
             .limit(1)
         )
         return (int(last_seq) + 1) & 0xFFFF if last_seq is not None else 1

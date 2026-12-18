@@ -1,4 +1,4 @@
-"""Session ownership verification and idempotent (session_id, seq_no) deduplication validator."""
+"""Session ownership, capture windows and generation-aware telemetry deduplication."""
 
 from dataclasses import dataclass
 from datetime import datetime, timedelta
@@ -9,8 +9,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.logging import get_logger
 from app.models import Device, MonitoringSession, SensorReading, Wound
-from app.models.base import now_mysql_naive
-from app.schemas.telemetry import normalize_to_naive_utc
+from app.models.base import now_mysql_naive, to_mysql_naive
 from app.services.telemetry.schemas import ParsedFrame
 
 logger = get_logger(__name__)
@@ -49,7 +48,7 @@ async def validate_and_deduplicate(
     *,
     received_at: datetime | None = None,
 ) -> ValidationResult:
-    """Verify session ownership (live or backfill) and deduplicate `(session_id, seq_no)`."""
+    """Verify live or backfill session ownership and check for replays."""
     device = await session.scalar(select(Device).where(Device.device_uid == frame.device_uid))
     if device is None:
         raise HTTPException(
@@ -57,9 +56,17 @@ async def validate_and_deduplicate(
             detail=f"Device '{frame.device_uid}' not registered",
         )
 
-    effective_received_at = normalize_to_naive_utc(received_at) or now_mysql_naive()
-    captured_at = normalize_to_naive_utc(frame.captured_at)
+    server_now = now_mysql_naive()
+    effective_received_at = to_mysql_naive(received_at) or server_now
+    captured_at = to_mysql_naive(frame.captured_at)
     skew = timedelta(seconds=CLOCK_SKEW_SECONDS)
+
+    if effective_received_at > server_now + skew:
+        raise HTTPException(status_code=409, detail="received_at 接收时间超前服务器时间超过 5 秒")
+    if captured_at is not None and captured_at > min(server_now, effective_received_at) + skew:
+        raise HTTPException(
+            status_code=409, detail="captured_at 采集时间超前服务器或接收时间超过 5 秒"
+        )
 
     monitoring_session: MonitoringSession | None = None
     is_historical_backfill = False
@@ -175,27 +182,75 @@ async def validate_and_deduplicate(
             detail="Monitoring session references missing wound",
         )
 
-    existing = await session.scalar(
-        select(SensorReading).where(
-            SensorReading.session_id == monitoring_session.id,
-            SensorReading.seq_no == frame.seq_no,
-        )
+    _, existing = await resolve_epoch_and_duplicate(
+        session, monitoring_session.id, frame, captured_at or effective_received_at
     )
-    if existing is not None:
-        return ValidationResult(
-            device=device,
-            monitoring_session=monitoring_session,
-            wound=wound,
-            is_duplicate=True,
-            existing_reading=existing,
-            is_historical_backfill=is_historical_backfill,
-        )
-
     return ValidationResult(
         device=device,
         monitoring_session=monitoring_session,
         wound=wound,
-        is_duplicate=False,
-        existing_reading=None,
+        is_duplicate=existing is not None,
+        existing_reading=existing,
         is_historical_backfill=is_historical_backfill,
     )
+
+
+async def resolve_epoch_and_duplicate(
+    session: AsyncSession,
+    monitoring_session_id: int,
+    frame: ParsedFrame,
+    effective_recorded_at: datetime,
+) -> tuple[int, SensorReading | None]:
+    """Resolve the generation without modifying state. Repeat under the session locks."""
+    readings = select(SensorReading).where(SensorReading.session_id == monitoring_session_id)
+    same_seq = readings.where(SensorReading.seq_no == frame.seq_no)
+    if frame.boot_epoch is not None:
+        existing = await session.scalar(same_seq.where(SensorReading.seq_epoch == frame.boot_epoch))
+        return frame.boot_epoch, existing
+
+    latest = await session.scalar(
+        readings.order_by(
+            SensorReading.seq_epoch.desc(),
+            SensorReading.recorded_at.desc(),
+            SensorReading.id.desc(),
+        ).limit(1)
+    )
+    if latest is None:
+        return 0, None
+
+    epoch = latest.seq_epoch
+    existing = None
+    # At most one candidate per generation. Prefer exact capture times over near replays.
+    replay = None
+    for row in await session.scalars(same_seq.order_by(SensorReading.seq_epoch.desc())):
+        if row.recorded_at == effective_recorded_at:
+            return row.seq_epoch, row
+        if (
+            replay is None
+            and row.raw_hex_frame == frame.raw_hex_frame
+            and abs((row.recorded_at - effective_recorded_at).total_seconds()) <= 60
+        ):
+            replay = row
+        if row.seq_epoch == epoch:
+            existing = row
+    if replay is not None:
+        return replay.seq_epoch, replay
+
+    wrap = latest.seq_no >= 65000 and frame.seq_no <= 500
+    in_order = effective_recorded_at >= latest.recorded_at
+    if existing is None:
+        advance = wrap and in_order
+    else:
+        elapsed = (effective_recorded_at - existing.recorded_at).total_seconds()
+        restart = (
+            frame.seq_no <= 100
+            and latest.seq_no > frame.seq_no + 100
+            and in_order
+            and (frame.raw_hex_frame != existing.raw_hex_frame or elapsed >= 10)
+        )
+        advance = elapsed > 0 and (wrap or restart)
+    if not advance:
+        return epoch, existing
+    if epoch == 2147483647:
+        raise HTTPException(status_code=409, detail="序列号代次已达上限，请开启新监测会话")
+    return epoch + 1, None

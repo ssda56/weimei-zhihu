@@ -20,6 +20,7 @@ async def ingest_http_telemetry(
         payload_format=req.payload_format,
         raw_hex=req.raw_hex,
         raw_json=req.raw_json,
+        boot_epoch=req.boot_epoch,
         session_id=req.session_id,
         captured_at=req.captured_at,
         received_at=req.received_at or now_mysql_naive(),

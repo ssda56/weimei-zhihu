@@ -110,6 +110,7 @@ def test_p0_05_sampling_frequency_invariance_and_edge_cases() -> None:
     ) == integrate_cumulative_lacs_release(list(reversed(mixed)), session_started_at=t0)
 
 
+@pytest.mark.usefixtures("elapsed_telemetry_shift")
 async def test_p0_05_pipeline_invalid_dedup_session_isolation_and_seed_consistency(
     test_settings: Settings,
     db_manager: DatabaseManager,
@@ -266,6 +267,7 @@ async def test_p0_05_pipeline_invalid_dedup_session_isolation_and_seed_consisten
             assert ms_after_inv.cumulative_lacs_release_pct == cum_after_1h
 
 
+@pytest.mark.usefixtures("elapsed_telemetry_shift")
 async def test_p1_04_same_session_out_of_order_backfill_isolation(
     test_settings: Settings,
     db_manager: DatabaseManager,
@@ -507,6 +509,7 @@ async def test_p1_04_same_session_out_of_order_backfill_isolation(
         assert r_0800_dup.json()["deduplicated"] is True
 
 
+@pytest.mark.usefixtures("elapsed_telemetry_shift")
 async def test_p1_04_wound_stage_precedence_and_in_order_live_flow(
     test_settings: Settings,
     db_manager: DatabaseManager,

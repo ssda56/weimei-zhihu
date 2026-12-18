@@ -38,3 +38,17 @@ def test_settings() -> Settings:
 def db_manager(test_settings: Settings, sqlite_engine: AsyncEngine) -> DatabaseManager:
     """DatabaseManager backed by the in-memory SQLite engine."""
     return DatabaseManager(settings=test_settings, engine=sqlite_engine)
+
+
+@pytest.fixture
+def elapsed_telemetry_shift(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Observe synthetic multi-hour acquisition sequences after the last simulated capture."""
+    from datetime import timedelta
+
+    from app.models.base import now_mysql_naive
+    from app.services.telemetry import validator
+    from app.services.telemetry.consumers import analytics
+
+    end = now_mysql_naive() + timedelta(hours=7)
+    monkeypatch.setattr(validator, "now_mysql_naive", lambda: end)
+    monkeypatch.setattr(analytics, "now_mysql_naive", lambda: end)

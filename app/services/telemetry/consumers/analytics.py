@@ -14,6 +14,7 @@ from app.models import (
     Wound,
     WoundMeasurement,
 )
+from app.models.base import now_mysql_naive
 from app.services.data_provenance import (
     REAL_MEASUREMENT_SOURCE,
     REAL_TELEMETRY_SOURCES,
@@ -73,6 +74,7 @@ async def resolve_wound_current_stage(
     - Newer timestamp wins; when `latest_measurement.measured_at >= latest_kinetics.assessed_at`,
       clinician macroscopic measurement (`stage_label`) takes precedence over model inference.
     """
+    now = now_mysql_naive()
     active_session_id = await session.scalar(
         select(MonitoringSession.id)
         .where(
@@ -89,6 +91,7 @@ async def resolve_wound_current_stage(
             select(SensorReading.id)
             .where(
                 SensorReading.session_id == active_session_id,
+                SensorReading.recorded_at <= now,
                 SensorReading.data_source.in_(REAL_TELEMETRY_SOURCES),
             )
             .limit(1)
@@ -98,7 +101,11 @@ async def resolve_wound_current_stage(
         kin_stmt = (
             select(KineticsAssessment)
             .join(SensorReading, KineticsAssessment.reading_id == SensorReading.id)
-            .where(KineticsAssessment.session_id == active_session_id)
+            .where(
+                KineticsAssessment.session_id == active_session_id,
+                KineticsAssessment.assessed_at <= now,
+                SensorReading.recorded_at <= now,
+            )
         )
         if session_has_real_telemetry:
             kin_stmt = kin_stmt.where(SensorReading.data_source.in_(REAL_TELEMETRY_SOURCES))
@@ -112,6 +119,7 @@ async def resolve_wound_current_stage(
         select(WoundMeasurement)
         .where(
             WoundMeasurement.wound_id == wound.id,
+            WoundMeasurement.measured_at <= now,
             WoundMeasurement.data_source == REAL_MEASUREMENT_SOURCE,
         )
         .order_by(WoundMeasurement.measured_at.desc(), WoundMeasurement.id.desc())
@@ -120,7 +128,7 @@ async def resolve_wound_current_stage(
     if latest_measurement is None and not session_has_real_telemetry:
         latest_measurement = await session.scalar(
             select(WoundMeasurement)
-            .where(WoundMeasurement.wound_id == wound.id)
+            .where(WoundMeasurement.wound_id == wound.id, WoundMeasurement.measured_at <= now)
             .order_by(WoundMeasurement.measured_at.desc(), WoundMeasurement.id.desc())
             .limit(1)
         )

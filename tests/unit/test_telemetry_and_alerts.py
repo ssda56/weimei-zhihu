@@ -24,6 +24,7 @@ from app.models import (
     SensorReading,
     Wound,
 )
+from app.models.base import MYSQL_TZ
 from app.schemas.common import DataSource, QualityStatus
 from app.services.seed_service import seed_demo_data_if_empty
 from app.services.telemetry import pipeline as pipeline_module
@@ -573,9 +574,7 @@ async def test_offline_backfill_attribution_isolation_and_compat(
                 select(MonitoringSession).where(MonitoringSession.id == s2_id)
             )
             wound_before = await session.scalar(select(Wound).where(Wound.id == wound["id"]))
-            dev_before = await session.scalar(
-                select(Device).where(Device.device_uid == device_uid)
-            )
+            dev_before = await session.scalar(select(Device).where(Device.device_uid == device_uid))
             assert s2_before is not None and wound_before is not None and dev_before is not None
             s2_cum_before = s2_before.cumulative_lacs_release_pct
             wound_stage_before = wound_before.current_stage
@@ -620,7 +619,7 @@ async def test_offline_backfill_attribution_isolation_and_compat(
 
         # 5. Scenario 1b (BLE relay backfill with captured_at inside S1, aware UTC timestamp):
         backfill_ts_ble_naive = s1_ended_at - timedelta(minutes=20)
-        backfill_ts_ble_aware_utc = backfill_ts_ble_naive.replace(tzinfo=UTC)
+        backfill_ts_ble_aware_utc = backfill_ts_ble_naive.replace(tzinfo=MYSQL_TZ).astimezone(UTC)
         s1_backfill_ble_hex = encode_hex20_frame(
             seq_no=2003,
             raw_ph_ocp_mv=raw_ph_inf,
@@ -652,9 +651,7 @@ async def test_offline_backfill_attribution_isolation_and_compat(
                 select(MonitoringSession).where(MonitoringSession.id == s2_id)
             )
             wound_after = await session.scalar(select(Wound).where(Wound.id == wound["id"]))
-            dev_after = await session.scalar(
-                select(Device).where(Device.device_uid == device_uid)
-            )
+            dev_after = await session.scalar(select(Device).where(Device.device_uid == device_uid))
             assert s2_after is not None and wound_after is not None and dev_after is not None
             assert s2_after.cumulative_lacs_release_pct == s2_cum_before
             assert wound_after.current_stage == wound_stage_before
