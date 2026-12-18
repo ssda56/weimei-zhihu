@@ -439,7 +439,7 @@ class AiReport(Base):
         AutoBigInt, ForeignKey("t_monitoring_session.id", ondelete="SET NULL"), nullable=True
     )
     wound_stage: Mapped[str] = mapped_column(String(24), nullable=False)
-    infection_risk_score: Mapped[int] = mapped_column(Integer, nullable=False)
+    infection_risk_score: Mapped[int | None] = mapped_column(Integer, nullable=True)
     predicted_healing_days: Mapped[float | None] = mapped_column(Float, nullable=True)
     lacs_release_advice: Mapped[str] = mapped_column(String(255), nullable=False)
     verification_status: Mapped[str] = mapped_column(String(32), nullable=False, default="passed")

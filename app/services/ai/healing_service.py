@@ -53,6 +53,7 @@ class HealingAssessmentResult(BaseModel):
     latest_zfms_pod_activity: float | None = None
     latest_zfms_sod_activity: float | None = None
     latest_risk_score: int | None = None
+    latest_kinetics_assessed_at: datetime | None = None
     lacs_release_advice: str = ""
     context_mode: str = "EMPTY"
     measurement_source_breakdown: dict[str, int] = Field(default_factory=dict)
@@ -277,6 +278,7 @@ async def analyze_wound_healing(
         latest_zfms_pod_activity=latest_kin.zfms_pod_activity if latest_kin else None,
         latest_zfms_sod_activity=latest_kin.zfms_sod_activity if latest_kin else None,
         latest_risk_score=latest_kin.risk_score if latest_kin else None,
+        latest_kinetics_assessed_at=latest_kin.assessed_at if latest_kin else None,
         lacs_release_advice=release_advice,
         context_mode=context_mode,
         measurement_source_breakdown=measurement_source_breakdown,

@@ -1164,6 +1164,27 @@ function WoundDetail({ wound }: { wound: WoundRecord }) {
                       <span className="px-2 py-0.5 rounded-full text-[11px] font-semibold bg-surface border border-hairline text-ink-primary">
                         {vMeta.label}
                       </span>
+                      {rep.infectionRiskScore !== null ? (
+                        <span
+                          className={cn(
+                            "px-2 py-0.5 rounded-full text-[11px] font-semibold tabular-nums border",
+                            rep.infectionRiskScore >= 68
+                              ? "bg-red-50 text-red-700 border-red-200"
+                              : rep.infectionRiskScore >= 40
+                                ? "bg-amber-50 text-amber-700 border-amber-200"
+                                : "bg-emerald-50 text-emerald-700 border-emerald-200",
+                          )}
+                        >
+                          风险评分 {rep.infectionRiskScore} 分
+                        </span>
+                      ) : (
+                        <span
+                          title={rep.riskScoreUnavailableReason ?? "暂无有效动力学评估"}
+                          className="px-2 py-0.5 rounded-full text-[11px] font-semibold bg-slate-100 text-slate-600 border border-slate-200"
+                        >
+                          暂无风险评估（数据不足）
+                        </span>
+                      )}
                       <span className="text-[11px] text-ink-secondary font-mono">
                         {rep.modelUsed}
                       </span>
