@@ -74,6 +74,7 @@ def _parse_json_list(raw: str) -> list[str]:
 
 
 async def _build_wound_summary(session: AsyncSession, wound: Wound) -> WoundSummaryResponse:
+    now = now_mysql_naive()
     active_sess = await session.scalar(
         select(MonitoringSession)
         .where(MonitoringSession.wound_id == wound.id, MonitoringSession.status == "ACTIVE")
@@ -108,7 +109,9 @@ async def _build_wound_summary(session: AsyncSession, wound: Wound) -> WoundSumm
             (
                 await session.scalars(
                     select(SensorReading.data_source)
-                    .where(SensorReading.session_id == active_sess.id)
+                    .where(
+                        SensorReading.session_id == active_sess.id, SensorReading.recorded_at <= now
+                    )
                     .distinct()
                 )
             ).all()
@@ -119,6 +122,7 @@ async def _build_wound_summary(session: AsyncSession, wound: Wound) -> WoundSumm
         latest_valid_stmt = select(SensorReading).where(
             SensorReading.session_id == active_sess.id,
             SensorReading.quality_status != "INVALID",
+            SensorReading.recorded_at <= now,
         )
         if enforce_real:
             latest_valid_stmt = latest_valid_stmt.where(
@@ -148,13 +152,17 @@ async def _build_wound_summary(session: AsyncSession, wound: Wound) -> WoundSumm
                 quality_flags=_parse_json_list(latest_valid.quality_flags_json),
             )
 
-        latest_kin_stmt = select(KineticsAssessment).where(
-            KineticsAssessment.session_id == active_sess.id
+        latest_kin_stmt = (
+            select(KineticsAssessment)
+            .join(SensorReading, KineticsAssessment.reading_id == SensorReading.id)
+            .where(
+                KineticsAssessment.session_id == active_sess.id,
+                KineticsAssessment.assessed_at <= now,
+                SensorReading.recorded_at <= now,
+            )
         )
         if enforce_real:
-            latest_kin_stmt = latest_kin_stmt.join(
-                SensorReading, KineticsAssessment.reading_id == SensorReading.id
-            ).where(SensorReading.data_source.in_(allowed_sources))
+            latest_kin_stmt = latest_kin_stmt.where(SensorReading.data_source.in_(allowed_sources))
         latest_kin = await session.scalar(
             latest_kin_stmt.order_by(
                 desc(KineticsAssessment.assessed_at), desc(KineticsAssessment.id)
@@ -190,11 +198,11 @@ async def _build_wound_summary(session: AsyncSession, wound: Wound) -> WoundSumm
         open_count = await session.scalar(open_alert_stmt)
         open_alert_count = int(open_count or 0)
 
-        since_24h = now_mysql_naive() - timedelta(hours=24)
+        since_24h = now - timedelta(hours=24)
         valid_24h_stmt = select(func.count(SensorReading.id)).where(
             SensorReading.session_id == active_sess.id,
             SensorReading.quality_status == "VALID",
-            SensorReading.recorded_at >= since_24h,
+            SensorReading.recorded_at.between(since_24h, now),
         )
         if enforce_real:
             valid_24h_stmt = valid_24h_stmt.where(SensorReading.data_source.in_(allowed_sources))
@@ -208,6 +216,7 @@ async def _build_wound_summary(session: AsyncSession, wound: Wound) -> WoundSumm
         select(WoundMeasurement)
         .where(
             WoundMeasurement.wound_id == wound.id,
+            WoundMeasurement.measured_at <= now,
             WoundMeasurement.data_source == REAL_MEASUREMENT_SOURCE,
         )
         .order_by(desc(WoundMeasurement.measured_at), desc(WoundMeasurement.id))
@@ -216,7 +225,7 @@ async def _build_wound_summary(session: AsyncSession, wound: Wound) -> WoundSumm
     if latest_meas is None:
         latest_meas = await session.scalar(
             select(WoundMeasurement)
-            .where(WoundMeasurement.wound_id == wound.id)
+            .where(WoundMeasurement.wound_id == wound.id, WoundMeasurement.measured_at <= now)
             .order_by(desc(WoundMeasurement.measured_at), desc(WoundMeasurement.id))
             .limit(1)
         )
@@ -377,8 +386,8 @@ async def create_wound(
         wound_site=req.wound_site.strip(),
         initial_area_cm2=req.initial_area_cm2,
         current_stage=req.current_stage,
-        next_dressing_due_at=req.next_dressing_due_at,
-        onset_date=req.onset_date or now_mysql_naive(),
+        next_dressing_due_at=to_mysql_naive(req.next_dressing_due_at),
+        onset_date=to_mysql_naive(req.onset_date) or now_mysql_naive(),
         notes=req.notes,
     )
     session.add(wound)
@@ -572,7 +581,7 @@ async def create_care_event(
         event_type=req.event_type,
         title=req.title.strip(),
         detail=req.detail,
-        occurred_at=req.occurred_at or now_mysql_naive(),
+        occurred_at=to_mysql_naive(req.occurred_at) or now_mysql_naive(),
     )
     session.add(event)
     await session.commit()

@@ -145,7 +145,7 @@ async def analyze_wound_trends(
                 select(SensorReading)
                 .where(
                     SensorReading.session_id.in_(session_ids),
-                    SensorReading.recorded_at >= cutoff,
+                    SensorReading.recorded_at.between(cutoff, now),
                 )
                 .order_by(SensorReading.recorded_at.asc(), SensorReading.id.asc())
             )
@@ -181,7 +181,7 @@ async def analyze_wound_trends(
     )
     suspect_cnt = sum(1 for r in usable if r.quality_status == "SUSPECT")
     recent_24h_valid = sum(
-        1 for r in usable if r.quality_status == "VALID" and r.recorded_at >= cutoff_24h
+        1 for r in usable if r.quality_status == "VALID" and cutoff_24h <= r.recorded_at <= now
     )
 
     span_hours = (
@@ -229,7 +229,7 @@ async def analyze_wound_trends(
                 select(CareEvent)
                 .where(
                     CareEvent.wound_id == wound_id,
-                    CareEvent.occurred_at >= cutoff,
+                    CareEvent.occurred_at.between(cutoff, now),
                 )
                 .order_by(CareEvent.occurred_at.asc())
             )

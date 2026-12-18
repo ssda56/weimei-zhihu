@@ -141,6 +141,7 @@ async def _open_fresh_session(
         return resp.id, wound.id, device.device_uid, device.id, resp.started_at
 
 
+@pytest.mark.usefixtures("elapsed_telemetry_shift")
 async def test_p1_03_concurrent_distinct_seq_no_zero_lost_lacs_increment(
     test_settings: Settings,
     db_manager: DatabaseManager,
@@ -215,6 +216,7 @@ async def test_p1_03_concurrent_distinct_seq_no_zero_lost_lacs_increment(
         assert ms.cumulative_lacs_release_pct > 5.0
 
 
+@pytest.mark.usefixtures("elapsed_telemetry_shift")
 async def test_p1_03_concurrent_duplicate_seq_no_single_commit_and_kalman(
     test_settings: Settings,
     db_manager: DatabaseManager,
@@ -287,6 +289,7 @@ async def test_p1_03_concurrent_duplicate_seq_no_single_commit_and_kalman(
         assert cnt_k == 2
 
 
+@pytest.mark.usefixtures("elapsed_telemetry_shift")
 async def test_p1_03_parallel_different_sessions_non_blocking_and_isolated(
     tmp_path: Path,
     test_settings: Settings,
@@ -371,6 +374,7 @@ async def test_p1_03_parallel_different_sessions_non_blocking_and_isolated(
         await file_db.close()
 
 
+@pytest.mark.usefixtures("elapsed_telemetry_shift")
 async def test_p1_03_concurrent_partial_rollback_preserves_valid_transactions(
     test_settings: Settings,
     db_manager: DatabaseManager,
@@ -495,6 +499,7 @@ async def test_p1_03_concurrent_partial_rollback_preserves_valid_transactions(
         assert ms.cumulative_lacs_release_pct == pytest.approx(expected, abs=1e-9)
 
 
+@pytest.mark.usefixtures("elapsed_telemetry_shift")
 async def test_p1_03_interleaved_patch_swap_and_inflight_telemetry(
     test_settings: Settings,
     db_manager: DatabaseManager,
@@ -622,6 +627,7 @@ async def test_p1_03_interleaved_patch_swap_and_inflight_telemetry(
     assert pipeline._session_locks == {}
 
 
+@pytest.mark.usefixtures("elapsed_telemetry_shift")
 async def test_p1_03_cancelled_error_cleans_locks_and_allows_subsequent_ingest(
     test_settings: Settings,
     db_manager: DatabaseManager,
@@ -699,6 +705,7 @@ async def test_p1_03_cancelled_error_cleans_locks_and_allows_subsequent_ingest(
     assert pipeline._session_locks == {}
 
 
+@pytest.mark.usefixtures("elapsed_telemetry_shift")
 async def test_p1_03_mysql_dialect_for_update_and_lock_order(
     test_settings: Settings,
     db_manager: DatabaseManager,

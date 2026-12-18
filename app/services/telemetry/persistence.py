@@ -40,6 +40,7 @@ async def persist_reading(
     metric_quality_payload = {k: v.value for k, v in normalized.metric_quality.items()}
     reading = SensorReading(
         session_id=normalized.session_id,
+        seq_epoch=normalized.seq_epoch,
         seq_no=normalized.seq_no,
         recorded_at=normalized.recorded_at,
         ph_value=normalized.ph_value,

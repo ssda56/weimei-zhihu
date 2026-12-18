@@ -234,7 +234,7 @@ async def test_p0_07_legitimate_score_15_and_zero_preserved_with_provenance_meta
 ) -> None:
     """Scenario 4: Real score 15 and legitimate score 0 are both preserved with metadata."""
     await seed_demo_data_if_empty(db_manager, test_settings)
-    now = now_mysql_naive().replace(microsecond=0)
+    now = now_mysql_naive()
 
     async with db_manager.sessionmaker() as session:
         wounds = list((await session.scalars(select(Wound).order_by(Wound.id.asc()))).all())
@@ -255,7 +255,7 @@ async def test_p0_07_legitimate_score_15_and_zero_preserved_with_provenance_meta
         assert latest_reading is not None
 
         # Insert an explicit legitimate 15-point kinetics assessment at latest timestamp
-        assessed_15 = now + timedelta(minutes=5)
+        assessed_15 = now
         kin_15 = KineticsAssessment(
             reading_id=latest_reading.id,
             session_id=active.id,
@@ -285,7 +285,7 @@ async def test_p0_07_legitimate_score_15_and_zero_preserved_with_provenance_meta
         assert b15["risk_score_unavailable_reason"] is None
 
         # 2. Legitimate 0-point assessment (falsy int!) MUST be preserved as 0, never None or 15
-        assessed_0 = now + timedelta(minutes=10)
+        assessed_0 = now_mysql_naive()
         orig_analyze = healing_service.analyze_wound_healing
 
         async def _mock_zero_risk(*args: Any, **kwargs: Any) -> Any:

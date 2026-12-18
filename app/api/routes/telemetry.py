@@ -117,8 +117,9 @@ async def get_wound_readings(
         .limit(limit)
     )
     if hours is not None:
-        cutoff = now_mysql_naive() - timedelta(hours=hours)
-        stmt = stmt.where(SensorReading.recorded_at >= cutoff)
+        now = now_mysql_naive()
+        cutoff = now - timedelta(hours=hours)
+        stmt = stmt.where(SensorReading.recorded_at.between(cutoff, now))
     if data_source:
         stmt = stmt.where(SensorReading.data_source == data_source.upper())
     if not include_invalid:

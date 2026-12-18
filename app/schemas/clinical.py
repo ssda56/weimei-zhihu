@@ -3,7 +3,9 @@
 from datetime import datetime
 from typing import Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
+
+from app.models.base import to_mysql_naive
 
 WoundTypeLiteral = Literal["DIABETIC_FOOT", "POST_OP_SSI", "PRESSURE_ULCER", "DRUG_RESISTANT"]
 WoundStageLiteral = Literal["INFECTION", "INFLAMMATION", "PROLIFERATION", "REMODELING"]
@@ -48,6 +50,11 @@ class WoundCreateRequest(BaseModel):
     onset_date: datetime | None = None
     notes: str = ""
 
+    @field_validator("next_dressing_due_at", "onset_date")
+    @classmethod
+    def _normalize_time(cls, value: datetime | None) -> datetime | None:
+        return to_mysql_naive(value)
+
 
 class WoundMeasurementCreateRequest(BaseModel):
     """Record a macroscopic wound measurement follow-up (DOCTOR only)."""
@@ -60,6 +67,11 @@ class WoundMeasurementCreateRequest(BaseModel):
     stage_label: WoundStageLiteral = "INFLAMMATION"
     data_source: MeasurementSourceLiteral = "CLINICIAN_ENTRY"
     notes: str = ""
+
+    @field_validator("measured_at")
+    @classmethod
+    def _normalize_time(cls, value: datetime | None) -> datetime | None:
+        return to_mysql_naive(value)
 
 
 class WoundMeasurementResponse(BaseModel):
@@ -87,6 +99,11 @@ class CareEventCreateRequest(BaseModel):
     detail: str = ""
     occurred_at: datetime | None = None
     session_id: int | None = None
+
+    @field_validator("occurred_at")
+    @classmethod
+    def _normalize_time(cls, value: datetime | None) -> datetime | None:
+        return to_mysql_naive(value)
 
 
 class CareEventResponse(BaseModel):

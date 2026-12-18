@@ -130,7 +130,7 @@ erDiagram
 | **硬件** | `t_device` | 可复用 ESP32-S3 + AD5940 主控板 | `id`, `device_uid` (UNIQUE), `firmware_version`, `comm_mode` (`BLE_5_0`/`WIFI_MQTT`), `battery_pct` (MAX17048 SOC), `battery_mv` (MAX17048 mV), `charging_state` (`CHARGING`/`FULL`/`DISCHARGING`, TP4056), `mux_channel_health_json` (双 TMUX1108 四路电极自检), `sleep_duty_cycle`, `parylene_status`, `last_seen_at`, `is_online` |
 | **耗材** | `t_patch` | 一次性 MXene/ZFMs/LACS 智能贴片 | `id`, `patch_sn` (UNIQUE), `batch_no` (ISO13485 批次追溯), `patch_model` (`CHRONIC`/`POST_OP`/`DAILY`/`PEDIATRIC`), `lacs_grafting_pct` (默认 `4.0`), `zfms_loading_ug_ml` (默认 `150.0`), `shelf_life_hours` (默认 `72`), `status` (`UNUSED`/`IN_USE`/`REPLACED`/`EXPIRED`), `manufactured_at`, `expires_at` |
 | **会话** | `t_monitoring_session` | **创面-主控板-贴片三元监测会话** | `id`, `wound_id` (FK), `device_id` (FK), `patch_id` (FK), `status` (`ACTIVE`/`CLOSED`), `active_flag` (`1`=ACTIVE / `NULL`=CLOSED，含 `ck_session_active_flag` 检查约束), `started_at`, `ended_at`, `end_reason` (`PATCH_CHANGE`/`HEALED`/`DEVICE_SWAP`), `cumulative_lacs_release_pct`；联合索引 `(wound_id, status)`、`(device_id, status)`；**数据库级唯一约束 `uq_active_session_wound(wound_id, active_flag)`、`uq_active_session_device(device_id, active_flag)`**（兼容 MySQL 8.4 FK-CASCADE 与 SQLite） |
-| **遥测（不可变实测）** | `t_sensor_reading` | 五维微环境硬件实测事实表 | `id`, `session_id` (FK `t_monitoring_session.id`), `seq_no`, `recorded_at`, **物理量**: `ph_value`, `ros_umol`, `glucose_mmol`, `temp_c` (NTC RT1), `humidity_pct` (IDE 推算), `conductivity_ms` (IDE); **原始电化学量**: `raw_ph_ocp_mv`, `raw_glucose_na`, `raw_ros_dpv_na`, `raw_ide_impedance_ohm`, `raw_hex_frame`; **溯源与分指标质控**: `data_source` (`HARDWARE_WIFI`/`HARDWARE_BLE`/`SIMULATOR`/`MANUAL`), `calibration_version`, `quality_status` (`VALID`/`SUSPECT`/`INVALID`), **`metric_quality_json`** (独立六指标质控映射), `quality_flags_json`；**唯一去重约束 `uk_session_seq(session_id, seq_no)`**，联合索引 `(session_id, recorded_at)`、`(quality_status, data_source)` |
+| **遥测（不可变实测）** | `t_sensor_reading` | 五维微环境硬件实测事实表 | `id`, `session_id` (FK `t_monitoring_session.id`), `seq_epoch`, `seq_no`, `recorded_at`, **物理量**: `ph_value`, `ros_umol`, `glucose_mmol`, `temp_c` (NTC RT1), `humidity_pct` (IDE 推算), `conductivity_ms` (IDE); **原始电化学量**: `raw_ph_ocp_mv`, `raw_glucose_na`, `raw_ros_dpv_na`, `raw_ide_impedance_ohm`, `raw_hex_frame`; **溯源与分指标质控**: `data_source` (`HARDWARE_WIFI`/`HARDWARE_BLE`/`SIMULATOR`/`MANUAL`), `calibration_version`, `quality_status` (`VALID`/`SUSPECT`/`INVALID`), **`metric_quality_json`** (独立六指标质控映射), `quality_flags_json`；**唯一去重约束 `uk_session_epoch_seq(session_id, seq_epoch, seq_no)`**，联合索引 `(session_id, recorded_at)`、`(quality_status, data_source)` |
 | **推演（版本化派生）** | `t_kinetics_assessment` | **LACS/ZFMs 动力学与风险模型推演表** | `id`, `reading_id` (FK `t_sensor_reading.id`), `session_id` (FK `t_monitoring_session.id`), `model_version` (如 `lacs-zfms-v1.0`), `lacs_release_rate_pct`, `zfms_pod_activity`, `zfms_sod_activity`, `wound_stage` (`INFECTION`/`INFLAMMATION`/`PROLIFERATION`/`REMODELING`), `risk_score`, `assessed_at`；联合索引 `(session_id, assessed_at)`、`(reading_id, model_version)` |
 | **告警** | `t_alert` | 阈值告警与患者 SOS 事件 | `id`, `session_id` (FK `t_monitoring_session.id`), `reading_id` (FK `t_sensor_reading.id`, NULLABLE), `alert_type` (`THRESHOLD`/`SOS`/`DEVICE_QUALITY`), `severity` (`INFO`/`WARNING`/`CRITICAL`), `metric_name`, `metric_value`, `threshold_desc`, `title`, `recommendation`, `status` (`OPEN`/`ACKNOWLEDGED`/`RESOLVED`), **`acknowledged_by_user_id`** (FK `t_user.id`), **`acknowledged_by_name`**, **`acknowledged_at`**, `created_at`, `resolved_at`；联合索引 `(session_id, status)` |
 | **AI** | `t_ai_report` | 结构化 AI 诊断与愈合预测报告 | `id`, `wound_id` (FK), `session_id` (FK `t_monitoring_session.id`, NULLABLE), `wound_stage`, `infection_risk_score`, `predicted_healing_days`, `traditional_healing_days`, `lacs_release_advice`, `summary_md`, `charts_json`, `verification_json`, `citations_json`, `model_used`, `created_at`；联合索引 `(wound_id, created_at)` |
@@ -182,7 +182,7 @@ app/
     │   │   └── sim_adapter.py      # ESP32-S3 四场景答辩模拟器 + 3秒自动流式推送
     │   ├── pipeline.py             # 统一数据接入层编排器 (按 session_id 细粒度异步锁 + 事务后发布 Kalman 候选态)
     │   ├── parser.py               # 协议解析 (20B 0xAA55 CRC-16 十六进制帧 & JSON，保留 session_id / captured_at)
-    │   ├── validator.py            # 会话归属三分支 fail-closed 校验 + 离线补传区间核验 + 幂等去重 (session_id + seq_no)
+    │   ├── validator.py            # 会话归属三分支 fail-closed 校验 + 离线补传区间核验 + 幂等去重 (session_id + seq_epoch + seq_no)
     │   ├── normalizer.py           # 标定映射 + 按 (session_id, metric_key) LRU 隔离的无副作用 Kalman 候选滤波 + 整帧 INVALID 隔离 + 质控标记
     │   ├── persistence.py          # 不可变落库 t_sensor_reading + 更新 t_device 状态
     │   └── consumers/              # 持久化后三路独立下游消费者
@@ -273,7 +273,7 @@ class VerificationStatus(StrEnum):
        SIM["ESP32 模拟器"] --> GW
 
        GW --> PARSE["协议解析\n(parser.py: 20B Hex/CRC16 & JSON)"]
-       PARSE --> VAL["数据校验、补传归属与幂等去重\n(validator.py: session_id/captured_at + seq_no)"]
+       PARSE --> VAL["数据校验、补传归属与幂等去重\n(validator.py: session_id/captured_at + seq_epoch + seq_no)"]
        VAL --> NORM["标准化、会话级 Kalman 候选滤波与质控\n(normalizer.py: (session_id, metric_key) + 整帧 INVALID 隔离)"]
        NORM --> DB["数据库事务持久化与提交\n(persistence.py: 不可变写入 t_sensor_reading + commit 后发布 Kalman 状态)"]
 
@@ -290,7 +290,7 @@ class VerificationStatus(StrEnum):
      [Battery_SOC_Pct (uint8, 1B)] | [Battery_mV (uint16, 2B)] | [Chrg_Mux_Flags (uint8, 1B)] |
      [CRC16-MODBUS (uint16, 2B)]   --> 总长 20 Bytes
      ```
-   - **幂等防重与离线补传归属保护**：借助 `(session_id, seq_no)` 唯一约束，ESP32-S3 在弱网重传或 BLE 离线缓存补传时由 `validator.py` 与数据库双重拦截重复帧；遥测信封同时支持显式 `session_id` 与原始采集时间 `captured_at`（统一归一化为 Naive UTC），当设备更换贴片开启新会话后收到旧会话离线缓存帧，按会话时间区间严格归属至原历史会话（无法确定归属时 fail-closed 拒绝），且历史补传仅落库不覆盖实时设备状态或污染当前会话的在线 Kalman 状态。
+   - **幂等防重与离线补传归属保护**：迁移 `0004` 将历史记录归入第 0 代。优先采用信封或 JSON 中的 `boot_epoch`，缺省时在会话锁和数据库行锁内按采集时间、16 位回绕与重启特征复核代次。借助 `(session_id, seq_epoch, seq_no)` 唯一约束，ESP32-S3 在弱网重传或 BLE 离线缓存补传时由 `validator.py` 与数据库双重拦截重复帧；遥测信封同时支持显式 `session_id` 与原始采集时间 `captured_at`（统一为 UTC+08:00 无时区时间，采集时钟允许超前 5 秒，统计窗口截止服务器当前时间），当设备更换贴片开启新会话后收到旧会话离线缓存帧，按会话时间区间严格归属至原历史会话（无法确定归属时 fail-closed 拒绝），且历史补传仅落库不覆盖实时设备状态或污染当前会话的在线 Kalman 状态。
    - **Kalman 会话级隔离与事务一致性**：`DeviceKalmanBank` 以 `(session_id, metric_key)` 为键维护 LRU 状态，换贴片事务提交后清理已关闭旧会话状态；单帧在 `session_id` 级细粒度异步锁内以无副作用候选态（Candidate）完成计算，**仅在数据库 `commit` 成功后发布正式状态**，任何落库/动力学/告警异常回滚或协程取消均自动丢弃候选态，确保内存滤波状态与数据库持久化事实严格一致。
 
 ---

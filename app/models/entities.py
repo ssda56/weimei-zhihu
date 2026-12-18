@@ -298,7 +298,7 @@ class SensorReading(Base):
 
     __tablename__ = "t_sensor_reading"
     __table_args__ = (
-        UniqueConstraint("session_id", "seq_no", name="uk_session_seq"),
+        UniqueConstraint("session_id", "seq_epoch", "seq_no", name="uk_session_epoch_seq"),
         Index("idx_reading_session_time", "session_id", "recorded_at"),
         Index("idx_reading_quality_source", "quality_status", "data_source"),
     )
@@ -307,6 +307,7 @@ class SensorReading(Base):
     session_id: Mapped[int] = mapped_column(
         AutoBigInt, ForeignKey("t_monitoring_session.id", ondelete="CASCADE"), nullable=False
     )
+    seq_epoch: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     seq_no: Mapped[int] = mapped_column(Integer, nullable=False)
     recorded_at: Mapped[datetime] = mapped_column(
         DateTime, nullable=False, default=now_mysql_naive

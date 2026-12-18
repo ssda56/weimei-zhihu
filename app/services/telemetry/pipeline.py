@@ -33,7 +33,7 @@ from app.services.telemetry.normalizer import (
 from app.services.telemetry.parser import TelemetryParseError, parse_envelope
 from app.services.telemetry.persistence import persist_reading
 from app.services.telemetry.schemas import RawTelemetryEnvelope
-from app.services.telemetry.validator import validate_and_deduplicate
+from app.services.telemetry.validator import resolve_epoch_and_duplicate, validate_and_deduplicate
 
 logger = get_logger(__name__)
 
@@ -210,12 +210,6 @@ class TelemetryPipeline:
         validation = await validate_and_deduplicate(
             session, frame, received_at=envelope.received_at
         )
-        if validation.is_duplicate and validation.existing_reading is not None:
-            return self._duplicate_response(
-                validation.existing_reading,
-                is_historical_backfill=validation.is_historical_backfill,
-            )
-
         target_session_id = validation.monitoring_session.id
         target_device_id = validation.device.id
         target_wound_id = validation.wound.id
@@ -245,6 +239,7 @@ class TelemetryPipeline:
                 await session.rollback()
 
             use_row_locks = session.get_bind().dialect.name != "sqlite"
+            resolved_epoch: int | None = None
             kalman_candidates: dict[str, ScalarKalmanState] = {}
 
             try:
@@ -280,11 +275,9 @@ class TelemetryPipeline:
 
                 # Secondary idempotency check AFTER acquiring row locks so concurrent duplicates
                 # observe all committed rows before touching Kalman or DB writes.
-                existing_in_lock = await session.scalar(
-                    select(SensorReading).where(
-                        SensorReading.session_id == target_session_id,
-                        SensorReading.seq_no == frame.seq_no,
-                    )
+                effective_recorded_at = frame.captured_at or envelope.received_at
+                resolved_epoch, existing_in_lock = await resolve_epoch_and_duplicate(
+                    session, target_session_id, frame, effective_recorded_at
                 )
                 if existing_in_lock is not None:
                     dup_resp = self._duplicate_response(
@@ -294,9 +287,6 @@ class TelemetryPipeline:
                     await session.rollback()
                     return dup_resp
 
-                effective_recorded_at = (
-                    frame.captured_at or envelope.captured_at or envelope.received_at
-                )
                 real_reading_exists = await session.scalar(
                     select(SensorReading.id)
                     .where(
@@ -337,6 +327,7 @@ class TelemetryPipeline:
                     allow_kalman_update=is_live_latest,
                 )
 
+                normalized.seq_epoch = resolved_epoch
                 reading = await persist_reading(
                     session,
                     normalized,
@@ -361,9 +352,12 @@ class TelemetryPipeline:
                 await session.commit()
             except IntegrityError:
                 await session.rollback()
+                if resolved_epoch is None:
+                    raise
                 existing_dup = await session.scalar(
                     select(SensorReading).where(
                         SensorReading.session_id == target_session_id,
+                        SensorReading.seq_epoch == resolved_epoch,
                         SensorReading.seq_no == frame.seq_no,
                     )
                 )

@@ -5,7 +5,7 @@ import struct
 from datetime import datetime
 from typing import Any, Literal, cast
 
-from app.schemas.telemetry import normalize_to_naive_utc
+from app.models.base import to_mysql_naive
 from app.services.telemetry.schemas import ParsedFrame, RawTelemetryEnvelope
 
 FRAME_HEADER = 0xAA55
@@ -249,6 +249,9 @@ def _decode_json(device_uid: str, payload: dict[str, Any]) -> ParsedFrame:
     seq_no = _integer("seq_no", payload.get("seq_no"))
     battery_pct = _integer("battery_pct", payload.get("battery_pct", 90), maximum=100)
     battery_mv = _integer("battery_mv", payload.get("battery_mv", 4060))
+    boot_epoch = payload.get("boot_epoch")
+    if boot_epoch is not None:
+        _integer("boot_epoch", boot_epoch, maximum=2147483647)
     parsed_session_id = payload.get("session_id")
     if parsed_session_id is not None:
         _integer("session_id", parsed_session_id, 1, 2**63 - 1)
@@ -305,13 +308,13 @@ def _decode_json(device_uid: str, payload: dict[str, Any]) -> ParsedFrame:
     parsed_captured_at: datetime | None = None
     raw_captured = payload.get("captured_at")
     if isinstance(raw_captured, datetime):
-        parsed_captured_at = normalize_to_naive_utc(raw_captured)
+        parsed_captured_at = to_mysql_naive(raw_captured)
     elif isinstance(raw_captured, str) and raw_captured.strip():
         try:
             iso_str = raw_captured.strip()
             if iso_str.endswith("Z"):
                 iso_str = iso_str[:-1] + "+00:00"
-            parsed_captured_at = normalize_to_naive_utc(datetime.fromisoformat(iso_str))
+            parsed_captured_at = to_mysql_naive(datetime.fromisoformat(iso_str))
         except ValueError as exc:
             raise ValueError("'captured_at' must be a valid ISO-8601 datetime") from exc
     elif raw_captured is not None:
@@ -331,6 +334,7 @@ def _decode_json(device_uid: str, payload: dict[str, Any]) -> ParsedFrame:
         mux_channel_health=mux_health,
         raw_hex_frame=hex_frame,
         crc_verified=True,
+        boot_epoch=boot_epoch,
         session_id=parsed_session_id,
         captured_at=parsed_captured_at,
     )
@@ -344,6 +348,7 @@ def parse_envelope(envelope: RawTelemetryEnvelope) -> ParsedFrame:
         frame = parse_hex20_frame(envelope.device_uid, envelope.raw_hex)
         return frame.model_copy(
             update={
+                "boot_epoch": envelope.boot_epoch,
                 "session_id": envelope.session_id,
                 "captured_at": envelope.captured_at,
             }
@@ -353,6 +358,9 @@ def parse_envelope(envelope: RawTelemetryEnvelope) -> ParsedFrame:
     frame = _parse_json_payload(envelope.device_uid, envelope.raw_json)
     return frame.model_copy(
         update={
+            "boot_epoch": envelope.boot_epoch
+            if envelope.boot_epoch is not None
+            else frame.boot_epoch,
             "session_id": envelope.session_id
             if envelope.session_id is not None
             else frame.session_id,

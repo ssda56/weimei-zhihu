@@ -15,6 +15,7 @@ from app.models import (
     Wound,
     WoundMeasurement,
 )
+from app.models.base import now_mysql_naive
 from app.services.data_provenance import (
     SIMULATOR_SOURCE,
     SourcePolicy,
@@ -76,11 +77,12 @@ async def analyze_wound_healing(
     if wound is None:
         raise ValueError(f"Wound {wound_id} not found")
 
+    now = now_mysql_naive()
     all_measurements = list(
         (
             await session.scalars(
                 select(WoundMeasurement)
-                .where(WoundMeasurement.wound_id == wound.id)
+                .where(WoundMeasurement.wound_id == wound.id, WoundMeasurement.measured_at <= now)
                 .order_by(WoundMeasurement.measured_at.asc(), WoundMeasurement.id.asc())
             )
         ).all()
@@ -121,7 +123,11 @@ async def analyze_wound_healing(
             await session.execute(
                 select(KineticsAssessment, SensorReading.data_source)
                 .join(SensorReading, KineticsAssessment.reading_id == SensorReading.id)
-                .where(KineticsAssessment.session_id == active_sess.id)
+                .where(
+                    KineticsAssessment.session_id == active_sess.id,
+                    KineticsAssessment.assessed_at <= now,
+                    SensorReading.recorded_at <= now,
+                )
                 .order_by(KineticsAssessment.assessed_at.asc(), KineticsAssessment.id.asc())
             )
         ).all()

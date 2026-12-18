@@ -5,8 +5,8 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field, field_validator
 
+from app.models.base import now_mysql_naive, to_mysql_naive
 from app.schemas.common import DataSource, QualityStatus
-from app.schemas.telemetry import normalize_to_naive_utc
 
 
 class RawTelemetryEnvelope(BaseModel):
@@ -17,19 +17,20 @@ class RawTelemetryEnvelope(BaseModel):
     payload_format: Literal["hex20", "json"]
     raw_hex: str | None = None
     raw_json: dict[str, Any] | None = None
+    boot_epoch: int | None = Field(default=None, ge=0, le=2147483647, strict=True)
     session_id: int | None = None
     captured_at: datetime | None = None
-    received_at: datetime
+    received_at: datetime = Field(default_factory=now_mysql_naive)
 
     @field_validator("captured_at", mode="after")
     @classmethod
     def _normalize_captured_at(cls, value: datetime | None) -> datetime | None:
-        return normalize_to_naive_utc(value)
+        return to_mysql_naive(value)
 
     @field_validator("received_at", mode="after")
     @classmethod
     def _normalize_received_at(cls, value: datetime) -> datetime:
-        normalized = normalize_to_naive_utc(value)
+        normalized = to_mysql_naive(value)
         assert normalized is not None
         return normalized
 
@@ -50,19 +51,21 @@ class ParsedFrame(BaseModel):
     mux_channel_health: dict[str, str] = Field(default_factory=dict)
     raw_hex_frame: str = ""
     crc_verified: bool = True
+    boot_epoch: int | None = Field(default=None, ge=0, le=2147483647, strict=True)
     session_id: int | None = None
     captured_at: datetime | None = None
 
     @field_validator("captured_at", mode="after")
     @classmethod
     def _normalize_captured_at(cls, value: datetime | None) -> datetime | None:
-        return normalize_to_naive_utc(value)
+        return to_mysql_naive(value)
 
 
 class NormalizedReading(BaseModel):
     """Calibrated, Kalman-filtered, and quality-tagged telemetry ready for persistence."""
 
     session_id: int
+    seq_epoch: int = 0
     seq_no: int
     recorded_at: datetime
     ph_value: float

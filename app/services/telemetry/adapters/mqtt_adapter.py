@@ -8,9 +8,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import Settings
 from app.core.logging import get_logger
-from app.models.base import now_mysql_naive
+from app.models.base import now_mysql_naive, to_mysql_naive
 from app.schemas.common import DataSource
-from app.schemas.telemetry import TelemetryIngestResponse, normalize_to_naive_utc
+from app.schemas.telemetry import TelemetryIngestResponse
 from app.services.telemetry.pipeline import TelemetryPipeline
 from app.services.telemetry.schemas import RawTelemetryEnvelope
 
@@ -69,13 +69,13 @@ class MqttTelemetryAdapter:
             msg_session_id = session_id
             if msg_session_id is None and parsed.get("session_id") is not None:
                 msg_session_id = int(parsed["session_id"])
-            msg_captured_at = normalize_to_naive_utc(captured_at)
+            msg_captured_at = to_mysql_naive(captured_at)
             if msg_captured_at is None and isinstance(parsed.get("captured_at"), str):
                 iso_str = parsed["captured_at"].strip()
                 if iso_str:
                     if iso_str.endswith("Z"):
                         iso_str = iso_str[:-1] + "+00:00"
-                    msg_captured_at = normalize_to_naive_utc(datetime.fromisoformat(iso_str))
+                    msg_captured_at = to_mysql_naive(datetime.fromisoformat(iso_str))
             envelope = RawTelemetryEnvelope(
                 device_uid=str(parsed.get("device_uid") or device_uid),
                 data_source=DataSource.HARDWARE_WIFI,
