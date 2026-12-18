@@ -1,24 +1,50 @@
 import { apiFetch } from "@/api/client";
+import {
+  mapAiReport,
+  mapAlert,
+  mapAuthUser,
+  mapBackendChart,
+  mapCareEvent,
+  mapDevice,
+  mapEvidenceToCitation,
+  mapEvidenceToRagHit,
+  mapKnowledgeDoc,
+  mapMeasurement,
+  mapPatch,
+  mapPatientsPayload,
+  mapReading,
+  mapSession,
+  mapVerification,
+} from "@/api/mappers";
 import { buildAiDemoPayload, INITIAL_KNOWLEDGE_DOCS, MOCK_RAG_SEARCH_HITS } from "@/api/mockData";
 import type {
   AiChartSpec,
   AiPipelineStep,
+  AiReport,
+  AlertRecord,
+  CareEvent,
+  CareEventType,
+  DeviceRecord,
+  KineticsAssessment,
   KnowledgeDocument,
   LiteratureCitation,
+  MonitoringSession,
+  PatchRecord,
+  PatientRecord,
   RagSearchHit,
+  SensorReading,
+  SimulatorScenario,
   VerificationResult,
   VerificationStatus,
+  WoundMeasurement,
   WoundRecord,
-  SensorReading,
-  KineticsAssessment,
 } from "@/api/types";
-import type { AuthUser, UserRole } from "@/stores/authStore";
+import { useAuthStore, type AuthUser, type UserRole } from "@/stores/authStore";
 
 /**
- * Global toggle for frontend standalone mock mode vs live FastAPI backend.
- * Flip to `false` once backend routes are wired up for full integration.
+ * Global toggle: `false` routes all auth, telemetry, RAG & AI traffic to live FastAPI backend.
  */
-export const USE_MOCK_DATA = true;
+export const USE_MOCK_DATA = false;
 
 export const DEMO_ACCOUNTS: Record<
   UserRole,
@@ -43,38 +69,293 @@ export const DEMO_ACCOUNTS: Record<
       username: "patient.li",
       fullName: "李婉清",
       role: "PATIENT",
-      linkedPatientId: 104,
+      linkedPatientId: 4,
     },
   },
 };
+
+function currentToken(): string | null {
+  return useAuthStore.getState().token;
+}
 
 export async function loginApi(
   username: string,
   password: string,
 ): Promise<{ token: string; user: AuthUser }> {
   if (!USE_MOCK_DATA) {
-    return apiFetch<{ token: string; user: AuthUser }>("/auth/login", {
-      method: "POST",
-      body: JSON.stringify({ username, password }),
-    });
+    const raw = await apiFetch<{ token: string; access_token?: string; user: Record<string, unknown> }>(
+      "/auth/login",
+      {
+        method: "POST",
+        body: JSON.stringify({ username: username.trim(), password }),
+      },
+    );
+    return {
+      token: raw.token || raw.access_token || "",
+      user: mapAuthUser(raw.user),
+    };
   }
   await new Promise((r) => setTimeout(r, 320));
   if (username.trim().toLowerCase().includes("patient") || username === "李婉清") {
-    return {
-      token: "mock-jwt-patient-weimei-2026",
-      user: DEMO_ACCOUNTS.PATIENT.user,
-    };
+    return { token: "mock-jwt-patient-weimei-2026", user: DEMO_ACCOUNTS.PATIENT.user };
   }
-  if (!username.trim() || !password.trim()) {
-    throw new Error("请输入账号与密码");
-  }
-  return {
-    token: "mock-jwt-doctor-weimei-2026",
-    user: {
-      ...DEMO_ACCOUNTS.DOCTOR.user,
-      username: username.trim(),
+  return { token: "mock-jwt-doctor-weimei-2026", user: DEMO_ACCOUNTS.DOCTOR.user };
+}
+
+export async function registerApi(payload: {
+  username: string;
+  password: string;
+  fullName: string;
+  role: UserRole;
+}): Promise<{ token: string; user: AuthUser }> {
+  const raw = await apiFetch<{ token: string; access_token?: string; user: Record<string, unknown> }>(
+    "/auth/register",
+    {
+      method: "POST",
+      body: JSON.stringify({
+        username: payload.username.trim(),
+        password: payload.password,
+        full_name: payload.fullName.trim(),
+        role: payload.role,
+      }),
     },
+  );
+  return {
+    token: raw.token || raw.access_token || "",
+    user: mapAuthUser(raw.user),
   };
+}
+
+export interface BootstrapBundle {
+  patients: PatientRecord[];
+  wounds: WoundRecord[];
+  devices: DeviceRecord[];
+  patches: PatchRecord[];
+  sessions: MonitoringSession[];
+  readingsByWound: Record<number, SensorReading[]>;
+  kineticsByWound: Record<number, KineticsAssessment[]>;
+  measurementsByWound: Record<number, WoundMeasurement[]>;
+  careEventsByWound: Record<number, CareEvent[]>;
+  aiReportsByWound: Record<number, AiReport[]>;
+  alerts: AlertRecord[];
+  knowledgeDocs: KnowledgeDocument[];
+}
+
+export async function fetchBootstrapData(
+  token: string,
+  role: UserRole,
+): Promise<BootstrapBundle> {
+  const [rawPatients, rawAlerts, rawDocs, rawDevices, rawPatches] = await Promise.all([
+    apiFetch<Record<string, unknown>[]>("/patients", { token }),
+    apiFetch<Record<string, unknown>[]>("/alerts", { token }),
+    apiFetch<Record<string, unknown>[]>("/rag/documents", { token }),
+    role === "DOCTOR"
+      ? apiFetch<Record<string, unknown>[]>("/devices", { token })
+      : Promise.resolve([]),
+    role === "DOCTOR"
+      ? apiFetch<Record<string, unknown>[]>("/patches", { token })
+      : Promise.resolve([]),
+  ]);
+
+  const { patients, wounds, sessions } = mapPatientsPayload(rawPatients);
+  const devices = rawDevices.map(mapDevice);
+  const patches = rawPatches.map(mapPatch);
+  const alerts = rawAlerts.map(mapAlert);
+  const knowledgeDocs = rawDocs.map(mapKnowledgeDoc);
+
+  const readingsByWound: Record<number, SensorReading[]> = {};
+  const kineticsByWound: Record<number, KineticsAssessment[]> = {};
+  const measurementsByWound: Record<number, WoundMeasurement[]> = {};
+  const careEventsByWound: Record<number, CareEvent[]> = {};
+  const aiReportsByWound: Record<number, AiReport[]> = {};
+
+  await Promise.all(
+    wounds.map(async (w) => {
+      const [rawReadings, rawMeasurements, rawEvents, rawReports] = await Promise.all([
+        apiFetch<Record<string, unknown>[]>(`/wounds/${w.id}/readings?limit=120`, { token }),
+        apiFetch<Record<string, unknown>[]>(`/wounds/${w.id}/measurements`, { token }),
+        apiFetch<Record<string, unknown>[]>(`/wounds/${w.id}/care-events`, { token }),
+        apiFetch<Record<string, unknown>[]>(`/ai/reports/${w.id}`, { token }),
+      ]);
+      const rList: SensorReading[] = [];
+      const kList: KineticsAssessment[] = [];
+      for (const item of rawReadings) {
+        const mapped = mapReading(item);
+        rList.push(mapped.reading);
+        if (mapped.kinetics) kList.push(mapped.kinetics);
+      }
+      readingsByWound[w.id] = rList;
+      kineticsByWound[w.id] = kList;
+      const mList = rawMeasurements.map(mapMeasurement);
+      measurementsByWound[w.id] = mList;
+      w.forecastEligible = mList.length >= 2;
+      careEventsByWound[w.id] = rawEvents.map(mapCareEvent);
+      aiReportsByWound[w.id] = rawReports.map(mapAiReport);
+    }),
+  );
+
+  return {
+    patients,
+    wounds,
+    devices,
+    patches,
+    sessions,
+    readingsByWound,
+    kineticsByWound,
+    measurementsByWound,
+    careEventsByWound,
+    aiReportsByWound,
+    alerts,
+    knowledgeDocs,
+  };
+}
+
+export async function injectSimulatorApi(payload: {
+  woundId: number;
+  deviceUid?: string;
+  scenario?: SimulatorScenario;
+  customMetrics?: Record<string, number>;
+  injectSuspect?: boolean;
+  injectInvalid?: boolean;
+  injectBadCrc?: boolean;
+}): Promise<{
+  accepted: boolean;
+  deduplicated: boolean;
+  rawHexFrame: string;
+  seqNo: number;
+  qualityStatus: string;
+  reading?: SensorReading;
+  kinetics?: KineticsAssessment;
+  alertsTriggered: number;
+}> {
+  const token = currentToken();
+  const raw = await apiFetch<Record<string, unknown>>("/simulator/inject", {
+    method: "POST",
+    token,
+    body: JSON.stringify({
+      wound_id: payload.woundId,
+      device_uid: payload.deviceUid,
+      scenario: payload.scenario ?? "NORMAL_HEALING",
+      custom_metrics: payload.customMetrics,
+      inject_suspect: Boolean(payload.injectSuspect),
+      inject_invalid: Boolean(payload.injectInvalid),
+      inject_bad_crc: Boolean(payload.injectBadCrc),
+    }),
+  });
+  const mapped = raw.reading ? mapReading(raw.reading as Record<string, unknown>) : undefined;
+  return {
+    accepted: Boolean(raw.accepted),
+    deduplicated: Boolean(raw.deduplicated),
+    rawHexFrame: String(raw.raw_hex_frame ?? ""),
+    seqNo: Number(raw.seq_no ?? 0),
+    qualityStatus: String(raw.quality_status ?? "VALID"),
+    reading: mapped?.reading,
+    kinetics: mapped?.kinetics,
+    alertsTriggered: Number(raw.alerts_triggered ?? 0),
+  };
+}
+
+export async function toggleSimulatorStreamApi(
+  action: "start" | "stop",
+  woundId?: number,
+  scenario: SimulatorScenario = "NORMAL_HEALING",
+): Promise<void> {
+  const token = currentToken();
+  await apiFetch("/simulator/stream", {
+    method: "POST",
+    token,
+    body: JSON.stringify({ action, wound_id: woundId, scenario, interval_seconds: 3.0 }),
+  });
+}
+
+export async function updateAlertStatusApi(
+  alertId: number,
+  status: "ACKNOWLEDGED" | "RESOLVED",
+): Promise<AlertRecord> {
+  const raw = await apiFetch<Record<string, unknown>>(`/alerts/${alertId}`, {
+    method: "PATCH",
+    token: currentToken(),
+    body: JSON.stringify({ status }),
+  });
+  return mapAlert(raw);
+}
+
+export async function triggerSosApi(
+  woundId: number,
+  symptomTags: string[],
+  note?: string,
+): Promise<AlertRecord> {
+  const raw = await apiFetch<Record<string, unknown>>(`/wounds/${woundId}/sos`, {
+    method: "POST",
+    token: currentToken(),
+    body: JSON.stringify({ symptom_tags: symptomTags, note: note ?? "" }),
+  });
+  return mapAlert(raw);
+}
+
+export async function createMeasurementApi(
+  woundId: number,
+  entry: Omit<WoundMeasurement, "id" | "woundId">,
+): Promise<WoundMeasurement> {
+  const raw = await apiFetch<Record<string, unknown>>(`/wounds/${woundId}/measurements`, {
+    method: "POST",
+    token: currentToken(),
+    body: JSON.stringify({
+      measured_at: entry.measuredAt,
+      area_cm2: entry.areaCm2,
+      depth_mm: entry.depthMm,
+      exudate_level: entry.exudateLevel,
+      granulation_pct: entry.granulationPct,
+      stage_label: entry.stageLabel,
+      data_source: entry.dataSource,
+      notes: entry.notes,
+    }),
+  });
+  return mapMeasurement(raw);
+}
+
+export async function createCareEventApi(
+  woundId: number,
+  entry: { eventType: CareEventType; title: string; detail: string },
+): Promise<CareEvent> {
+  const raw = await apiFetch<Record<string, unknown>>(`/wounds/${woundId}/care-events`, {
+    method: "POST",
+    token: currentToken(),
+    body: JSON.stringify({
+      event_type: entry.eventType,
+      title: entry.title,
+      detail: entry.detail,
+    }),
+  });
+  return mapCareEvent(raw);
+}
+
+export async function createMonitoringSessionApi(payload: {
+  woundId: number;
+  deviceId: number;
+  patchId: number;
+  detail: string;
+}): Promise<MonitoringSession> {
+  const raw = await apiFetch<Record<string, unknown>>("/monitoring-sessions", {
+    method: "POST",
+    token: currentToken(),
+    body: JSON.stringify({
+      wound_id: payload.woundId,
+      device_id: payload.deviceId,
+      patch_id: payload.patchId,
+      end_reason: "PATCH_CHANGE",
+      detail: payload.detail,
+    }),
+  });
+  return mapSession(raw);
+}
+
+export async function generateAiReportApi(woundId: number): Promise<AiReport> {
+  const raw = await apiFetch<Record<string, unknown>>(`/ai/reports/${woundId}`, {
+    method: "POST",
+    token: currentToken(),
+  });
+  return mapAiReport(raw);
 }
 
 export async function searchRagApi(
@@ -82,10 +363,20 @@ export async function searchRagApi(
   mode: "HYBRID" | "BM25_ONLY",
 ): Promise<{ mode: "HYBRID" | "BM25_ONLY"; latencyMs: number; hits: RagSearchHit[] }> {
   if (!USE_MOCK_DATA) {
-    return apiFetch("/rag/search", {
+    const raw = await apiFetch<{
+      mode: string;
+      latency_ms: number;
+      hits: Record<string, unknown>[];
+    }>("/rag/search", {
       method: "POST",
-      body: JSON.stringify({ query, mode }),
+      token: currentToken(),
+      body: JSON.stringify({ query, mode, top_k: 5 }),
     });
+    return {
+      mode: raw.mode.toUpperCase().includes("HYBRID") ? "HYBRID" : "BM25_ONLY",
+      latencyMs: Number(raw.latency_ms ?? 0),
+      hits: (raw.hits ?? []).map(mapEvidenceToRagHit),
+    };
   }
   await new Promise((r) => setTimeout(r, 260));
   const q = query.trim().toLowerCase();
@@ -94,46 +385,84 @@ export async function searchRagApi(
         (h) =>
           h.docTitle.toLowerCase().includes(q) ||
           h.childSnippet.toLowerCase().includes(q) ||
-          h.parentContext.toLowerCase().includes(q) ||
-          h.sectionTitle.toLowerCase().includes(q),
+          h.parentContext.toLowerCase().includes(q),
       )
     : MOCK_RAG_SEARCH_HITS;
-  return {
-    mode,
-    latencyMs: mode === "HYBRID" ? 118 : 34,
-    hits: filtered.length > 0 ? filtered : MOCK_RAG_SEARCH_HITS,
-  };
+  return { mode, latencyMs: 34, hits: filtered.length > 0 ? filtered : MOCK_RAG_SEARCH_HITS };
 }
 
 export async function uploadKnowledgeDocApi(
-  fileName: string,
+  fileOrName: File | string,
   sourceType: KnowledgeDocument["sourceType"],
   evidenceLevel: KnowledgeDocument["evidenceLevel"],
   existingDocs: KnowledgeDocument[],
 ): Promise<{ duplicate: boolean; doc: KnowledgeDocument }> {
-  await new Promise((r) => setTimeout(r, 420));
-  const pseudoHash = Array.from(fileName)
-    .reduce((acc, ch) => (acc * 31 + ch.charCodeAt(0)) >>> 0, 0x811c9dc5)
-    .toString(16)
-    .padStart(16, "0");
-  const dup = existingDocs.find((d) => d.title === fileName || d.fileSha256 === pseudoHash);
-  if (dup) {
-    return { duplicate: true, doc: dup };
+  if (!USE_MOCK_DATA) {
+    const form = new FormData();
+    const file =
+      fileOrName instanceof File
+        ? fileOrName
+        : new File(
+            [
+              `# ${fileOrName.replace(/\.(pdf|md|docx)$/i, "")}\n` +
+                "慢性难愈合创面纳米酶敷料微环境监测与临床转化专家共识核心要点。\n",
+            ],
+            fileOrName.endsWith(".md") ? fileOrName : `${fileOrName}.md`,
+            { type: "text/markdown" },
+          );
+    form.append("file", file);
+    form.append("title", file.name.replace(/\.(pdf|md|docx)$/i, ""));
+    form.append("source_type", sourceType);
+    form.append("evidence_level", evidenceLevel);
+    form.append("year", "2026");
+
+    const raw = await apiFetch<Record<string, unknown>>("/rag/documents", {
+      method: "POST",
+      token: currentToken(),
+      body: form,
+    });
+    const duplicate = Boolean(raw.deduplicated);
+    const docsRaw = await apiFetch<Record<string, unknown>[]>("/rag/documents", {
+      token: currentToken(),
+    });
+    const found = docsRaw.map(mapKnowledgeDoc).find((d) => d.id === Number(raw.doc_id));
+    return {
+      duplicate,
+      doc: found ?? {
+        id: Number(raw.doc_id),
+        fileSha256: String(raw.file_sha256 ?? ""),
+        title: String(raw.title ?? file.name),
+        sourceType,
+        evidenceLevel,
+        woundTags: [],
+        year: 2026,
+        doiOrRef: "",
+        chunkCount: Number(raw.parent_chunks ?? 0) + Number(raw.child_chunks ?? 0),
+        status: "INDEXED",
+        createdAt: new Date().toISOString(),
+      },
+    };
   }
-  const newDoc: KnowledgeDocument = {
-    id: Math.max(...existingDocs.map((d) => d.id), ...INITIAL_KNOWLEDGE_DOCS.map((d) => d.id)) + 1,
-    fileSha256: `${pseudoHash}a7c49f01e2b83d10`,
-    title: fileName.replace(/\.(pdf|md|docx)$/i, ""),
-    sourceType,
-    evidenceLevel,
-    woundTags: ["新增语料", "Parent-Child 分块"],
-    year: 2026,
-    doiOrRef: `UPLOAD-${new Date().getFullYear()}`,
-    chunkCount: 16,
-    status: "INDEXED",
-    createdAt: new Date().toISOString(),
+
+  const fileName = fileOrName instanceof File ? fileOrName.name : fileOrName;
+  const dup = existingDocs.find((d) => d.title === fileName);
+  if (dup) return { duplicate: true, doc: dup };
+  return {
+    duplicate: false,
+    doc: {
+      id: Math.max(...existingDocs.map((d) => d.id), ...INITIAL_KNOWLEDGE_DOCS.map((d) => d.id)) + 1,
+      fileSha256: "local-demo-sha256",
+      title: fileName.replace(/\.(pdf|md|docx)$/i, ""),
+      sourceType,
+      evidenceLevel,
+      woundTags: ["新增语料"],
+      year: 2026,
+      doiOrRef: "UPLOAD-2026",
+      chunkCount: 8,
+      status: "INDEXED",
+      createdAt: new Date().toISOString(),
+    },
   };
-  return { duplicate: false, doc: newDoc };
 }
 
 export interface StreamAiCallbacks {
@@ -146,9 +475,8 @@ export interface StreamAiCallbacks {
 }
 
 /**
- * Verify-Before-Emit SSE mock stream:
- * Strictly emits in backend order: stage -> verification -> verified_chunk -> charts -> citations -> done.
- * NEVER streams unverified text before verification completes!
+ * Consume live FastAPI Verify-Before-Emit SSE stream (`/api/v1/ai/chat/stream`),
+ * with optional scenario preview when a judge selects a specific `forcedStatus`.
  */
 export async function streamAiAnalysis(
   params: {
@@ -162,21 +490,99 @@ export async function streamAiAnalysis(
   callbacks: StreamAiCallbacks,
   signal?: AbortSignal,
 ): Promise<void> {
+  if (!USE_MOCK_DATA && !params.forcedStatus) {
+    const start = performance.now();
+    const token = currentToken();
+    const resp = await fetch("/api/v1/ai/chat/stream", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        ...(token ? { Authorization: `Bearer ${token}` } : {}),
+      },
+      body: JSON.stringify({
+        wound_id: params.wound.id,
+        question: params.question,
+      }),
+      signal,
+    });
+    if (!resp.ok || !resp.body) {
+      throw new Error(`AI 分析请求失败 (${resp.status})`);
+    }
+
+    const reader = resp.body.getReader();
+    const decoder = new TextDecoder("utf-8");
+    let buffer = "";
+    let latestSteps: AiPipelineStep[] = [];
+
+    const handleSseBlock = (block: string) => {
+      let eventName = "message";
+      const dataLines: string[] = [];
+      for (const line of block.split(/\r?\n/)) {
+        if (line.startsWith("event:")) {
+          eventName = line.slice(6).trim();
+        } else if (line.startsWith("data:")) {
+          dataLines.push(line.slice(5).trim());
+        }
+      }
+      if (dataLines.length === 0) return;
+      const rawData = JSON.parse(dataLines.join("\n")) as Record<string, unknown>;
+
+      if (eventName === "stage" && Array.isArray(rawData.steps)) {
+        latestSteps = (rawData.steps as Record<string, unknown>[]).map((s) => ({
+          key: String(s.key) as AiPipelineStep["key"],
+          label: String(s.label ?? ""),
+          sublabel: String(s.sublabel ?? ""),
+          status: (String(s.status ?? "pending") as AiPipelineStep["status"]) || "pending",
+          durationMs: s.duration_ms ? Number(s.duration_ms) : undefined,
+        }));
+        callbacks.onStage(latestSteps);
+      } else if (eventName === "verification") {
+        callbacks.onVerification(mapVerification(rawData));
+      } else if (eventName === "verified_chunk") {
+        callbacks.onChunk(String(rawData.accumulated ?? rawData.delta ?? ""));
+      } else if (eventName === "charts" && Array.isArray(rawData.charts)) {
+        callbacks.onCharts((rawData.charts as Record<string, unknown>[]).map(mapBackendChart));
+      } else if (eventName === "citations" && Array.isArray(rawData.citations)) {
+        callbacks.onCitations(
+          (rawData.citations as Record<string, unknown>[]).map(mapEvidenceToCitation),
+        );
+      } else if (eventName === "done") {
+        if (latestSteps.length > 0) {
+          latestSteps = latestSteps.map((s, idx) =>
+            idx === latestSteps.length - 1 ? { ...s, status: "done" } : s,
+          );
+          callbacks.onStage(latestSteps);
+        }
+        callbacks.onDone(
+          Number(rawData.total_duration_ms ?? Math.round(performance.now() - start)),
+        );
+      }
+    };
+
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      const parts = buffer.split(/\r?\n\r?\n/);
+      buffer = parts.pop() ?? "";
+      for (const part of parts) {
+        if (part.trim()) handleSseBlock(part);
+      }
+    }
+    if (buffer.trim()) handleSseBlock(buffer);
+    return;
+  }
+
+  // Status-scenario preview path (used only when judge selects an explicit forcedStatus demo)
   const start = performance.now();
   const steps: AiPipelineStep[] = [
-    { key: "intent", label: "意图理解", sublabel: "Intent Router 结构化路由", status: "pending" },
-    {
-      key: "parallel_evidence",
-      label: "三路证据分析",
-      sublabel: "趋势分析 / 愈合预测 / 独立 RAG 并行",
-      status: "pending",
-    },
-    { key: "aggregate", label: "证据汇总", sublabel: "生成不可篡改 GroundTruth JSON", status: "pending" },
+    { key: "intent", label: "意图理解", sublabel: "结构化查询意图识别", status: "pending" },
+    { key: "parallel_evidence", label: "三路证据分析", sublabel: "趋势分析 / 愈合评估 / 文献检索并行", status: "pending" },
+    { key: "aggregate", label: "证据汇总", sublabel: "汇总监测事实与文献证据", status: "pending" },
     { key: "draft", label: "结构化草稿", sublabel: "服务端缓冲，绝不裸推未校验正文", status: "pending" },
-    { key: "verify", label: "五层一致性校验", sublabel: "数值·引用·证据·充分性·红线", status: "pending" },
+    { key: "verify", label: "五项一致性校验", sublabel: "数值·引用·证据·充分性·红线", status: "pending" },
     { key: "emit", label: "裁决并输出", sublabel: "内容一致性门禁放行", status: "pending" },
   ];
-
   const sleep = (ms: number) =>
     new Promise<void>((resolve, reject) => {
       const id = window.setTimeout(resolve, ms);
@@ -185,125 +591,46 @@ export async function streamAiAnalysis(
         reject(new DOMException("Aborted", "AbortError"));
       });
     });
-
-  const advance = async (idx: number, durationMs: number, endStatus: AiPipelineStep["status"] = "done") => {
+  const advance = async (idx: number, ms: number, end: AiPipelineStep["status"] = "done") => {
     steps[idx] = { ...steps[idx], status: "running" };
     callbacks.onStage([...steps]);
-    await sleep(durationMs);
-    steps[idx] = { ...steps[idx], status: endStatus, durationMs };
+    await sleep(ms);
+    steps[idx] = { ...steps[idx], status: end, durationMs: ms };
     callbacks.onStage([...steps]);
   };
 
-  await advance(0, 260);
-  await advance(1, 460);
-  await advance(2, 260);
-  await advance(3, 380);
-
-  // Determine verification status
-  let targetStatus: VerificationStatus = params.forcedStatus ?? "passed";
-  if (!params.forcedStatus) {
-    if (!params.wound.forecastEligible) {
-      targetStatus = "insufficient_evidence";
-    } else if (params.latestReading?.qualityStatus === "SUSPECT") {
-      targetStatus = "partial";
-    }
-  }
-
-  const verifyEndStatus: AiPipelineStep["status"] =
+  await advance(0, 180);
+  await advance(1, 320);
+  await advance(2, 180);
+  await advance(3, 260);
+  const targetStatus: VerificationStatus = params.forcedStatus ?? "passed";
+  const verifyEnd: AiPipelineStep["status"] =
     targetStatus === "passed"
       ? "done"
       : targetStatus === "partial" || targetStatus === "corrected"
         ? "warn"
         : "error";
+  await advance(4, 280, verifyEnd);
 
-  await advance(4, 420, verifyEndStatus);
-
-  let payload = buildAiDemoPayload(
+  const payload = buildAiDemoPayload(
     targetStatus,
     params.wound,
     params.latestReading,
     params.latestKinetics,
   );
-
-  if (params.patientSafeMode) {
-    payload = buildPatientSafeReply(params.question, params.wound, params.latestReading);
-  }
-
-  // 1) Emit verification FIRST (before any text!)
   callbacks.onVerification(payload.verification);
-
-  // 2) Mark emit step running and stream ONLY the verified text
   steps[5] = { ...steps[5], status: "running" };
   callbacks.onStage([...steps]);
 
   const fullText = payload.content;
-  const chunkSize = 26;
-  for (let offset = chunkSize; offset <= fullText.length + chunkSize; offset += chunkSize) {
+  for (let offset = 36; offset <= fullText.length + 36; offset += 36) {
     callbacks.onChunk(fullText.slice(0, offset));
-    await sleep(28);
+    await sleep(20);
   }
-
-  // 3) Emit charts & citations
   callbacks.onCharts(payload.charts);
   callbacks.onCitations(payload.citations);
-
   const totalDurationMs = Math.round(performance.now() - start);
-  steps[5] = { ...steps[5], status: "done", durationMs: Math.max(120, Math.round(totalDurationMs * 0.15)) };
+  steps[5] = { ...steps[5], status: "done", durationMs: 120 };
   callbacks.onStage([...steps]);
   callbacks.onDone(totalDurationMs);
-}
-
-function buildPatientSafeReply(
-  question: string,
-  wound: WoundRecord,
-  latestReading: SensorReading | undefined,
-): {
-  content: string;
-  verification: VerificationResult;
-  citations: LiteratureCitation[];
-  charts: AiChartSpec[];
-} {
-  const q = question.trim();
-  const ph = latestReading?.phValue?.toFixed(2) ?? "6.76";
-  const temp = latestReading?.tempC?.toFixed(2) ?? "36.42";
-
-  let answer = "";
-  if (q.includes("洗澡") || q.includes("防水")) {
-    answer = `### 贴片防水与居家洗浴提示
-
-- 微酶智护贴片最外层采用医用级 **Parylene 防水透湿封装层**，可应对日常轻微飞溅，但**不建议长时间浸泡或直接高压淋浴冲刷贴片边缘**。
-- 洗浴时建议配合医护提供的防水护膜轻覆保护；如洗后发现边缘翘起、进水或伴随渗液明显增多，请及时联系主管医护安排换药。
-- **居家安全提醒**：本助手仅提供护理科普与监测数据解读，如出现突发红肿加剧、发热或明显疼痛，请立即点击下方「一键 SOS」或前往医院就诊。`;
-  } else if (q.includes("换药") || q.includes("医院")) {
-    answer = `### 换药安排与当前监测参考
-
-- **您的医护换药安排**：请以主管医护设定的复诊日期为准（详见健康概览「医护换药安排」卡片），贴片 72 小时仅为耗材参考使用上限，**不可替代医嘱换药时间**。
-- **当前客观监测快照**：创面酸碱度 **pH ${ph}**、局部温度 **${temp} °C**。
-- 如在预约换药前出现渗液浸出、异味、跳痛加剧或体温升高，建议提前联系科室复诊，切勿自行揭除清创或更改用药。`;
-  } else {
-    answer = `### 今日居家创面护理客观解答
-
-- **本人监测快照（仅限本人授权数据）**：当前创面 **pH ${ph}**、局部温度 **${temp} °C**，今日有效监测覆盖率 **${wound.todayValidCoveragePct}%**。
-- **居家护理要点**：保持贴片周边皮肤干燥洁净，避免剧烈牵拉或压迫创面；可定期在「护理记录」中反馈疼痛或渗液主观感受，方便主管医护查阅。
-- **合规安全提示**：AI 护理助手不提供诊断结论或药物处方调整，如遇不适请优先使用「一键 SOS」联系值班医护。`;
-  }
-
-  return {
-    content: answer,
-    verification: {
-      status: "passed",
-      headline: "已通过五项内容一致性检查（患者端安全模式）",
-      summaryNote: "已执行 RBAC 本人数据隔离与第 5 层患者安全红线检查，无诊断结论与处方越界。",
-      repairRetryCount: 0,
-      layers: [
-        { layer: 1, name: "数值 / 单位 / 时间窗绑定", passed: true, statusLabel: "通过", detail: `仅绑定本人创面 ${wound.woundCode} 实时快照。` },
-        { layer: 2, name: "引用编号存在性", passed: true, statusLabel: "通过", detail: "患者科普模式无越界引用。" },
-        { layer: 3, name: "证据语义一致性", passed: true, statusLabel: "通过", detail: "护理说明与项目 SOP 规范一致。" },
-        { layer: 4, name: "数据充分性检查", passed: true, statusLabel: "通过", detail: "满足居家状态播报门槛。" },
-        { layer: 5, name: "患者端安全红线", passed: true, statusLabel: "严格通过", detail: "已拦截确诊诊断与药物处方建议，保留就医/SOS 提示。" },
-      ],
-    },
-    citations: [],
-    charts: [],
-  };
 }

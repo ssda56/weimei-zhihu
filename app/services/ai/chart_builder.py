@@ -33,7 +33,7 @@ def build_whitelisted_charts(gt: ClinicalGroundTruth) -> list[dict[str, Any]]:
                 "id": f"microenv-trend-{gt.wound_id}",
                 "chart_type": "microenv_trend",
                 "title": f"{gt.wound_site} · 近 {gt.intent.time_window_hours}h 核心微环境趋势",
-                "subtitle": "INVALID 质控异常点已置空断连 (connectNulls: false)",
+                "subtitle": "无效异常采样区间已自动断开，避免掩盖缺失",
                 "provenance": _resolve_provenance(gt.trend.latest_data_source),
                 "xAxis": x_axis,
                 "yAxisLeftName": (

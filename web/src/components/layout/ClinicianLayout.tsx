@@ -16,6 +16,7 @@ import {
   Sparkles,
   Stethoscope,
 } from "lucide-react";
+import { USE_MOCK_DATA } from "@/api/service";
 import { PatchLogoMark } from "@/components/brand/BrandMotifs";
 import { Sheet, Switch } from "@/components/ui/Primitives";
 import { LiveTriageQueue } from "@/features/alerts/LiveTriageQueue";
@@ -49,9 +50,9 @@ export function ClinicianLayout() {
   const [searchQuery, setSearchQuery] = useState("");
   const switcherRef = useRef<HTMLDivElement>(null);
 
-  // Simulated 3-second WebSocket stream ticker
+  // Local 3-second fallback ticker only in standalone mock mode; live mode uses backend WS stream
   useEffect(() => {
-    if (!autoStreamEnabled) return;
+    if (!USE_MOCK_DATA || !autoStreamEnabled) return;
     const id = window.setInterval(() => {
       tickLiveTelemetry();
     }, 3000);

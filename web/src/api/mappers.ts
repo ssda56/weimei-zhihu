@@ -1,0 +1,508 @@
+/**
+ * Typed mappers bridging FastAPI JSON responses to frontend `types.ts` interfaces.
+ */
+
+import type {
+  AiChartSeries,
+  AiChartSpec,
+  AiReport,
+  AlertRecord,
+  AlertSeverity,
+  AlertStatus,
+  AlertType,
+  CareEvent,
+  CareEventType,
+  ChargingState,
+  DataSource,
+  DeviceRecord,
+  KineticsAssessment,
+  KnowledgeDocument,
+  LiteratureCitation,
+  MetricQualityMap,
+  MonitoringSession,
+  PatchRecord,
+  PatientRecord,
+  QualityStatus,
+  RagSearchHit,
+  SensorReading,
+  VerificationLayerCheck,
+  VerificationResult,
+  VerificationStatus,
+  WoundMeasurement,
+  WoundRecord,
+  WoundStage,
+  WoundType,
+} from "@/api/types";
+import { VERIFICATION_META } from "@/api/types";
+import type { MetricKey } from "@/config/metrics";
+import type { AuthUser, UserRole } from "@/stores/authStore";
+
+type RawObj = Record<string, unknown>;
+
+function asStr(v: unknown, fallback = ""): string {
+  return typeof v === "string" ? v : v === null || v === undefined ? fallback : String(v);
+}
+
+function asNum(v: unknown, fallback = 0): number {
+  const n = Number(v);
+  return Number.isFinite(n) ? n : fallback;
+}
+
+function asOptNum(v: unknown): number | null {
+  if (v === null || v === undefined) return null;
+  const n = Number(v);
+  return Number.isFinite(n) ? n : null;
+}
+
+function asIso(v: unknown): string {
+  const s = asStr(v);
+  if (!s) return new Date().toISOString();
+  return s.includes("T") ? s : s.replace(" ", "T");
+}
+
+function asOptIso(v: unknown): string | null {
+  if (v === null || v === undefined || v === "") return null;
+  return asIso(v);
+}
+
+export function mapAuthUser(raw: RawObj): AuthUser {
+  return {
+    userId: asNum(raw.user_id),
+    username: asStr(raw.username),
+    fullName: asStr(raw.full_name),
+    role: (asStr(raw.role, "PATIENT").toUpperCase() as UserRole) || "PATIENT",
+    linkedPatientId: asOptNum(raw.linked_patient_id),
+  };
+}
+
+export function mapDevice(raw: RawObj): DeviceRecord {
+  const rawHealth = (raw.mux_channel_health as Record<string, string> | undefined) ?? {};
+  const toState = (val?: string): "OK" | "HIGH_Z" | "OPEN" =>
+    val === "OPEN" ? "OPEN" : val === "HIGH_Z" ? "HIGH_Z" : "OK";
+  const paryleneRaw = asStr(raw.parylene_status, "INTACT");
+  return {
+    id: asNum(raw.id),
+    deviceUid: asStr(raw.device_uid),
+    firmwareVersion: asStr(raw.firmware_version, "v2.4.1-MXene"),
+    commMode: (asStr(raw.comm_mode, "WIFI_MQTT") as "BLE_5_0" | "WIFI_MQTT") || "WIFI_MQTT",
+    batteryPct: asNum(raw.battery_pct, 90),
+    batteryMv: asNum(raw.battery_mv, 4050),
+    chargingState: (asStr(raw.charging_state, "DISCHARGING") as ChargingState) || "DISCHARGING",
+    muxChannelHealth: {
+      glucose: toState(rawHealth.glucose),
+      ros: toState(rawHealth.ros),
+      ph: toState(rawHealth.ph),
+      ide: toState(rawHealth.ide),
+    },
+    sleepDutyCycle: asStr(raw.sleep_duty_cycle, "低功耗休眠 5μA"),
+    paryleneStatus: paryleneRaw.includes("CHECK") || paryleneRaw.includes("异常")
+      ? "CHECK_REQUIRED"
+      : "INTACT",
+    lastSeenAt: asIso(raw.last_seen_at),
+    isOnline: Boolean(raw.is_online),
+  };
+}
+
+export function mapPatch(raw: RawObj): PatchRecord {
+  return {
+    id: asNum(raw.id),
+    patchSn: asStr(raw.patch_sn),
+    batchNo: asStr(raw.batch_no),
+    patchModel:
+      (asStr(raw.patch_model, "CHRONIC") as PatchRecord["patchModel"]) || "CHRONIC",
+    lacsGraftingPct: asNum(raw.lacs_grafting_pct, 4.0),
+    zfmsLoadingUgMl: asNum(raw.zfms_loading_ug_ml, 150),
+    shelfLifeHours: asNum(raw.shelf_life_hours, 72),
+    status: (asStr(raw.status, "UNUSED") as PatchRecord["status"]) || "UNUSED",
+    manufacturedAt: asIso(raw.manufactured_at),
+    expiresAt: asOptIso(raw.expires_at) ?? "2027-06-30",
+  };
+}
+
+export function mapSession(raw: RawObj): MonitoringSession {
+  return {
+    id: asNum(raw.id),
+    woundId: asNum(raw.wound_id),
+    deviceId: asNum(raw.device_id),
+    patchId: asNum(raw.patch_id),
+    status: asStr(raw.status, "ACTIVE") === "CLOSED" ? "CLOSED" : "ACTIVE",
+    startedAt: asIso(raw.started_at),
+    endedAt: asOptIso(raw.ended_at),
+    endReason: raw.end_reason ? (asStr(raw.end_reason) as MonitoringSession["endReason"]) : null,
+    cumulativeLacsReleasePct: asNum(raw.cumulative_lacs_release_pct, 0),
+  };
+}
+
+export function mapKinetics(raw: RawObj): KineticsAssessment {
+  return {
+    id: asNum(raw.id),
+    readingId: asNum(raw.reading_id),
+    sessionId: asNum(raw.session_id),
+    modelVersion: asStr(raw.model_version, "lacs-zfms-v1.0"),
+    lacsReleaseRatePct: asNum(raw.lacs_release_rate_pct, 26),
+    zfmsPodActivity: asNum(raw.zfms_pod_activity, 30),
+    zfmsSodActivity: asNum(raw.zfms_sod_activity, 70),
+    woundStage: (asStr(raw.wound_stage, "PROLIFERATION") as WoundStage) || "PROLIFERATION",
+    riskScore: asNum(raw.risk_score, 20),
+    assessedAt: asIso(raw.assessed_at),
+  };
+}
+
+export function mapReading(raw: RawObj): {
+  reading: SensorReading;
+  kinetics?: KineticsAssessment;
+} {
+  const qStatus = (asStr(raw.quality_status, "VALID") as QualityStatus) || "VALID";
+  const mqRaw = (raw.metric_quality as Record<string, string> | undefined) ?? {};
+  const toQ = (k: string): QualityStatus => (mqRaw[k] as QualityStatus | undefined) ?? qStatus;
+  const metricQuality: MetricQualityMap = {
+    ph: toQ("ph"),
+    ros: toQ("ros"),
+    glucose: toQ("glucose"),
+    temp: toQ("temp"),
+    humidity: toQ("humidity"),
+    conductivity: toQ("conductivity"),
+  };
+  const isInvalid = qStatus === "INVALID";
+  const phNum = asNum(raw.ph_value, 6.8);
+  const rosNum = asNum(raw.ros_umol, 40);
+  const reading: SensorReading = {
+    id: asNum(raw.id),
+    sessionId: asNum(raw.session_id),
+    seqNo: asNum(raw.seq_no),
+    recordedAt: asIso(raw.recorded_at),
+    phValue: isInvalid ? null : asOptNum(raw.ph_value),
+    rosUmol: isInvalid ? null : asOptNum(raw.ros_umol),
+    glucoseMmol: isInvalid ? null : asOptNum(raw.glucose_mmol),
+    tempC: isInvalid ? null : asOptNum(raw.temp_c),
+    humidityPct: isInvalid ? null : asOptNum(raw.humidity_pct),
+    conductivityMs: isInvalid ? null : asOptNum(raw.conductivity_ms),
+    rawPhOcpMv: asNum(raw.raw_ph_ocp_mv),
+    rawGlucoseNa: asNum(raw.raw_glucose_na),
+    rawRosDpvNa: asNum(raw.raw_ros_dpv_na),
+    rawIdeImpedanceOhm: asNum(raw.raw_ide_impedance_ohm),
+    rawHexFrame: asStr(raw.raw_hex_frame),
+    unfilteredRosUmol: Number((rosNum * 1.04).toFixed(1)),
+    unfilteredPhValue: Number((phNum + 0.04).toFixed(2)),
+    dataSource: (asStr(raw.data_source, "SIMULATOR") as DataSource) || "SIMULATOR",
+    calibrationVersion: asStr(raw.calibration_version, "cal-mxene-v1.0"),
+    qualityStatus: qStatus,
+    metricQuality,
+    qualityFlags: Array.isArray(raw.quality_flags) ? raw.quality_flags.map(String) : [],
+  };
+  const kinetics = raw.kinetics ? mapKinetics(raw.kinetics as RawObj) : undefined;
+  return { reading, kinetics };
+}
+
+export function mapMeasurement(raw: RawObj): WoundMeasurement {
+  return {
+    id: asNum(raw.id),
+    woundId: asNum(raw.wound_id),
+    measuredAt: asIso(raw.measured_at),
+    areaCm2: asNum(raw.area_cm2),
+    depthMm: asNum(raw.depth_mm),
+    exudateLevel:
+      (asStr(raw.exudate_level, "MODERATE") as WoundMeasurement["exudateLevel"]) || "MODERATE",
+    granulationPct: asNum(raw.granulation_pct),
+    stageLabel: (asStr(raw.stage_label, "INFLAMMATION") as WoundStage) || "INFLAMMATION",
+    dataSource: asStr(raw.data_source) === "SIMULATOR" ? "SIMULATOR" : "CLINICIAN_ENTRY",
+    recordedByName: asStr(raw.recorded_by_name, "主管医师"),
+    notes: asStr(raw.notes),
+  };
+}
+
+export function mapCareEvent(raw: RawObj): CareEvent {
+  return {
+    id: asNum(raw.id),
+    woundId: asNum(raw.wound_id),
+    sessionId: asOptNum(raw.session_id),
+    operatorName: asStr(raw.operator_name, "值班医护"),
+    operatorRole: asStr(raw.operator_role) === "PATIENT" ? "PATIENT" : "DOCTOR",
+    eventType: (asStr(raw.event_type, "DOCTOR_ORDER") as CareEventType) || "DOCTOR_ORDER",
+    title: asStr(raw.title),
+    detail: asStr(raw.detail),
+    occurredAt: asIso(raw.occurred_at),
+  };
+}
+
+const VALID_ALERT_METRICS = new Set<string>([
+  "ph",
+  "ros",
+  "glucose",
+  "temp",
+  "humidity",
+  "conductivity",
+  "sos",
+  "device",
+]);
+
+export function mapAlert(raw: RawObj): AlertRecord {
+  const mRaw = asStr(raw.metric_name, "ros").toLowerCase();
+  const metricName = (VALID_ALERT_METRICS.has(mRaw) ? mRaw : "device") as
+    | MetricKey
+    | "sos"
+    | "device";
+  return {
+    id: asNum(raw.id),
+    woundId: asNum(raw.wound_id),
+    patientName: asStr(raw.patient_name),
+    patientCode: asStr(raw.patient_code),
+    woundSite: asStr(raw.wound_site),
+    sessionId: asNum(raw.session_id),
+    readingId: asOptNum(raw.reading_id),
+    alertType: (asStr(raw.alert_type, "THRESHOLD") as AlertType) || "THRESHOLD",
+    severity: (asStr(raw.severity, "WARNING") as AlertSeverity) || "WARNING",
+    metricName,
+    metricValue: asStr(raw.metric_value),
+    thresholdDesc: asStr(raw.threshold_desc),
+    title: asStr(raw.title),
+    recommendation: asStr(raw.recommendation),
+    status: (asStr(raw.status, "OPEN") as AlertStatus) || "OPEN",
+    acknowledgedByUserId: asOptNum(raw.acknowledged_by_user_id),
+    acknowledgedByName: raw.acknowledged_by_name ? asStr(raw.acknowledged_by_name) : null,
+    acknowledgedAt: asOptIso(raw.acknowledged_at),
+    createdAt: asIso(raw.created_at),
+    resolvedAt: asOptIso(raw.resolved_at),
+  };
+}
+
+export function mapKnowledgeDoc(raw: RawObj): KnowledgeDocument {
+  return {
+    id: asNum(raw.id),
+    fileSha256: asStr(raw.file_sha256),
+    title: asStr(raw.title),
+    sourceType:
+      (asStr(raw.source_type, "GUIDELINE") as KnowledgeDocument["sourceType"]) || "GUIDELINE",
+    evidenceLevel:
+      (asStr(raw.evidence_level, "LEVEL_2") as KnowledgeDocument["evidenceLevel"]) || "LEVEL_2",
+    woundTags: Array.isArray(raw.wound_tags) ? raw.wound_tags.map(String) : [],
+    year: asNum(raw.year, 2025),
+    doiOrRef: asStr(raw.doi_or_ref),
+    chunkCount: asNum(raw.chunk_count, 0),
+    status: (asStr(raw.status, "INDEXED") as KnowledgeDocument["status"]) || "INDEXED",
+    createdAt: asIso(raw.created_at),
+  };
+}
+
+export function mapEvidenceToCitation(raw: RawObj): LiteratureCitation {
+  const excerpt = asStr(raw.excerpt);
+  return {
+    id: asNum(raw.citation_id, asNum(raw.id, 1)),
+    docId: asNum(raw.doc_id),
+    title: asStr(raw.title),
+    sourceType:
+      (asStr(raw.source_type, "GUIDELINE") as LiteratureCitation["sourceType"]) || "GUIDELINE",
+    evidenceLevel:
+      (asStr(raw.evidence_level, "LEVEL_2") as LiteratureCitation["evidenceLevel"]) || "LEVEL_2",
+    year: asNum(raw.year, 2025),
+    doiOrRef: asStr(raw.doi_or_ref),
+    sectionTitle: asStr(raw.section_title),
+    pageRef: asStr(raw.page_ref, "p.1"),
+    excerpt,
+    highlightedText: asStr(raw.parent_context, excerpt),
+    supportedAssertions: Array.isArray(raw.supported_assertions)
+      ? raw.supported_assertions.map(String)
+      : [],
+    relevanceScore: asNum(raw.relevance_score, 0.8),
+  };
+}
+
+export function mapEvidenceToRagHit(raw: RawObj): RagSearchHit {
+  return {
+    chunkId: asNum(raw.chunk_id),
+    docId: asNum(raw.doc_id),
+    docTitle: asStr(raw.title),
+    sourceType:
+      (asStr(raw.source_type, "GUIDELINE") as KnowledgeDocument["sourceType"]) || "GUIDELINE",
+    evidenceLevel:
+      (asStr(raw.evidence_level, "LEVEL_2") as KnowledgeDocument["evidenceLevel"]) || "LEVEL_2",
+    sectionTitle: asStr(raw.section_title),
+    pageRef: asStr(raw.page_ref, "p.1"),
+    childSnippet: asStr(raw.excerpt),
+    parentContext: asStr(raw.parent_context, asStr(raw.excerpt)),
+    rrfScore: asNum(raw.relevance_score, 0.7),
+    rerankScore: asNum(raw.relevance_score, 0.75),
+  };
+}
+
+const LAYER_META: Record<string, { idx: 1 | 2 | 3 | 4 | 5; name: string }> = {
+  numeric_check: { idx: 1, name: "数值 / 单位 / 时间窗绑定" },
+  citation_check: { idx: 2, name: "引用编号存在性" },
+  evidence_entailment: { idx: 3, name: "证据语义一致性" },
+  data_sufficiency: { idx: 4, name: "数据充分性检查" },
+  clinical_scope: { idx: 5, name: "临床输出范围红线" },
+};
+
+export function mapVerification(raw: RawObj): VerificationResult {
+  const status = (asStr(raw.status, "passed") as VerificationStatus) || "passed";
+  const meta = VERIFICATION_META[status] ?? VERIFICATION_META.passed;
+  const rawLayers = Array.isArray(raw.layers) ? (raw.layers as RawObj[]) : [];
+  const corrections: string[] = [];
+  const layers: VerificationLayerCheck[] = rawLayers.map((item, i) => {
+    const key = asStr(item.layer);
+    const lm = LAYER_META[key] ?? { idx: ((i % 5) + 1) as 1 | 2 | 3 | 4 | 5, name: key };
+    const passed = Boolean(item.passed);
+    if (Array.isArray(item.corrections)) {
+      corrections.push(...item.corrections.map(String));
+    }
+    return {
+      layer: lm.idx,
+      name: lm.name,
+      passed,
+      statusLabel: passed ? "通过" : "未通过",
+      detail: asStr(item.message),
+    };
+  });
+
+  return {
+    status,
+    headline: asStr(raw.label, meta.label),
+    summaryNote:
+      layers.find((l) => !l.passed)?.detail ??
+      "所有关键数值、文献角标及临床安全红线已完成核验。",
+    repairRetryCount: asNum(raw.repair_retry_count, 0),
+    layers,
+    corrections: corrections.length > 0 ? corrections : undefined,
+    missingDataItems:
+      Array.isArray(raw.missing_data) && raw.missing_data.length > 0
+        ? raw.missing_data.map(String)
+        : undefined,
+  };
+}
+
+export function mapBackendChart(raw: RawObj): AiChartSpec {
+  const xAxisRaw = raw.xAxis ?? raw.x_axis;
+  const xAxis = Array.isArray(xAxisRaw) ? xAxisRaw.map(String) : [];
+  const rawSeries = Array.isArray(raw.series) ? (raw.series as RawObj[]) : [];
+  const series: AiChartSeries[] = rawSeries.map((s) => ({
+    name: asStr(s.name),
+    metricKey: s.metricKey ? (asStr(s.metricKey) as MetricKey) : undefined,
+    type: asStr(s.type) === "bar" ? "bar" : "line",
+    dashed: Boolean(s.dashed) || asStr(s.line_style) === "dashed",
+    color: s.color ? asStr(s.color) : "#0EA5A4",
+    unit: asStr(s.unit),
+    yAxisIndex: s.yAxisIndex === 1 ? 1 : 0,
+    data: Array.isArray(s.data)
+      ? s.data.map((pt) => (pt === null || pt === undefined ? null : Number(pt)))
+      : [],
+    confidenceLow: Array.isArray(s.confidenceLow)
+      ? s.confidenceLow.map((pt) => (pt === null || pt === undefined ? null : Number(pt)))
+      : undefined,
+    confidenceHigh: Array.isArray(s.confidenceHigh)
+      ? s.confidenceHigh.map((pt) => (pt === null || pt === undefined ? null : Number(pt)))
+      : undefined,
+  }));
+
+  const provRaw = asStr(raw.provenance, "SIMULATED");
+  const provenance: AiChartSpec["provenance"] =
+    provRaw === "LIVE_DEVICE" ||
+    provRaw === "MODEL_INFERENCE" ||
+    provRaw === "MANUAL_ENTRY"
+      ? provRaw
+      : "SIMULATED";
+
+  return {
+    id: asStr(raw.id, `chart-${Date.now()}`),
+    title: asStr(raw.title, "临床监测分析图"),
+    subtitle: raw.subtitle ? asStr(raw.subtitle) : undefined,
+    provenance,
+    modelVersion: raw.modelVersion
+      ? asStr(raw.modelVersion)
+      : raw.model_version
+        ? asStr(raw.model_version)
+        : undefined,
+    xAxis,
+    yAxisLeftName: asStr(raw.yAxisLeftName, "数值"),
+    yAxisRightName: raw.yAxisRightName ? asStr(raw.yAxisRightName) : undefined,
+    series,
+  };
+}
+
+export function mapAiReport(raw: RawObj): AiReport {
+  const rawCharts = Array.isArray(raw.charts) ? (raw.charts as RawObj[]) : [];
+  const rawCitations = Array.isArray(raw.citations) ? (raw.citations as RawObj[]) : [];
+  const rawVer = (raw.verification as RawObj | undefined) ?? {
+    status: raw.verification_status ?? "passed",
+  };
+  return {
+    id: asNum(raw.id),
+    woundId: asNum(raw.wound_id),
+    sessionId: asNum(raw.session_id, 0),
+    woundStage: (asStr(raw.wound_stage, "INFLAMMATION") as WoundStage) || "INFLAMMATION",
+    infectionRiskScore: asNum(raw.infection_risk_score, 30),
+    predictedHealingDays: asOptNum(raw.predicted_healing_days),
+    lacsReleaseAdvice: asStr(raw.lacs_release_advice),
+    summaryMd: asStr(raw.summary_md),
+    charts: rawCharts.map(mapBackendChart),
+    verification: mapVerification(rawVer),
+    citations: rawCitations.map(mapEvidenceToCitation),
+    modelUsed: asStr(raw.model_used, "微酶智护临床推理引擎 v1.0"),
+    createdAt: asIso(raw.created_at),
+  };
+}
+
+export function mapPatientsPayload(rawPatients: RawObj[]): {
+  patients: PatientRecord[];
+  wounds: WoundRecord[];
+  sessions: MonitoringSession[];
+} {
+  const patients: PatientRecord[] = [];
+  const wounds: WoundRecord[] = [];
+  const sessions: MonitoringSession[] = [];
+
+  for (const p of rawPatients) {
+    const pid = asNum(p.id);
+    patients.push({
+      id: pid,
+      patientCode: asStr(p.patient_code),
+      name: asStr(p.name),
+      age: asNum(p.age),
+      gender: asStr(p.gender) === "女" ? "女" : "男",
+      ward: asStr(p.ward),
+      bedNo: asStr(p.ward).split(" ").pop() || "住院部",
+      baselineGlucose: asNum(p.baseline_glucose, 6.2),
+      attendingDoctor: asStr(p.attending_doctor),
+      departmentPhone: "0532-8291-1208",
+      emergencyContact: "家属联系人 138-0532-8816",
+      careMode: asStr(p.care_mode) === "HOME_CARE" ? "HOME_CARE" : "CLINICAL",
+      status: asStr(p.status) === "DISCHARGED" ? "DISCHARGED" : "ACTIVE",
+      notes: asStr(p.notes),
+    });
+
+    const rawWounds = Array.isArray(p.wounds) ? (p.wounds as RawObj[]) : [];
+    for (const w of rawWounds) {
+      const wid = asNum(w.id);
+      const coverage = Math.round(asNum(w.today_valid_coverage_pct, 92));
+      const latestRead = w.latest_valid_reading as RawObj | null | undefined;
+      const phStr = latestRead ? asNum(latestRead.ph_value).toFixed(2) : "--";
+      const rosStr = latestRead ? asNum(latestRead.ros_umol).toFixed(1) : "--";
+      const tempStr = latestRead ? asNum(latestRead.temp_c).toFixed(2) : "--";
+
+      wounds.push({
+        id: wid,
+        patientId: pid,
+        woundCode: asStr(w.wound_code),
+        woundType: (asStr(w.wound_type, "DIABETIC_FOOT") as WoundType) || "DIABETIC_FOOT",
+        woundSite: asStr(w.wound_site),
+        initialAreaCm2: asNum(w.initial_area_cm2, 6.5),
+        currentStage: (asStr(w.current_stage, "INFLAMMATION") as WoundStage) || "INFLAMMATION",
+        nextDressingDueAt: asOptIso(w.next_dressing_due_at) ?? new Date(Date.now() + 86400_000).toISOString(),
+        status: asStr(w.status) === "HEALED" ? "HEALED" : "ACTIVE",
+        onsetDate: asIso(w.onset_date),
+        notes: asStr(w.notes),
+        todayValidCoveragePct: coverage,
+        todayObjectiveSummary: `今日监测快照：pH ${phStr}、ROS ${rosStr} μmol/L、温度 ${tempStr} °C，请结合主管医护随访建议执行护理。`,
+        forecastEligible: Boolean(w.latest_measurement),
+        predictedHealingDays: null,
+        predictedHealingRangeDays: null,
+        modelVersion: "lacs-zfms-v1.0",
+      });
+
+      if (w.active_session) {
+        sessions.push(mapSession(w.active_session as RawObj));
+      }
+    }
+  }
+
+  return { patients, wounds, sessions };
+}

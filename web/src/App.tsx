@@ -1,4 +1,4 @@
-import type { ReactNode } from "react";
+import { useEffect, type ReactNode } from "react";
 import { BrowserRouter, Navigate, Route, Routes } from "react-router-dom";
 import { ClinicianLayout } from "@/components/layout/ClinicianLayout";
 import { AiAnalysisCenter } from "@/features/ai/AiAnalysisCenter";
@@ -9,6 +9,7 @@ import { PatientMobileView } from "@/features/patients/PatientMobileView";
 import { ShowcaseScreen } from "@/features/showcase/ShowcaseScreen";
 import { LoginPage } from "@/pages/LoginPage";
 import { useAuthStore, type UserRole } from "@/stores/authStore";
+import { useTelemetryStore } from "@/stores/telemetryStore";
 
 function RequireAuth({
   allowedRoles,
@@ -44,6 +45,20 @@ function PatientRouteWrapper() {
 
 export default function App() {
   const user = useAuthStore((s) => s.user);
+  const token = useAuthStore((s) => s.token);
+  const hydrateFromBackend = useTelemetryStore((s) => s.hydrateFromBackend);
+  const connectWebSocket = useTelemetryStore((s) => s.connectWebSocket);
+  const disconnectWebSocket = useTelemetryStore((s) => s.disconnectWebSocket);
+
+  useEffect(() => {
+    if (token && user) {
+      void hydrateFromBackend(token, user.role);
+      connectWebSocket(token);
+      return () => disconnectWebSocket();
+    }
+    disconnectWebSocket();
+    return undefined;
+  }, [token, user, hydrateFromBackend, connectWebSocket, disconnectWebSocket]);
 
   return (
     <BrowserRouter>

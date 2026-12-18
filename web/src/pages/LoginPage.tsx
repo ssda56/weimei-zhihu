@@ -11,7 +11,7 @@ import {
   Stethoscope,
   User,
 } from "lucide-react";
-import { DEMO_ACCOUNTS, loginApi } from "@/api/service";
+import { DEMO_ACCOUNTS, loginApi, registerApi, USE_MOCK_DATA } from "@/api/service";
 import {
   BiosignalWave,
   NanozymeLatticeBg,
@@ -53,17 +53,39 @@ export function LoginPage() {
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
     if (mode === "register") {
-      const demo = DEMO_ACCOUNTS[registerRole];
-      setAuth(`mock-jwt-reg-${Date.now()}`, {
-        ...demo.user,
-        username: username.trim() || demo.username,
-        fullName: fullName.trim() || demo.user.fullName,
-        role: registerRole,
-      });
-      navigate(
-        registerRole === "PATIENT" ? "/patient/overview" : "/clinician/monitor",
-        { replace: true },
-      );
+      setError(null);
+      setLoading(true);
+      try {
+        if (!USE_MOCK_DATA) {
+          const res = await registerApi({
+            username: username.trim(),
+            password,
+            fullName: fullName.trim() || username.trim(),
+            role: registerRole,
+          });
+          setAuth(res.token, res.user);
+          navigate(
+            res.user.role === "PATIENT" ? "/patient/overview" : "/clinician/monitor",
+            { replace: true },
+          );
+          return;
+        }
+        const demo = DEMO_ACCOUNTS[registerRole];
+        setAuth(`mock-jwt-reg-${Date.now()}`, {
+          ...demo.user,
+          username: username.trim() || demo.username,
+          fullName: fullName.trim() || demo.user.fullName,
+          role: registerRole,
+        });
+        navigate(
+          registerRole === "PATIENT" ? "/patient/overview" : "/clinician/monitor",
+          { replace: true },
+        );
+      } catch (err) {
+        setError(err instanceof Error ? err.message : "注册失败，请检查输入信息");
+      } finally {
+        setLoading(false);
+      }
       return;
     }
     await performLogin(username, password);

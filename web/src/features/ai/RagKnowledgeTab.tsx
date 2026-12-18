@@ -36,19 +36,24 @@ export function RagKnowledgeTab() {
     }
   };
 
-  const handleMockUpload = async (fileName: string) => {
-    setUploadStatus(`正在解析 ${fileName} 并计算 SHA-256 去重与 Parent-Child 分块...`);
-    const res = await uploadKnowledgeDocApi(
-      fileName,
-      "SCI_PAPER",
-      "LEVEL_2",
-      docs,
-    );
-    if (res.duplicate) {
-      setUploadStatus(`已触发 file_sha256 去重拦截：文献《${res.doc.title}》已在知识库中，跳过重复入库。`);
-    } else {
-      addKnowledgeDoc(res.doc);
-      setUploadStatus(`入库成功：《${res.doc.title}》已切分 ${res.doc.chunkCount} 个 Parent-Child 片段并写入混合索引。`);
+  const handleUpload = async (fileOrName: File | string) => {
+    const label = fileOrName instanceof File ? fileOrName.name : fileOrName;
+    setUploadStatus(`正在解析 ${label} 并执行指纹去重与分段索引...`);
+    try {
+      const res = await uploadKnowledgeDocApi(
+        fileOrName,
+        "SCI_PAPER",
+        "LEVEL_2",
+        docs,
+      );
+      if (res.duplicate) {
+        setUploadStatus(`已触发重复文献拦截：《${res.doc.title}》已在知识库中，跳过重复入库。`);
+      } else {
+        addKnowledgeDoc(res.doc);
+        setUploadStatus(`入库成功：《${res.doc.title}》已切分 ${res.doc.chunkCount} 个知识片段并完成索引。`);
+      }
+    } catch (err) {
+      setUploadStatus(err instanceof Error ? `入库失败：${err.message}` : "文献入库失败，请重试。");
     }
   };
 
@@ -57,7 +62,7 @@ export function RagKnowledgeTab() {
     setIsDragging(false);
     const file = e.dataTransfer.files[0];
     if (file) {
-      void handleMockUpload(file.name);
+      void handleUpload(file);
     }
   };
 
@@ -70,10 +75,10 @@ export function RagKnowledgeTab() {
             <div>
               <h3 className="text-sm font-semibold text-ink-primary flex items-center gap-2">
                 <Database className="w-4 h-4 text-brand" />
-                独立医学知识库 (`t_knowledge_doc`)
+                独立医学文献知识库
               </h3>
               <p className="text-[11px] text-ink-secondary mt-0.5">
-                模块与 AI 编排彻底解耦 · 支持 file_sha256 去重与断网零报错降级 BM25-Only
+                支持文献自动去重、分层切片与离线安全检索，保障临床引用可溯源
               </p>
             </div>
             <SegmentedTabs<"HYBRID" | "BM25_ONLY">
@@ -115,7 +120,7 @@ export function RagKnowledgeTab() {
                   className="hidden"
                   onChange={(e) => {
                     const f = e.target.files?.[0];
-                    if (f) void handleMockUpload(f.name);
+                    if (f) void handleUpload(f);
                   }}
                 />
               </label>
@@ -123,10 +128,10 @@ export function RagKnowledgeTab() {
                 size="xs"
                 variant="secondary"
                 onClick={() =>
-                  void handleMockUpload("2026_慢性难愈合创面纳米酶敷料临床转化专家共识.pdf")
+                  void handleUpload("2026_慢性难愈合创面纳米酶敷料临床转化专家共识.md")
                 }
               >
-                模拟上传新共识 PDF
+                导入示例专家共识
               </Button>
             </div>
             {uploadStatus ? (

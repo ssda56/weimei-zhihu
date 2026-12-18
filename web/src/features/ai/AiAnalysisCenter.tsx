@@ -7,7 +7,7 @@ import {
   ShieldCheck,
   Sparkles,
 } from "lucide-react";
-import { streamAiAnalysis } from "@/api/service";
+import { generateAiReportApi, streamAiAnalysis, USE_MOCK_DATA } from "@/api/service";
 import {
   VERIFICATION_META,
   WOUND_STAGE_LABELS,
@@ -203,8 +203,18 @@ export function AiAnalysisCenter() {
     void runAnalysis(question);
   };
 
-  const handleSaveLatestAsReport = (msg: AiMessage) => {
+  const handleSaveLatestAsReport = async (msg: AiMessage) => {
     if (!msg.verification) return;
+    if (!USE_MOCK_DATA) {
+      try {
+        const persisted = await generateAiReportApi(wound.id);
+        addAiReport(wound.id, persisted);
+        setSavedNotice("已通过后端校验并持久化保存至该创面「AI 报告」历史列表！");
+        return;
+      } catch {
+        // fallback to local archival if offline
+      }
+    }
     addAiReport(wound.id, {
       id: Math.floor(4000 + Math.random() * 5000),
       woundId: wound.id,

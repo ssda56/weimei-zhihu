@@ -4,6 +4,19 @@ import {
   encodeTelemetryHexFrame,
   physicalToRawElectrochemical,
 } from "@/api/hexProtocol";
+import { mapAlert, mapReading } from "@/api/mappers";
+import {
+  createCareEventApi,
+  createMeasurementApi,
+  createMonitoringSessionApi,
+  fetchBootstrapData,
+  injectSimulatorApi,
+  toggleSimulatorStreamApi,
+  triggerSosApi,
+  updateAlertStatusApi,
+  USE_MOCK_DATA,
+} from "@/api/service";
+import { useUiStore } from "@/stores/uiStore";
 import {
   generateInitialAiReports,
   generateInitialSeries,
@@ -104,6 +117,7 @@ export interface InjectReadingInput {
 
 interface TelemetryState {
   wsConnected: boolean;
+  hydrated: boolean;
   autoStreamEnabled: boolean;
   patients: PatientRecord[];
   wounds: WoundRecord[];
@@ -120,6 +134,11 @@ interface TelemetryState {
   hexLogs: HexFrameLogEntry[];
   /** Monotonic tick counter incremented on live pushes */
   liveTick: number;
+
+  // Backend integration actions
+  hydrateFromBackend: (token: string, role: UserRole) => Promise<void>;
+  connectWebSocket: (token: string) => void;
+  disconnectWebSocket: () => void;
 
   // Actions
   setAutoStreamEnabled: (enabled: boolean) => void;
@@ -177,9 +196,13 @@ let nextMeasurementId = 1500;
 let nextSessionId = 600;
 let nextPatchId = 500;
 
+let activeWs: WebSocket | null = null;
+let wsPingTimer: number | null = null;
+
 export const useTelemetryStore = create<TelemetryState>((set, get) => ({
-  wsConnected: true,
-  autoStreamEnabled: true,
+  wsConnected: USE_MOCK_DATA,
+  hydrated: USE_MOCK_DATA,
+  autoStreamEnabled: USE_MOCK_DATA,
   patients: INITIAL_PATIENTS,
   wounds: INITIAL_WOUNDS,
   devices: INITIAL_DEVICES,
@@ -195,7 +218,162 @@ export const useTelemetryStore = create<TelemetryState>((set, get) => ({
   hexLogs: seed.hexLogs,
   liveTick: 0,
 
-  setAutoStreamEnabled: (enabled) => set({ autoStreamEnabled: enabled }),
+  hydrateFromBackend: async (token, role) => {
+    if (USE_MOCK_DATA) return;
+    try {
+      const bundle = await fetchBootstrapData(token, role);
+      const hexLogs: HexFrameLogEntry[] = [];
+      for (const w of bundle.wounds) {
+        const list = bundle.readingsByWound[w.id] ?? [];
+        const session = bundle.sessions.find((s) => s.woundId === w.id && s.status === "ACTIVE");
+        const device = bundle.devices.find((d) => d.id === session?.deviceId);
+        for (const r of list.slice(-6)) {
+          if (!r.rawHexFrame) continue;
+          hexLogs.push({
+            id: `hex-db-${r.id}`,
+            timestamp: r.recordedAt,
+            deviceUid: device?.deviceUid ?? `DEV-${session?.deviceId ?? w.id}`,
+            seqNo: r.seqNo,
+            hexFrame: r.rawHexFrame,
+            crcValid: true,
+            dedupStatus: "ACCEPTED",
+            qualityStatus: r.qualityStatus,
+            latencyMs: 14,
+            summary: `pH ${r.phValue?.toFixed(2) ?? "--"} | ROS ${r.rosUmol?.toFixed(1) ?? "--"}`,
+          });
+        }
+      }
+      hexLogs.sort((a, b) => (a.timestamp < b.timestamp ? 1 : -1));
+      set({
+        ...bundle,
+        hexLogs: hexLogs.slice(0, 40),
+        hydrated: true,
+        liveTick: get().liveTick + 1,
+      });
+      if (bundle.wounds.length > 0) {
+        const curId = useUiStore.getState().selectedWoundId;
+        if (!bundle.wounds.some((w) => w.id === curId)) {
+          useUiStore.getState().setSelectedWoundId(bundle.wounds[0].id);
+        }
+      }
+    } catch {
+      // Keep current store state if network is momentarily unavailable
+    }
+  },
+
+  connectWebSocket: (token) => {
+    if (USE_MOCK_DATA) return;
+    get().disconnectWebSocket();
+    const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
+    const url = `${proto}//${window.location.host}/api/v1/ws/telemetry?token=${encodeURIComponent(token)}`;
+    try {
+      const ws = new WebSocket(url);
+      activeWs = ws;
+      ws.onopen = () => {
+        set({ wsConnected: true });
+        wsPingTimer = window.setInterval(() => {
+          if (ws.readyState === WebSocket.OPEN) ws.send("ping");
+        }, 25000);
+      };
+      ws.onclose = () => {
+        set({ wsConnected: false });
+        if (wsPingTimer !== null) {
+          window.clearInterval(wsPingTimer);
+          wsPingTimer = null;
+        }
+      };
+      ws.onerror = () => set({ wsConnected: false });
+      ws.onmessage = (evt) => {
+        try {
+          const msg = JSON.parse(String(evt.data)) as {
+            event?: string;
+            wound_id?: number;
+            data?: Record<string, unknown>;
+          };
+          if (!msg.event || !msg.data) return;
+
+          if (msg.event === "telemetry" && msg.wound_id) {
+            const wid = Number(msg.wound_id);
+            const rawReading = (msg.data.reading as Record<string, unknown> | undefined) ?? msg.data;
+            const mapped = mapReading({ ...rawReading, kinetics: msg.data.kinetics ?? rawReading.kinetics });
+            set((state) => {
+              const prevList = state.readingsByWound[wid] ?? [];
+              if (prevList.some((r) => r.id === mapped.reading.id)) return state;
+              const prevKin = state.kineticsByWound[wid] ?? [];
+              const nextKinList = mapped.kinetics ? [...prevKin.slice(-119), mapped.kinetics] : prevKin;
+              const hexEntry: HexFrameLogEntry | null = mapped.reading.rawHexFrame
+                ? {
+                    id: `hex-ws-${mapped.reading.id}`,
+                    timestamp: mapped.reading.recordedAt,
+                    deviceUid: String(msg.data?.device_uid ?? `DEV-${wid}`),
+                    seqNo: mapped.reading.seqNo,
+                    hexFrame: mapped.reading.rawHexFrame,
+                    crcValid: true,
+                    dedupStatus: "ACCEPTED",
+                    qualityStatus: mapped.reading.qualityStatus,
+                    latencyMs: 12,
+                    summary: `pH ${mapped.reading.phValue?.toFixed(2) ?? "--"} | ROS ${mapped.reading.rosUmol?.toFixed(1) ?? "--"}`,
+                  }
+                : null;
+              return {
+                readingsByWound: {
+                  ...state.readingsByWound,
+                  [wid]: [...prevList.slice(-119), mapped.reading],
+                },
+                kineticsByWound: {
+                  ...state.kineticsByWound,
+                  [wid]: nextKinList,
+                },
+                wounds: mapped.kinetics
+                  ? state.wounds.map((w) =>
+                      w.id === wid ? { ...w, currentStage: mapped.kinetics!.woundStage } : w,
+                    )
+                  : state.wounds,
+                hexLogs: hexEntry ? [hexEntry, ...state.hexLogs].slice(0, 40) : state.hexLogs,
+                liveTick: state.liveTick + 1,
+              };
+            });
+          } else if (msg.event === "alert" || msg.event === "sos") {
+            const alert = mapAlert(msg.data);
+            set((state) => ({
+              alerts: [alert, ...state.alerts.filter((a) => a.id !== alert.id)],
+              liveTick: state.liveTick + 1,
+            }));
+          } else if (msg.event === "alert_updated") {
+            const updated = mapAlert(msg.data);
+            set((state) => ({
+              alerts: state.alerts.map((a) => (a.id === updated.id ? updated : a)),
+              liveTick: state.liveTick + 1,
+            }));
+          }
+        } catch {
+          // ignore malformed frames
+        }
+      };
+    } catch {
+      set({ wsConnected: false });
+    }
+  },
+
+  disconnectWebSocket: () => {
+    if (wsPingTimer !== null) {
+      window.clearInterval(wsPingTimer);
+      wsPingTimer = null;
+    }
+    if (activeWs) {
+      activeWs.close();
+      activeWs = null;
+    }
+    set({ wsConnected: false });
+  },
+
+  setAutoStreamEnabled: (enabled) => {
+    set({ autoStreamEnabled: enabled });
+    if (!USE_MOCK_DATA) {
+      const wid = useUiStore.getState().selectedWoundId;
+      void toggleSimulatorStreamApi(enabled ? "start" : "stop", wid).catch(() => {});
+    }
+  },
 
   tickLiveTelemetry: () => {
     const state = get();
@@ -491,6 +669,23 @@ export const useTelemetryStore = create<TelemetryState>((set, get) => ({
       liveTick: state.liveTick + 1,
     });
 
+    if (!USE_MOCK_DATA) {
+      void injectSimulatorApi({
+        woundId: wound.id,
+        deviceUid: device.deviceUid,
+        customMetrics: {
+          ph: input.ph,
+          ros: input.ros,
+          glucose: input.glucose,
+          temp: input.temp,
+          humidity: input.humidity,
+          conductivity: input.conductivity,
+        },
+        injectSuspect: input.faultSuspect,
+        injectBadCrc: input.faultCrcFail,
+      }).catch(() => {});
+    }
+
     return {
       accepted: true,
       reason: `帧 #${seqNo} CRC-16 通过，已入库并完成 Kalman + LACS/ZFMs 推演`,
@@ -527,6 +722,15 @@ export const useTelemetryStore = create<TelemetryState>((set, get) => ({
           : a,
       ),
     }));
+    if (!USE_MOCK_DATA) {
+      void updateAlertStatusApi(alertId, "ACKNOWLEDGED")
+        .then((updated) =>
+          set((state) => ({
+            alerts: state.alerts.map((a) => (a.id === updated.id ? updated : a)),
+          })),
+        )
+        .catch(() => {});
+    }
   },
 
   resolveAlert: (alertId) => {
@@ -542,13 +746,30 @@ export const useTelemetryStore = create<TelemetryState>((set, get) => ({
           : a,
       ),
     }));
+    if (!USE_MOCK_DATA) {
+      void updateAlertStatusApi(alertId, "RESOLVED")
+        .then((updated) =>
+          set((state) => ({
+            alerts: state.alerts.map((a) => (a.id === updated.id ? updated : a)),
+          })),
+        )
+        .catch(() => {});
+    }
   },
 
   submitPatientSos: async ({ woundId, symptomTags, note, simulateFailure }) => {
-    await new Promise((r) => setTimeout(r, 650));
     if (simulateFailure) {
+      await new Promise((r) => setTimeout(r, 450));
       throw new Error("网络连接中断，未能将 SOS 求助送达值班站，请重试或直接拨打科室电话。");
     }
+    if (!USE_MOCK_DATA) {
+      const alert = await triggerSosApi(woundId, symptomTags, note);
+      set((state) => ({
+        alerts: [alert, ...state.alerts.filter((a) => a.id !== alert.id)],
+      }));
+      return alert;
+    }
+    await new Promise((r) => setTimeout(r, 650));
     const state = get();
     const wound = state.wounds.find((w) => w.id === woundId) ?? state.wounds[3];
     const patient = state.patients.find((p) => p.id === wound.patientId);
@@ -608,9 +829,10 @@ export const useTelemetryStore = create<TelemetryState>((set, get) => ({
 
   addWoundMeasurement: (woundId, entry) => {
     nextMeasurementId += 1;
+    const tempId = nextMeasurementId;
     const item: WoundMeasurement = {
       ...entry,
-      id: nextMeasurementId,
+      id: tempId,
       woundId,
     };
     set((state) => ({
@@ -619,6 +841,20 @@ export const useTelemetryStore = create<TelemetryState>((set, get) => ({
         [woundId]: [...(state.measurementsByWound[woundId] ?? []), item],
       },
     }));
+    if (!USE_MOCK_DATA) {
+      void createMeasurementApi(woundId, entry)
+        .then((saved) =>
+          set((state) => ({
+            measurementsByWound: {
+              ...state.measurementsByWound,
+              [woundId]: (state.measurementsByWound[woundId] ?? []).map((m) =>
+                m.id === tempId ? saved : m,
+              ),
+            },
+          })),
+        )
+        .catch(() => {});
+    }
   },
 
   addCareEvent: (woundId, entry) => {
@@ -627,8 +863,9 @@ export const useTelemetryStore = create<TelemetryState>((set, get) => ({
       (s) => s.woundId === woundId && s.status === "ACTIVE",
     );
     nextCareEventId += 1;
+    const tempId = nextCareEventId;
     const item: CareEvent = {
-      id: nextCareEventId,
+      id: tempId,
       woundId,
       sessionId: session?.id ?? null,
       operatorName: entry.operatorName,
@@ -644,6 +881,24 @@ export const useTelemetryStore = create<TelemetryState>((set, get) => ({
         [woundId]: [item, ...(state.careEventsByWound[woundId] ?? [])],
       },
     });
+    if (!USE_MOCK_DATA) {
+      void createCareEventApi(woundId, {
+        eventType: entry.eventType,
+        title: entry.title,
+        detail: entry.detail,
+      })
+        .then((saved) =>
+          set((cur) => ({
+            careEventsByWound: {
+              ...cur.careEventsByWound,
+              [woundId]: (cur.careEventsByWound[woundId] ?? []).map((ev) =>
+                ev.id === tempId ? saved : ev,
+              ),
+            },
+          })),
+        )
+        .catch(() => {});
+    }
   },
 
   replacePatchSession: (woundId, patchSn, batchNo, operatorName) => {
@@ -652,6 +907,17 @@ export const useTelemetryStore = create<TelemetryState>((set, get) => ({
     const oldSession = state.sessions.find(
       (s) => s.woundId === woundId && s.status === "ACTIVE",
     );
+    if (!USE_MOCK_DATA && oldSession) {
+      const unusedPatch = state.patches.find((p) => p.status === "UNUSED");
+      if (unusedPatch) {
+        void createMonitoringSessionApi({
+          woundId,
+          deviceId: oldSession.deviceId,
+          patchId: unusedPatch.id,
+          detail: `更换贴片 ${unusedPatch.patchSn}（批次 ${unusedPatch.batchNo}）`,
+        }).catch(() => {});
+      }
+    }
 
     nextPatchId += 1;
     const newPatch: PatchRecord = {
