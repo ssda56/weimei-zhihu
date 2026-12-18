@@ -24,7 +24,11 @@ from app.schemas.telemetry import (
 from app.services.telemetry.consumers.alert_engine import evaluate_alerts
 from app.services.telemetry.consumers.analytics import run_kinetics_assessment
 from app.services.telemetry.consumers.broker import TelemetryBroker
-from app.services.telemetry.normalizer import DeviceKalmanBank, TelemetryNormalizer
+from app.services.telemetry.normalizer import (
+    DeviceKalmanBank,
+    ScalarKalmanState,
+    TelemetryNormalizer,
+)
 from app.services.telemetry.parser import TelemetryParseError, parse_envelope
 from app.services.telemetry.persistence import persist_reading
 from app.services.telemetry.schemas import RawTelemetryEnvelope
@@ -224,11 +228,12 @@ class TelemetryPipeline:
         committed_cum_release = 0.0
         committed_wound_stage = ""
         is_out_of_order = False
+        effective_is_historical_backfill = is_historical_backfill
         latest_session_recorded_at: datetime | None = None
 
         async with self._acquire_session_lock(target_session_id):
-            # End any read-only snapshot from pre-lock validation so we observe the
-            # latest committed readings & cumulative LACS release inside the critical section.
+            # End any read-only snapshot from pre-lock validation so row locks acquire first
+            # and InnoDB REPEATABLE READ establishes a fresh snapshot after acquiring locks.
             if (
                 session.in_transaction()
                 and not session.new
@@ -237,53 +242,77 @@ class TelemetryPipeline:
             ):
                 await session.rollback()
 
-            existing_in_lock = await session.scalar(
-                select(SensorReading).where(
-                    SensorReading.session_id == target_session_id,
-                    SensorReading.seq_no == frame.seq_no,
-                )
-            )
-            if existing_in_lock is not None:
-                return self._duplicate_response(
-                    existing_in_lock,
-                    is_historical_backfill=is_historical_backfill,
-                )
-
-            device = await session.get(Device, target_device_id)
-            monitoring_session = await session.get(MonitoringSession, target_session_id)
-            wound = await session.get(Wound, target_wound_id)
-            if device is None or monitoring_session is None or wound is None:
-                raise HTTPException(
-                    status_code=status.HTTP_404_NOT_FOUND,
-                    detail="Target device, monitoring session, or wound no longer exists",
-                )
-
-            effective_recorded_at = (
-                frame.captured_at or envelope.captured_at or envelope.received_at
-            )
-            latest_session_recorded_at = await session.scalar(
-                select(func.max(SensorReading.recorded_at)).where(
-                    SensorReading.session_id == target_session_id
-                )
-            )
-            is_out_of_order = (
-                latest_session_recorded_at is not None
-                and effective_recorded_at < latest_session_recorded_at
-            )
-            is_live_latest = (
-                (not is_historical_backfill)
-                and (monitoring_session.status == "ACTIVE")
-                and (not is_out_of_order)
-            )
-            normalized, kalman_candidates = self.normalizer.normalize_with_candidate(
-                device_id=device.id,
-                session_id=target_session_id,
-                frame=frame,
-                envelope=envelope,
-                allow_kalman_update=is_live_latest,
-            )
+            use_row_locks = session.get_bind().dialect.name != "sqlite"
+            kalman_candidates: dict[str, ScalarKalmanState] = {}
 
             try:
+                # Strict lock order identical to clinical_service.create_monitoring_session:
+                # 1) t_wound -> 2) t_device -> 3) t_monitoring_session (deadlock-free on MySQL).
+                wound_stmt = select(Wound).where(Wound.id == target_wound_id)
+                if use_row_locks:
+                    wound_stmt = wound_stmt.with_for_update()
+                wound = await session.scalar(wound_stmt)
+
+                device_stmt = select(Device).where(Device.id == target_device_id)
+                if use_row_locks:
+                    device_stmt = device_stmt.with_for_update()
+                device = await session.scalar(device_stmt)
+
+                session_stmt = select(MonitoringSession).where(
+                    MonitoringSession.id == target_session_id
+                )
+                if use_row_locks:
+                    session_stmt = session_stmt.with_for_update()
+                monitoring_session = await session.scalar(session_stmt)
+
+                if device is None or monitoring_session is None or wound is None:
+                    await session.rollback()
+                    raise HTTPException(
+                        status_code=status.HTTP_404_NOT_FOUND,
+                        detail="Target device, monitoring session, or wound no longer exists",
+                    )
+
+                effective_is_historical_backfill = (
+                    is_historical_backfill or monitoring_session.status != "ACTIVE"
+                )
+
+                # Secondary idempotency check AFTER acquiring row locks so concurrent duplicates
+                # observe all committed rows before touching Kalman or DB writes.
+                existing_in_lock = await session.scalar(
+                    select(SensorReading).where(
+                        SensorReading.session_id == target_session_id,
+                        SensorReading.seq_no == frame.seq_no,
+                    )
+                )
+                if existing_in_lock is not None:
+                    dup_resp = self._duplicate_response(
+                        existing_in_lock,
+                        is_historical_backfill=effective_is_historical_backfill,
+                    )
+                    await session.rollback()
+                    return dup_resp
+
+                effective_recorded_at = (
+                    frame.captured_at or envelope.captured_at or envelope.received_at
+                )
+                latest_session_recorded_at = await session.scalar(
+                    select(func.max(SensorReading.recorded_at)).where(
+                        SensorReading.session_id == target_session_id
+                    )
+                )
+                is_out_of_order = (
+                    latest_session_recorded_at is not None
+                    and effective_recorded_at < latest_session_recorded_at
+                )
+                is_live_latest = (not effective_is_historical_backfill) and (not is_out_of_order)
+                normalized, kalman_candidates = self.normalizer.normalize_with_candidate(
+                    device_id=device.id,
+                    session_id=target_session_id,
+                    frame=frame,
+                    envelope=envelope,
+                    allow_kalman_update=is_live_latest,
+                )
+
                 reading = await persist_reading(
                     session,
                     normalized,
@@ -316,11 +345,11 @@ class TelemetryPipeline:
                     raise
                 return self._duplicate_response(
                     existing_dup,
-                    is_historical_backfill=is_historical_backfill,
+                    is_historical_backfill=effective_is_historical_backfill,
                 )
             except BaseException:
-                # Roll back DB on any failure or task cancellation; candidate Kalman state
-                # is discarded so in-memory filter state stays strictly consistent with DB.
+                # Roll back DB on any failure or task cancellation; row locks are released and
+                # candidate Kalman state is discarded so memory stays strictly consistent with DB.
                 with contextlib.suppress(Exception):
                     await session.rollback()
                 raise
@@ -362,7 +391,7 @@ class TelemetryPipeline:
                     reading_id=reading.id,
                     error=str(exc),
                 )
-        elif is_out_of_order and not is_historical_backfill:
+        elif is_out_of_order and not effective_is_historical_backfill:
             logger.info(
                 "telemetry_out_of_order_backfill_persisted",
                 session_id=reading.session_id,

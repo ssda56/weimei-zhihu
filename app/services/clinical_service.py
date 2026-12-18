@@ -1,5 +1,6 @@
 """Clinical profile, wound measurement, care event, and ternary monitoring session services."""
 
+import contextlib
 import json
 from datetime import timedelta
 
@@ -388,27 +389,55 @@ async def create_wound_measurement(
     req: WoundMeasurementCreateRequest,
 ) -> WoundMeasurementResponse:
     """Record a clinician wound measurement and resolve authoritative wound stage."""
+    wound_id = wound.id
     measured_at = to_mysql_naive(req.measured_at) or now_mysql_naive()
-    measurement = WoundMeasurement(
-        wound_id=wound.id,
-        measured_at=measured_at,
-        area_cm2=req.area_cm2,
-        depth_mm=req.depth_mm,
-        exudate_level=req.exudate_level,
-        granulation_pct=req.granulation_pct,
-        stage_label=req.stage_label,
-        data_source=req.data_source,
-        recorded_by_user_id=current_user.user_id,
-        notes=req.notes,
-    )
-    session.add(measurement)
-    await session.flush()
-    await resolve_wound_current_stage(session, wound)
-    await session.commit()
-    await session.refresh(measurement)
+    use_row_locks = session.get_bind().dialect.name != "sqlite"
+
+    try:
+        target_wound: Wound = wound
+        if use_row_locks:
+            # Start a fresh transaction before acquiring the t_wound row lock so InnoDB
+            # REPEATABLE READ observes the latest committed kinetics before resolving stage.
+            if (
+                session.in_transaction()
+                and not session.new
+                and not session.dirty
+                and not session.deleted
+            ):
+                await session.rollback()
+            locked_wound = await session.scalar(
+                select(Wound).where(Wound.id == wound_id).with_for_update()
+            )
+            if locked_wound is None:
+                await session.rollback()
+                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Wound not found")
+            target_wound = locked_wound
+
+        measurement = WoundMeasurement(
+            wound_id=target_wound.id,
+            measured_at=measured_at,
+            area_cm2=req.area_cm2,
+            depth_mm=req.depth_mm,
+            exudate_level=req.exudate_level,
+            granulation_pct=req.granulation_pct,
+            stage_label=req.stage_label,
+            data_source=req.data_source,
+            recorded_by_user_id=current_user.user_id,
+            notes=req.notes,
+        )
+        session.add(measurement)
+        await session.flush()
+        await resolve_wound_current_stage(session, target_wound)
+        await session.commit()
+        await session.refresh(measurement)
+    except BaseException:
+        with contextlib.suppress(Exception):
+            await session.rollback()
+        raise
+
     logger.info(
         "wound_measurement_recorded",
-        wound_id=wound.id,
+        wound_id=target_wound.id,
         measurement_id=measurement.id,
         area_cm2=measurement.area_cm2,
         data_source=measurement.data_source,
