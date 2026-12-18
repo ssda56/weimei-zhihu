@@ -1,0 +1,233 @@
+"""Branch 2: Longitudinal wound healing assessment & LACS/ZFMs kinetics summary."""
+
+from datetime import datetime
+from typing import Any
+
+from pydantic import BaseModel, Field
+from sqlalchemy import desc, select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.models import (
+    KineticsAssessment,
+    MonitoringSession,
+    Patch,
+    Wound,
+    WoundMeasurement,
+)
+
+
+class HealingAssessmentResult(BaseModel):
+    """Structured Branch 2 output covering area measurements, kinetics, and sufficiency."""
+
+    wound_id: int
+    wound_code: str
+    wound_type: str
+    wound_site: str
+    current_stage: str
+    initial_area_cm2: float
+    latest_area_cm2: float | None = None
+    latest_measured_at: datetime | None = None
+    area_change_pct: float | None = None
+    area_slope_cm2_per_day: float | None = None
+    measurement_count: int = 0
+    measurement_span_hours: float = 0.0
+    forecast_eligible: bool = False
+    predicted_healing_days: float | None = None
+    predicted_healing_range_days: tuple[float, float] | None = None
+    missing_sufficiency_items: list[str] = Field(default_factory=list)
+    model_version: str = "lacs-zfms-v1.0"
+    active_session_id: int | None = None
+    patch_sn: str | None = None
+    lacs_grafting_pct: float = 4.0
+    zfms_loading_ug_ml: float = 150.0
+    cumulative_lacs_release_pct: float = 0.0
+    latest_lacs_release_rate_pct: float | None = None
+    latest_zfms_pod_activity: float | None = None
+    latest_zfms_sod_activity: float | None = None
+    latest_risk_score: int | None = None
+    lacs_release_advice: str = ""
+    kinetics_series: list[dict[str, Any]] = Field(default_factory=list)
+    measurement_series: list[dict[str, Any]] = Field(default_factory=list)
+
+
+async def analyze_wound_healing(
+    session: AsyncSession,
+    *,
+    wound_id: int,
+    recent_24h_valid_readings: int | None = None,
+) -> HealingAssessmentResult:
+    """Assess individual longitudinal wound area trajectory and LACS/ZFMs release state."""
+    wound = await session.scalar(select(Wound).where(Wound.id == wound_id))
+    if wound is None:
+        raise ValueError(f"Wound {wound_id} not found")
+
+    measurements = list(
+        (
+            await session.scalars(
+                select(WoundMeasurement)
+                .where(WoundMeasurement.wound_id == wound.id)
+                .order_by(WoundMeasurement.measured_at.asc(), WoundMeasurement.id.asc())
+            )
+        ).all()
+    )
+
+    active_sess = await session.scalar(
+        select(MonitoringSession)
+        .where(MonitoringSession.wound_id == wound.id, MonitoringSession.status == "ACTIVE")
+        .order_by(desc(MonitoringSession.started_at))
+        .limit(1)
+    )
+
+    patch: Patch | None = None
+    kinetics_rows: list[KineticsAssessment] = []
+    if active_sess is not None:
+        patch = await session.scalar(select(Patch).where(Patch.id == active_sess.patch_id))
+        kinetics_rows = list(
+            (
+                await session.scalars(
+                    select(KineticsAssessment)
+                    .where(KineticsAssessment.session_id == active_sess.id)
+                    .order_by(KineticsAssessment.assessed_at.asc(), KineticsAssessment.id.asc())
+                )
+            ).all()
+        )
+
+    latest_kin = kinetics_rows[-1] if kinetics_rows else None
+    measurement_count = len(measurements)
+    span_hours = (
+        round(
+            (measurements[-1].measured_at - measurements[0].measured_at).total_seconds() / 3600.0,
+            1,
+        )
+        if measurement_count >= 2
+        else 0.0
+    )
+
+    latest_area = measurements[-1].area_cm2 if measurements else None
+    latest_meas_at = measurements[-1].measured_at if measurements else None
+    area_change_pct: float | None = None
+    if latest_area is not None and wound.initial_area_cm2 > 0:
+        area_change_pct = round(
+            ((latest_area - wound.initial_area_cm2) / wound.initial_area_cm2) * 100.0, 1
+        )
+
+    # Individual linear area regression (cm^2/day) — never applies fixed -40% study shortcuts!
+    slope_per_day: float | None = None
+    if measurement_count >= 2 and span_hours >= 24.0:
+        t0 = measurements[0].measured_at
+        xs = [(m.measured_at - t0).total_seconds() / 86400.0 for m in measurements]
+        ys = [m.area_cm2 for m in measurements]
+        mean_x = sum(xs) / len(xs)
+        mean_y = sum(ys) / len(ys)
+        denom = sum((x - mean_x) ** 2 for x in xs)
+        if denom > 1e-9:
+            slope_per_day = round(
+                sum((x - mean_x) * (y - mean_y) for x, y in zip(xs, ys, strict=True)) / denom,
+                3,
+            )
+
+    missing_items: list[str] = []
+    if measurement_count < 2:
+        missing_items.append("创面宏观测量随访记录不足 2 次（当前无法进行个体面积衰减拟合）")
+    elif span_hours < 24.0:
+        missing_items.append("创面测量时间跨度不足 24 小时（需至少间隔 24h 的纵向随访测量）")
+
+    if recent_24h_valid_readings is not None and recent_24h_valid_readings < 3:
+        missing_items.append(
+            f"近 24 小时有效 (VALID) 遥测样本不足 3 条（当前仅 {recent_24h_valid_readings} 条）"
+        )
+
+    forecast_eligible = len(missing_items) == 0
+    predicted_days: float | None = None
+    predicted_range: tuple[float, float] | None = None
+    if forecast_eligible and latest_area is not None and slope_per_day is not None:
+        if slope_per_day < -0.02:
+            raw_days = latest_area / abs(slope_per_day)
+            predicted_days = round(min(120.0, max(2.0, raw_days)), 1)
+            predicted_range = (
+                round(max(1.0, predicted_days * 0.8), 1),
+                round(min(150.0, predicted_days * 1.25), 1),
+            )
+        else:
+            # Area is static or expanding — do not fabricate optimistic healing days
+            predicted_days = None
+            predicted_range = None
+
+    # Generate objective LACS release observation note
+    if latest_kin is None:
+        release_advice = "当前暂无有效动力学推演记录，建议待有效遥测接入后复核 4% LACS 释药状态。"
+    elif latest_kin.lacs_release_rate_pct >= 65.0:
+        release_advice = (
+            "当前 4% LACS 处于高响应释药态"
+            f"（模型估算速率 {latest_kin.lacs_release_rate_pct:.1f}%，"
+            f"ZFMs POD {latest_kin.zfms_pod_activity:.1f} / "
+            f"SOD {latest_kin.zfms_sod_activity:.1f}），"
+            "建议临床密切复核感染指标与敷料剩余有效时长。"
+        )
+    elif latest_kin.lacs_release_rate_pct >= 40.0:
+        release_advice = (
+            "当前 4% LACS 处于中度应激释药态"
+            f"（模型估算速率 {latest_kin.lacs_release_rate_pct:.1f}%），"
+            "建议持续观察 pH/ROS 回落趋势及医嘱换药计划。"
+        )
+    else:
+        release_advice = (
+            "当前 4% LACS 维持生理态温和缓释"
+            f"（模型估算速率 {latest_kin.lacs_release_rate_pct:.1f}%，"
+            f"ZFMs SOD 清除活性 {latest_kin.zfms_sod_activity:.1f}），"
+            "建议按常规医嘱随访。"
+        )
+
+    kinetics_series = [
+        {
+            "assessed_at": k.assessed_at.strftime("%m-%d %H:%M"),
+            "lacs_release_rate_pct": k.lacs_release_rate_pct,
+            "zfms_pod_activity": k.zfms_pod_activity,
+            "zfms_sod_activity": k.zfms_sod_activity,
+            "risk_score": k.risk_score,
+        }
+        for k in kinetics_rows[-72:]
+    ]
+    measurement_series = [
+        {
+            "measured_at": m.measured_at.strftime("%m-%d"),
+            "area_cm2": m.area_cm2,
+            "granulation_pct": m.granulation_pct,
+            "stage_label": m.stage_label,
+        }
+        for m in measurements
+    ]
+
+    return HealingAssessmentResult(
+        wound_id=wound.id,
+        wound_code=wound.wound_code,
+        wound_type=wound.wound_type,
+        wound_site=wound.wound_site,
+        current_stage=wound.current_stage,
+        initial_area_cm2=wound.initial_area_cm2,
+        latest_area_cm2=latest_area,
+        latest_measured_at=latest_meas_at,
+        area_change_pct=area_change_pct,
+        area_slope_cm2_per_day=slope_per_day,
+        measurement_count=measurement_count,
+        measurement_span_hours=span_hours,
+        forecast_eligible=forecast_eligible,
+        predicted_healing_days=predicted_days,
+        predicted_healing_range_days=predicted_range,
+        missing_sufficiency_items=missing_items,
+        model_version=latest_kin.model_version if latest_kin else "lacs-zfms-v1.0",
+        active_session_id=active_sess.id if active_sess else None,
+        patch_sn=patch.patch_sn if patch else None,
+        lacs_grafting_pct=patch.lacs_grafting_pct if patch else 4.0,
+        zfms_loading_ug_ml=patch.zfms_loading_ug_ml if patch else 150.0,
+        cumulative_lacs_release_pct=(
+            round(active_sess.cumulative_lacs_release_pct, 2) if active_sess else 0.0
+        ),
+        latest_lacs_release_rate_pct=latest_kin.lacs_release_rate_pct if latest_kin else None,
+        latest_zfms_pod_activity=latest_kin.zfms_pod_activity if latest_kin else None,
+        latest_zfms_sod_activity=latest_kin.zfms_sod_activity if latest_kin else None,
+        latest_risk_score=latest_kin.risk_score if latest_kin else None,
+        lacs_release_advice=release_advice,
+        kinetics_series=kinetics_series,
+        measurement_series=measurement_series,
+    )
