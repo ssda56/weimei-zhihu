@@ -127,7 +127,9 @@ class TelemetryPipeline:
                 detail=str(exc),
             ) from exc
 
-        validation = await validate_and_deduplicate(session, frame)
+        validation = await validate_and_deduplicate(
+            session, frame, received_at=envelope.received_at
+        )
         if validation.is_duplicate and validation.existing_reading is not None:
             existing = validation.existing_reading
             logger.info(
@@ -135,6 +137,7 @@ class TelemetryPipeline:
                 session_id=existing.session_id,
                 seq_no=existing.seq_no,
                 reading_id=existing.id,
+                is_historical_backfill=validation.is_historical_backfill,
             )
             return TelemetryIngestResponse(
                 accepted=True,
@@ -156,12 +159,27 @@ class TelemetryPipeline:
             envelope=envelope,
         )
 
+        is_live_session = not validation.is_historical_backfill
         try:
-            reading = await persist_reading(session, normalized, validation.device, frame)
-            kinetics = await run_kinetics_assessment(
-                session, reading, validation.monitoring_session, validation.wound
+            reading = await persist_reading(
+                session,
+                normalized,
+                validation.device,
+                frame,
+                update_device_state=is_live_session,
             )
-            alerts = await evaluate_alerts(session, reading, validation.monitoring_session)
+            kinetics = await run_kinetics_assessment(
+                session,
+                reading,
+                validation.monitoring_session,
+                validation.wound,
+                update_wound_stage=is_live_session,
+            )
+            alerts = (
+                await evaluate_alerts(session, reading, validation.monitoring_session)
+                if is_live_session
+                else []
+            )
             await session.commit()
             await session.refresh(reading)
             if kinetics is not None:
@@ -190,16 +208,25 @@ class TelemetryPipeline:
             )
 
         reading_resp = reading_to_response(reading, kinetics)
-        await self._broadcast_post_commit(
-            _BroadcastPayload(
-                patient_id=validation.wound.patient_id,
-                wound_id=validation.wound.id,
-                reading_resp=reading_resp,
-                alerts=alerts,
-            ),
-            validation.monitoring_session,
-            validation.wound,
-        )
+        if is_live_session:
+            await self._broadcast_post_commit(
+                _BroadcastPayload(
+                    patient_id=validation.wound.patient_id,
+                    wound_id=validation.wound.id,
+                    reading_resp=reading_resp,
+                    alerts=alerts,
+                ),
+                validation.monitoring_session,
+                validation.wound,
+            )
+        else:
+            logger.info(
+                "telemetry_historical_backfill_persisted",
+                session_id=reading.session_id,
+                seq_no=reading.seq_no,
+                reading_id=reading.id,
+                recorded_at=reading.recorded_at.isoformat(),
+            )
 
         return TelemetryIngestResponse(
             accepted=True,

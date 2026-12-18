@@ -1,6 +1,7 @@
-"""Calibration (cal-mxene-v1.0), per-device isolated 1D Kalman filtering & 6-metric quality gate."""
+"""Calibration (cal-mxene-v1.0), per-session 1D Kalman filtering & 6-metric quality gate."""
 
 import math
+from collections import OrderedDict
 from dataclasses import dataclass
 
 from app.core.metrics import METRIC_REGISTRY
@@ -8,6 +9,7 @@ from app.schemas.common import QualityStatus
 from app.services.telemetry.schemas import NormalizedReading, ParsedFrame, RawTelemetryEnvelope
 
 CALIBRATION_VERSION = "cal-mxene-v1.0"
+DEFAULT_MAX_KALMAN_ENTRIES = 4096
 
 # Physical plausibility bounds for each calibrated biomarker.
 PHYSICAL_BOUNDS: dict[str, tuple[float, float]] = {
@@ -32,28 +34,45 @@ KALMAN_PARAMS: dict[str, tuple[float, float]] = {
 
 @dataclass(slots=True)
 class ScalarKalmanState:
-    """1D Kalman filter state for a single (device_id, metric_key) stream."""
+    """1D Kalman filter state for a single (session_id, metric_key) stream."""
 
     x_hat: float
     p_cov: float
 
 
 class DeviceKalmanBank:
-    """Maintains strictly isolated 1D Kalman filter states keyed by `device_id`."""
+    """Maintains strictly isolated 1D Kalman filter states keyed by `(session_id, metric_key)`.
 
-    def __init__(self) -> None:
-        self._states: dict[int, dict[str, ScalarKalmanState]] = {}
+    Uses a bounded LRU cache (`max_entries`) so closed sessions cannot accumulate indefinitely
+    in long-running processes, while preventing old-patch/old-patient states from skewing
+    new monitoring sessions on the same reusable ESP32-S3 device.
+    """
 
-    def filter_value(self, device_id: int, metric_key: str, measurement: float) -> float:
-        """Apply one 1D Kalman predict-update step for `(device_id, metric_key)`."""
-        device_states = self._states.setdefault(device_id, {})
-        state = device_states.get(metric_key)
+    def __init__(self, max_entries: int = DEFAULT_MAX_KALMAN_ENTRIES) -> None:
+        if max_entries < 1:
+            raise ValueError("max_entries must be >= 1")
+        self._max_entries = max_entries
+        self._states: OrderedDict[tuple[int, str], ScalarKalmanState] = OrderedDict()
+
+    @property
+    def entry_count(self) -> int:
+        """Return number of active `(session_id, metric_key)` states currently tracked."""
+        return len(self._states)
+
+    def filter_value(self, session_id: int, metric_key: str, measurement: float) -> float:
+        """Apply one 1D Kalman predict-update step for `(session_id, metric_key)`."""
+        key = (session_id, metric_key)
+        state = self._states.get(key)
         q_var, r_var = KALMAN_PARAMS.get(metric_key, (0.05, 0.1))
 
         if state is None:
-            device_states[metric_key] = ScalarKalmanState(x_hat=measurement, p_cov=r_var)
+            self._states[key] = ScalarKalmanState(x_hat=measurement, p_cov=r_var)
+            self._states.move_to_end(key)
+            while len(self._states) > self._max_entries:
+                self._states.popitem(last=False)
             return measurement
 
+        self._states.move_to_end(key)
         p_pred = state.p_cov + q_var
         gain = p_pred / (p_pred + r_var)
         x_new = state.x_hat + gain * (measurement - state.x_hat)
@@ -62,17 +81,23 @@ class DeviceKalmanBank:
         state.p_cov = p_new
         return x_new
 
-    def reset_device(self, device_id: int) -> None:
-        """Clear filter states for a device (e.g., on patch replacement or test reset)."""
-        self._states.pop(device_id, None)
+    def reset_session(self, session_id: int) -> None:
+        """Clear all metric filter states for a monitoring session."""
+        stale_keys = [k for k in self._states if k[0] == session_id]
+        for k in stale_keys:
+            self._states.pop(k, None)
 
     def clear_all(self) -> None:
-        """Clear all device Kalman states."""
+        """Clear all session Kalman states."""
         self._states.clear()
 
-    def snapshot_device(self, device_id: int) -> dict[str, float]:
-        """Return current filtered estimates for a device (for diagnostics/tests)."""
-        return {k: s.x_hat for k, s in self._states.get(device_id, {}).items()}
+    def snapshot_session(self, session_id: int) -> dict[str, float]:
+        """Return current filtered estimates for a monitoring session (for diagnostics/tests)."""
+        return {
+            metric_key: state.x_hat
+            for (sid, metric_key), state in self._states.items()
+            if sid == session_id
+        }
 
 
 def calibrate_frame(frame: ParsedFrame) -> dict[str, float]:
@@ -167,7 +192,7 @@ def evaluate_quality(
 
 
 class TelemetryNormalizer:
-    """Calibrates raw signals, runs per-device Kalman filter, and attaches 6-metric quality tags."""
+    """Calibrates raw signals, runs session Kalman filter, and attaches 6-metric quality tags."""
 
     def __init__(self, kalman_bank: DeviceKalmanBank | None = None) -> None:
         self.kalman_bank = kalman_bank or DeviceKalmanBank()
@@ -175,29 +200,32 @@ class TelemetryNormalizer:
     def normalize(
         self,
         *,
-        device_id: int,
         session_id: int,
         frame: ParsedFrame,
         envelope: RawTelemetryEnvelope,
+        device_id: int | None = None,
     ) -> NormalizedReading:
         """Transform a ParsedFrame into a calibrated, filtered, quality-tagged NormalizedReading."""
+        _ = device_id  # Retained as optional parameter for caller compatibility; keyed by session.
         calibrated = calibrate_frame(frame)
         overall_quality, metric_quality, flags = evaluate_quality(frame, calibrated)
 
-        # Only feed non-INVALID metric values into the device's Kalman filter to prevent poisoning.
+        # Only feed non-INVALID metric values into the session's Kalman filter to prevent poisoning.
         filtered: dict[str, float] = {}
         for key, spec in METRIC_REGISTRY.items():
             raw_phys = calibrated[key]
             if metric_quality[key] == QualityStatus.INVALID:
                 filtered[key] = round(raw_phys, spec.precision)
             else:
-                smoothed = self.kalman_bank.filter_value(device_id, key, raw_phys)
+                smoothed = self.kalman_bank.filter_value(session_id, key, raw_phys)
                 filtered[key] = round(smoothed, spec.precision)
+
+        recorded_at = frame.captured_at or envelope.captured_at or envelope.received_at
 
         return NormalizedReading(
             session_id=session_id,
             seq_no=frame.seq_no,
-            recorded_at=envelope.received_at,
+            recorded_at=recorded_at,
             ph_value=filtered["ph"],
             ros_umol=filtered["ros"],
             glucose_mmol=filtered["glucose"],

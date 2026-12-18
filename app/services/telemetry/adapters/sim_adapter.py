@@ -204,12 +204,15 @@ class SimulatorAdapter:
             corrupt_crc=req.inject_bad_crc,
         )
 
+        now = now_mysql_naive()
         envelope = RawTelemetryEnvelope(
             device_uid=device_uid,
             data_source=DataSource.SIMULATOR,
             payload_format="hex20",
             raw_hex=raw_hex,
-            received_at=now_mysql_naive(),
+            session_id=active_session_id,
+            captured_at=now,
+            received_at=now,
         )
         return await self._pipeline.ingest(session, envelope)
 

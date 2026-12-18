@@ -1,11 +1,20 @@
 """Pydantic v2 API schemas for telemetry ingestion, readings, simulator, SOS & alerts."""
 
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 from app.schemas.common import DataSource, QualityStatus
+
+
+def normalize_to_naive_utc(value: datetime | None) -> datetime | None:
+    """Convert timezone-aware datetimes to naive UTC; leave naive datetimes unchanged."""
+    if value is None:
+        return None
+    if value.tzinfo is not None:
+        return value.astimezone(UTC).replace(tzinfo=None)
+    return value
 
 SimulatorScenarioLiteral = Literal[
     "NORMAL_HEALING",
@@ -27,7 +36,14 @@ class TelemetryIngestRequest(BaseModel):
     payload_format: Literal["hex20", "json"] = "json"
     raw_hex: str | None = None
     raw_json: dict[str, Any] | None = None
+    session_id: int | None = Field(default=None, ge=1)
+    captured_at: datetime | None = None
     received_at: datetime | None = None
+
+    @field_validator("captured_at", "received_at", mode="after")
+    @classmethod
+    def _normalize_timestamps(cls, value: datetime | None) -> datetime | None:
+        return normalize_to_naive_utc(value)
 
 
 class KineticsResponse(BaseModel):

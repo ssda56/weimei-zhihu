@@ -19,6 +19,8 @@ async def ingest_ble_relay(
     device_uid: str,
     raw_hex: str | None = None,
     raw_json: dict[str, Any] | None = None,
+    session_id: int | None = None,
+    captured_at: datetime | None = None,
     received_at: datetime | None = None,
 ) -> TelemetryIngestResponse:
     """Adapt a BLE 5.0 gateway packet into a RawTelemetryEnvelope with HARDWARE_BLE provenance."""
@@ -29,6 +31,8 @@ async def ingest_ble_relay(
         payload_format=payload_format,
         raw_hex=raw_hex,
         raw_json=raw_json,
+        session_id=session_id,
+        captured_at=captured_at,
         received_at=received_at or now_mysql_naive(),
     )
     return await pipeline.ingest(session, envelope)
