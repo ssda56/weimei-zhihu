@@ -34,14 +34,14 @@ Standing operating orders and code-review gates for AI coding assistants and con
 
 ### 2. Clinical 16-Table Data Invariants (`app/models/entities.py`)
 - **Immutable Observations vs Versioned Inference**: `t_sensor_reading` is strictly an **immutable hardware fact table** (never overwrite historical rows on algorithm upgrades). All computed LACS/ZFMs/risk outputs MUST be written to `t_kinetics_assessment` with an explicit `model_version`.
-- **Single Active Session**: At most 1 `ACTIVE` `t_monitoring_session` per `DEVICE` and per `WOUND`. Replacing a patch closes the old session, marks the old `t_patch` as `REPLACED`, activates the new `t_patch`, opens a new session, and records a `t_care_event(event_type='PATCH_CHANGE')` atomically.
-- **Idempotent Telemetry Deduplication**: Enforce `UNIQUE KEY uk_session_seq(session_id, seq_no)` on `t_sensor_reading` so ESP32-S3 retries and BLE offline-cache replays never duplicate points.
-- **Data Provenance & Quality Gate**: Every `t_sensor_reading` must record `data_source`, `calibration_version`, `quality_status` (`VALID`/`SUSPECT`/`INVALID`), and `quality_flags_json`. `INVALID` readings must NEVER trigger alerts, LACS cumulative release integration, or AI trend analysis.
+- **Single Active Session**: At most 1 `ACTIVE` `t_monitoring_session` per `DEVICE` and per `WOUND`, enforced both by deterministic `FOR UPDATE` row locking + atomic conditional `t_patch` claim (`WHERE status='UNUSED'`) in `clinical_service.py` and by DB-level unique constraints (`uq_active_session_wound`, `uq_active_session_device` via nullable `active_flag` in migration `0002`). Replacing a patch closes the old session, marks the old `t_patch` as `REPLACED`, activates the new `t_patch`, opens a new session, records a `t_care_event(event_type='PATCH_CHANGE')` atomically, and clears closed-session Kalman state post-commit.
+- **Idempotent Telemetry Deduplication & Backfill Attribution**: Enforce `UNIQUE KEY uk_session_seq(session_id, seq_no)` on `t_sensor_reading` so ESP32-S3 retries and BLE offline-cache replays never duplicate points. Attribute optional `session_id` + `captured_at` offline backfills fail-closed to their original session time window without contaminating the current active session's live state.
+- **Data Provenance & Quality Gate**: Every `t_sensor_reading` must record `data_source`, `calibration_version`, `quality_status` (`VALID`/`SUSPECT`/`INVALID`), `metric_quality_json`, and `quality_flags_json`. `INVALID` readings must NEVER initialize/update any Kalman state, trigger alerts, advance LACS cumulative release integration, or enter AI trend analysis.
 
 ### 3. Decoupled Hardware Telemetry (`app/services/telemetry/`)
 - Keep transport adapters (`adapters/http_adapter.py`, `ble_adapter.py`, `mqtt_adapter.py`, `sim_adapter.py`) thin and business-logic-free; all sources enter through `pipeline.py`.
 - Align binary parsing (`parser.py`) to the real V1.0 schematic (20-byte `0xAA55` + `CRC16-MODBUS` frame covering `AD5940`, dual `TMUX1108`, `OPA377` pH buffer, `10k NTC`, `MAX17048`, and `TP4056`). Reject invalid CRC frames explicitly with HTTP 422.
-- Isolate Kalman filter state per `device_id`. Fan out post-persistence to independent consumers (`consumers/alert_engine.py`, `consumers/broker.py`, `consumers/analytics.py`).
+- Isolate Kalman filter state per `(session_id, metric_key)` (LRU bounded), compute side-effect-free candidates under per-`session_id` async locks, publish official Kalman state strictly after DB `commit()` (discarding candidates on rollback/cancellation), and clear closed sessions post-commit. Fan out post-persistence to independent consumers (`consumers/alert_engine.py`, `consumers/analytics.py`, and post-commit/out-of-lock `consumers/broker.py`).
 
 ### 4. Independent RAG Module (`app/services/rag/`)
 - Expose ONLY clean module boundaries (`ingest_document`, `retrieve_evidence`) so RAG remains decoupled from `app/services/ai/`.
@@ -49,14 +49,15 @@ Standing operating orders and code-review gates for AI coding assistants and con
 - Support Hybrid retrieval (embedded Qdrant + `jieba` BM25 → RRF → optional Rerank) with automatic, zero-error degradation to offline `BM25-Only` when `EMBEDDING_API_KEY` is unset or unreachable.
 
 ### 5. Verify-Before-Emit AI Pipeline & 5-Layer Verifier (`app/services/ai/`)
-- **Never stream unverified LLM text to the user.** During evidence gathering, draft synthesis, and verification, stream only `stage` events via SSE.
+- **Never stream unverified LLM text to the user.** During evidence gathering, draft synthesis, and verification, stream only `stage` events (plus periodic `: keepalive` heartbeats during LLM waits) via SSE.
 - Require Node 5 to generate a typed Pydantic `StructuredClinicalDraft` (`claims[]`, `metric_refs[]`, `citation_ids[]`, `claim_type`).
 - Run all **5 verification layers** in `verifier.py`: (1) Numeric/Unit/Window/Metric binding, (2) Citation existence, (3) Evidence entailment, (4) Data sufficiency, (5) Clinical output scope & safety guardrails (stricter for `PATIENT` role).
 - Classify every response into one of the 6 `VerificationStatus` states (`passed`, `partial`, `corrected`, `failed`, `insufficient_evidence`, `unverified`). On `failed`, allow at most 1 silent Repair Retry before falling back to a deterministic GroundTruth-based restricted summary. Never mask verifier errors as `passed`.
 - Enforce SSE emission order: `stage` → `verification` → `verified_chunk` → `charts` → `citations` → `done`.
 
 ### 6. Frontend 4-Pillar UI & Clinical-Rigor Standards (`web/src/`)
-- Follow [FRONTEND_DESIGN.md](FRONTEND_DESIGN.md) strictly across all 4 pillars: **医护工作台** (`/clinician/*`), **患者移动端** (`/patient/*`), **智能贴片数字孪生** (`/digital-twin/*`), and **国创赛可视化大屏** (`/showcase`).
+- Follow [FRONTEND_DESIGN.md](FRONTEND_DESIGN.md) strictly across all 4 pillars: **医护工作台** (`/clinician/*`), **患者移动端** (`/patient/*`), **智能贴片数字孪生** (`/digital-twin/*`), and **可视化大屏** (`/showcase`).
+- Enforce URL-bound wound context (`WoundRoute`, never silently fallback to `wounds[0]` on refresh), per-`woundId` isolated AI chat/streams (`useWoundAiStream`), fail-closed API bootstrap (`ClinicalDataStatus`, never fallback to built-in Mock patients on network error), server-confirmed clinical mutations (`useClinicalSave`, no empty `.catch(() => {})`), and zero-preserving numeric parsing (`0 cm² / 0 mm / 0%`).
 - Enforce RBAC route guards in the router (`PATIENT` users only access `/patient/*`; `DOCTOR` users access all 4 pillars and may preview the patient mobile shell).
 - Use Medora OS bright emerald-white clinical tokens (`#F4F9F7` / `#FFFFFF` / `#059669` / `#0EA5A4`) with `tabular-nums` on all live readings, built on `shadcn/ui` + restrained `React Bits` micro-interactions + the 3 brand motifs (`NanozymeLatticeBg`, `PatchLogoMark/Loader`, `BiosignalWave`). `/showcase` must remain a 16:9 zero-scroll roadshow screen with fullscreen and **明亮学术屏 / 深翠路演屏** switching.
 - Render the unified 8-state `DataProvenanceBadge` across all 5 surfaces (clinician, patient, digital twin, big screen, AI reports) to separate measured data, simulated data, model inference (`model_version`), manual measurements, and data quality/offline states.

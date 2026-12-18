@@ -129,7 +129,7 @@ erDiagram
 | **临床** | `t_care_event` | 护理与临床干预事件 | `id`, `wound_id` (FK), `session_id` (FK `t_monitoring_session.id`, NULLABLE), `operator_user_id` (FK `t_user.id`, NULLABLE), `event_type` (`DEBRIDEMENT`/`PATCH_CHANGE`/`MEDICATION`/`DOCTOR_ORDER`/`PATIENT_SYMPTOM`/`SOS_RESPONSE`), `title`, `detail`, `occurred_at`；联合索引 `(wound_id, occurred_at)` |
 | **硬件** | `t_device` | 可复用 ESP32-S3 + AD5940 主控板 | `id`, `device_uid` (UNIQUE), `firmware_version`, `comm_mode` (`BLE_5_0`/`WIFI_MQTT`), `battery_pct` (MAX17048 SOC), `battery_mv` (MAX17048 mV), `charging_state` (`CHARGING`/`FULL`/`DISCHARGING`, TP4056), `mux_channel_health_json` (双 TMUX1108 四路电极自检), `sleep_duty_cycle`, `parylene_status`, `last_seen_at`, `is_online` |
 | **耗材** | `t_patch` | 一次性 MXene/ZFMs/LACS 智能贴片 | `id`, `patch_sn` (UNIQUE), `batch_no` (ISO13485 批次追溯), `patch_model` (`CHRONIC`/`POST_OP`/`DAILY`/`PEDIATRIC`), `lacs_grafting_pct` (默认 `4.0`), `zfms_loading_ug_ml` (默认 `150.0`), `shelf_life_hours` (默认 `72`), `status` (`UNUSED`/`IN_USE`/`REPLACED`/`EXPIRED`), `manufactured_at`, `expires_at` |
-| **会话** | `t_monitoring_session` | **创面-主控板-贴片三元监测会话** | `id`, `wound_id` (FK), `device_id` (FK), `patch_id` (FK), `status` (`ACTIVE`/`CLOSED`), `started_at`, `ended_at`, `end_reason` (`PATCH_CHANGE`/`HEALED`/`DEVICE_SWAP`), `cumulative_lacs_release_pct`；联合索引 `(wound_id, status)`、`(device_id, status)` |
+| **会话** | `t_monitoring_session` | **创面-主控板-贴片三元监测会话** | `id`, `wound_id` (FK), `device_id` (FK), `patch_id` (FK), `status` (`ACTIVE`/`CLOSED`), `active_flag` (`1`=ACTIVE / `NULL`=CLOSED，含 `ck_session_active_flag` 检查约束), `started_at`, `ended_at`, `end_reason` (`PATCH_CHANGE`/`HEALED`/`DEVICE_SWAP`), `cumulative_lacs_release_pct`；联合索引 `(wound_id, status)`、`(device_id, status)`；**数据库级唯一约束 `uq_active_session_wound(wound_id, active_flag)`、`uq_active_session_device(device_id, active_flag)`**（兼容 MySQL 8.4 FK-CASCADE 与 SQLite） |
 | **遥测（不可变实测）** | `t_sensor_reading` | 五维微环境硬件实测事实表 | `id`, `session_id` (FK `t_monitoring_session.id`), `seq_no`, `recorded_at`, **物理量**: `ph_value`, `ros_umol`, `glucose_mmol`, `temp_c` (NTC RT1), `humidity_pct` (IDE 推算), `conductivity_ms` (IDE); **原始电化学量**: `raw_ph_ocp_mv`, `raw_glucose_na`, `raw_ros_dpv_na`, `raw_ide_impedance_ohm`, `raw_hex_frame`; **溯源与分指标质控**: `data_source` (`HARDWARE_WIFI`/`HARDWARE_BLE`/`SIMULATOR`/`MANUAL`), `calibration_version`, `quality_status` (`VALID`/`SUSPECT`/`INVALID`), **`metric_quality_json`** (独立六指标质控映射), `quality_flags_json`；**唯一去重约束 `uk_session_seq(session_id, seq_no)`**，联合索引 `(session_id, recorded_at)`、`(quality_status, data_source)` |
 | **推演（版本化派生）** | `t_kinetics_assessment` | **LACS/ZFMs 动力学与风险模型推演表** | `id`, `reading_id` (FK `t_sensor_reading.id`), `session_id` (FK `t_monitoring_session.id`), `model_version` (如 `lacs-zfms-v1.0`), `lacs_release_rate_pct`, `zfms_pod_activity`, `zfms_sod_activity`, `wound_stage` (`INFECTION`/`INFLAMMATION`/`PROLIFERATION`/`REMODELING`), `risk_score`, `assessed_at`；联合索引 `(session_id, assessed_at)`、`(reading_id, model_version)` |
 | **告警** | `t_alert` | 阈值告警与患者 SOS 事件 | `id`, `session_id` (FK `t_monitoring_session.id`), `reading_id` (FK `t_sensor_reading.id`, NULLABLE), `alert_type` (`THRESHOLD`/`SOS`/`DEVICE_QUALITY`), `severity` (`INFO`/`WARNING`/`CRITICAL`), `metric_name`, `metric_value`, `threshold_desc`, `title`, `recommendation`, `status` (`OPEN`/`ACKNOWLEDGED`/`RESOLVED`), **`acknowledged_by_user_id`** (FK `t_user.id`), **`acknowledged_by_name`**, **`acknowledged_at`**, `created_at`, `resolved_at`；联合索引 `(session_id, status)` |
@@ -138,9 +138,9 @@ erDiagram
 | **知识库 (RAG)** | `t_knowledge_doc` & `t_knowledge_chunk` | **独立医学文献与纳米酶实验知识库** | `t_knowledge_doc`: `id`, `file_sha256` (UNIQUE 去重), `title`, `source_type` (`GUIDELINE`/`SCI_PAPER`/`PROJECT_EXP`/`SOP`), `evidence_level` (`LEVEL_1A`/`LEVEL_2`/`PRECLINICAL`), `wound_tags_json`, `year`, `doi_or_ref`, `status` (`INDEXING`/`INDEXED`/`FAILED`), `created_at`<br>`t_knowledge_chunk`: `id`, `doc_id` (FK), `parent_chunk_id` (NULLABLE), `chunk_role` (`PARENT`/`CHILD`), `section_title`, `page_ref`, `content`, `supported_assertions_json`, `token_count`；联合索引 `(doc_id, chunk_role)` |
 
 **关键业务不变量**：
-- **单一活跃会话约束**：同一台 `DEVICE` 同一时刻仅允许 1 个 `ACTIVE` 的 `t_monitoring_session`；同一处 `WOUND` 同一时刻最多 1 个 `ACTIVE` 会话。更换贴片时，系统自动关闭旧会话、将旧 `t_patch.status` 置为 `REPLACED`、启用新 `t_patch` 并开启新会话，同时自动写入一条 `t_care_event(event_type='PATCH_CHANGE')`。
+- **单一活跃会话与并发换片约束**：同一台 `DEVICE` 同一时刻仅允许 1 个 `ACTIVE` 的 `t_monitoring_session`；同一处 `WOUND` 同一时刻最多 1 个 `ACTIVE` 会话。换贴片在单事务内按固定顺序加 `FOR UPDATE` 行锁（`t_wound → t_device → t_monitoring_session`）并通过条件更新（`WHERE id=:id AND status='UNUSED'`）原子占用新 `t_patch`，同时由 `uq_active_session_wound` / `uq_active_session_device` 数据库唯一约束兜底，关闭旧会话、将旧 `t_patch.status` 置为 `REPLACED`、开启新会话并写入 `t_care_event(event_type='PATCH_CHANGE')`；事务提交后立即清理已关闭旧会话的 Kalman 内存状态。
 - **实测与推演分离**：`t_sensor_reading` 一经写入即为不可变观测事实（Immutable Fact），禁止因算法升级而覆盖修改；所有模型推演写入 `t_kinetics_assessment` 并附带 `model_version`，支持未来算法升级后对历史实测数据无损重算与 A/B 对比。
-- **质控拦截门禁**：仅 `quality_status != 'INVALID'` 的实测记录参与阈值告警触发、LACS 累计释药积分与 AI 趋势分析；对 `SUSPECT` 记录（如低电量或电极接触告警）在前端与 AI 摘要中显式标注置信度提示；支持按 `data_source` 严格区分真机数据与仿真演示数据。
+- **质控拦截与滤波一致性门禁**：仅 `quality_status != 'INVALID'` 的实测记录参与阈值告警触发、LACS 累计释药积分、Kalman 状态演进与 AI 趋势分析；当整帧判定 `quality_status == 'INVALID'` 时，原始观测与六指标独立质控标记照常落库，但**禁止整帧初始化或更新任何指标的 Kalman 内部状态**；对 `SUSPECT` 记录（如低电量或电极接触告警）在前端与 AI 摘要中显式标注置信度提示；支持按 `data_source` 严格区分真机数据与仿真演示数据。
 - **RBAC 授权链路**：患者 (`PATIENT`) 访问任意 `wound_id` / `session_id` 时，服务端通过 `wound.patient_id == user.linked_patient_id` 强校验。
 
 ---
@@ -160,7 +160,7 @@ app/
 │   └── logging.py                  # structlog 结构化日志
 ├── models/
 │   ├── base.py                     # DeclarativeBase + AutoBigInt + now_mysql_naive
-│   └── entities.py                 # 16 张 ORM 表定义 (与 Alembic 0001 严格一致)
+│   └── entities.py                 # 16 张 ORM 表定义 (与 Alembic 0001/0002 迁移严格一致)
 ├── schemas/                        # Pydantic v2 请求/响应契约 (auth, telemetry, wound, rag, ai)
 ├── api/
 │   ├── deps.py                     # get_current_user, require_doctor, authorize_wound_access
@@ -180,10 +180,10 @@ app/
     │   │   ├── ble_adapter.py      # 微信小程序 BLE 5.0 网关中继适配器
     │   │   ├── mqtt_adapter.py     # 可选 MQTT 订阅适配器 (预留即插即用)
     │   │   └── sim_adapter.py      # ESP32-S3 四场景答辩模拟器 + 3秒自动流式推送
-    │   ├── pipeline.py             # 统一数据接入层编排器
-    │   ├── parser.py               # 协议解析 (20B 0xAA55 CRC-16 十六进制帧 & JSON)
-    │   ├── validator.py            # 数据校验与幂等去重 (基于 session_id + seq_no)
-    │   ├── normalizer.py           # 标定映射 + 单设备 Kalman 滤波 + 电极阻抗/低压质控标记
+    │   ├── pipeline.py             # 统一数据接入层编排器 (按 session_id 细粒度异步锁 + 事务后发布 Kalman 候选态)
+    │   ├── parser.py               # 协议解析 (20B 0xAA55 CRC-16 十六进制帧 & JSON，保留 session_id / captured_at)
+    │   ├── validator.py            # 会话归属三分支 fail-closed 校验 + 离线补传区间核验 + 幂等去重 (session_id + seq_no)
+    │   ├── normalizer.py           # 标定映射 + 按 (session_id, metric_key) LRU 隔离的无副作用 Kalman 候选滤波 + 整帧 INVALID 隔离 + 质控标记
     │   ├── persistence.py          # 不可变落库 t_sensor_reading + 更新 t_device 状态
     │   └── consumers/              # 持久化后三路独立下游消费者
     │       ├── alert_engine.py     # 阈值告警引擎 -> 落库 t_alert
@@ -273,13 +273,13 @@ class VerificationStatus(StrEnum):
        SIM["ESP32 模拟器"] --> GW
 
        GW --> PARSE["协议解析\n(parser.py: 20B Hex/CRC16 & JSON)"]
-       PARSE --> VAL["数据校验与幂等去重\n(validator.py: session_id + seq_no)"]
-       VAL --> NORM["标准化与质量标记\n(normalizer.py: 标定 + Kalman + 质控)"]
-       NORM --> DB["数据库持久化\n(persistence.py: 不可变写入 t_sensor_reading)"]
+       PARSE --> VAL["数据校验、补传归属与幂等去重\n(validator.py: session_id/captured_at + seq_no)"]
+       VAL --> NORM["标准化、会话级 Kalman 候选滤波与质控\n(normalizer.py: (session_id, metric_key) + 整帧 INVALID 隔离)"]
+       NORM --> DB["数据库事务持久化与提交\n(persistence.py: 不可变写入 t_sensor_reading + commit 后发布 Kalman 状态)"]
 
-       DB --> C1["告警引擎\n(consumers/alert_engine.py)"]
-       DB --> C2["实时消息广播\n(consumers/broker.py -> WS)"]
-       DB --> C3["统计分析与动力学推演\n(consumers/analytics.py -> t_kinetics_assessment)"]
+       DB --> C1["告警引擎\n(consumers/alert_engine.py，事务内落库)"]
+       DB --> C2["实时消息广播\n(consumers/broker.py -> WS，提交后锁外执行，失败不回滚)"]
+       DB --> C3["统计分析与动力学推演\n(consumers/analytics.py -> t_kinetics_assessment，历史补传隔离实时态)"]
    ```
 
 3. **紧凑型十六进制透传帧定义 (`parser.py`)**：
@@ -290,7 +290,8 @@ class VerificationStatus(StrEnum):
      [Battery_SOC_Pct (uint8, 1B)] | [Battery_mV (uint16, 2B)] | [Chrg_Mux_Flags (uint8, 1B)] |
      [CRC16-MODBUS (uint16, 2B)]   --> 总长 20 Bytes
      ```
-   - 幂等防重：借助 `(session_id, seq_no)` 唯一约束，ESP32-S3 在弱网重传或 BLE 离线缓存补传时由 `validator.py` 与数据库双重拦截重复帧，确保历史曲线与累计释药积分准确无误。
+   - **幂等防重与离线补传归属保护**：借助 `(session_id, seq_no)` 唯一约束，ESP32-S3 在弱网重传或 BLE 离线缓存补传时由 `validator.py` 与数据库双重拦截重复帧；遥测信封同时支持显式 `session_id` 与原始采集时间 `captured_at`（统一归一化为 Naive UTC），当设备更换贴片开启新会话后收到旧会话离线缓存帧，按会话时间区间严格归属至原历史会话（无法确定归属时 fail-closed 拒绝），且历史补传仅落库不覆盖实时设备状态或污染当前会话的在线 Kalman 状态。
+   - **Kalman 会话级隔离与事务一致性**：`DeviceKalmanBank` 以 `(session_id, metric_key)` 为键维护 LRU 状态，换贴片事务提交后清理已关闭旧会话状态；单帧在 `session_id` 级细粒度异步锁内以无副作用候选态（Candidate）完成计算，**仅在数据库 `commit` 成功后发布正式状态**，任何落库/动力学/告警异常回滚或协程取消均自动丢弃候选态，确保内存滤波状态与数据库持久化事实严格一致。
 
 ---
 
@@ -310,7 +311,7 @@ class VerificationStatus(StrEnum):
 | | `POST /api/v1/wounds/{wound_id}/care-events` | `DOCTOR` / `PATIENT` (自报症状) | 记录清创、换药、医嘱或患者自报症状 |
 | **设备/贴片/会话** | `GET /api/v1/devices` & `GET /api/v1/patches` | `DOCTOR` | 查看主控板状态与贴片库存/批次追溯 |
 | | `POST /api/v1/monitoring-sessions` | `DOCTOR` | 开启新监测会话（绑定 `wound_id + device_id + patch_id`，自动结束旧会话并记 `PATCH_CHANGE` 事件） |
-| **遥测与仿真** | `POST /api/v1/telemetry/ingest` | `DOCTOR` / 设备 Token | 按 `device_uid` 定位活跃会话 -> 解析 JSON/20B Hex CRC-16 帧 -> Kalman 滤波 -> 落库 -> 告警 -> WS 广播 |
+| **遥测与仿真** | `POST /api/v1/telemetry/ingest` | `DOCTOR` / 设备 Token | 按 `device_uid` + 可选 `session_id` / `captured_at` 核验归属会话 -> 解析 JSON/20B Hex CRC-16 帧 -> 会话级候选 Kalman 滤波 -> 落库/动力学/告警事务提交后发布滤波态 -> WS 广播 |
 | | `GET /api/v1/wounds/{wound_id}/readings` | 授权用户 | 获取指定创面（或指定 `session_id`）五维历史曲线与 LACS/ZFMs 动力学序列 |
 | | `POST /api/v1/simulator/inject` | `DOCTOR` | 一键注入 4 种答辩场景或自定义五维滑块数据 |
 | | `POST /api/v1/simulator/stream` | `DOCTOR` | 开启/关闭后台 3 秒自动流式仿真推送 |
@@ -323,7 +324,7 @@ class VerificationStatus(StrEnum):
 | | `POST /api/v1/rag/search` | `DOCTOR` | 独立调试混合检索效果（返回原文片段、证据等级与相关性分数） |
 | **AI 决策** | `GET /api/v1/ai/status` | 登录用户 | 返回 LLM 与 RAG 检索模式状态（在线混合 / 本地离线降级） |
 | | `GET /api/v1/ai/sessions` | 登录用户 | 获取当前用户的历史 AI 会话列表 (`t_ai_session`) |
-| | `POST /api/v1/ai/chat/stream` | 授权用户 | **Verify-Before-Emit SSE 接口**（携带 `wound_id` 与可选 `ai_session_id`），严格按序推送：`stage`（各节点实时点亮）→ `verification`（六态判定与五层明细）→ `verified_chunk`（已校验正文/受限摘要/证据不足提示）→ `charts`（ECharts Spec）→ `citations`（含原文片段）→ `done` |
+| | `POST /api/v1/ai/chat/stream` | 授权用户 | **Verify-Before-Emit SSE 接口**（携带 `wound_id` 与可选 `ai_session_id`），LLM 等待期每 3s 发送 `: keepalive` 心跳防断流，严格按序推送：`stage`（各节点实时点亮）→ `verification`（六态判定与五层明细）→ `verified_chunk`（已校验正文/受限摘要/证据不足提示）→ `charts`（ECharts Spec）→ `citations`（含原文片段）→ `done` |
 | | `POST /api/v1/ai/reports/{wound_id}` | `DOCTOR` | 一键生成并持久化经过五层校验的结构化 AI 临床诊断与愈合预测报告 |
 | | `GET /api/v1/ai/reports/{wound_id}` | 授权用户 | 查看指定创面的历史 AI 诊断报告列表 |
 
@@ -340,7 +341,7 @@ flowchart TD
     ROOT["微酶智护可视化平台\n(JWT + RBAC 路由守卫)"] --> M1["1. 医护工作台 (DOCTOR)"]
     ROOT --> M2["2. 患者移动端 (PATIENT / 医护可预览)"]
     ROOT --> M3["3. 智能贴片数字孪生 (DOCTOR)"]
-    ROOT --> M4["4. 国创赛可视化大屏 (DOCTOR / 全屏路演)"]
+    ROOT --> M4["4. 可视化大屏 (DOCTOR / 全屏路演)"]
 
     M1 --> M1A["多患者监测\n(卡片/列表双视图 / 排序冻结防误点 / 实时分诊队列)"]
     M1 --> M1B["创面详情\n(主图优先 / 侧栏设备·模型·AI切换 / 底部4-Tab按需展开)"]
@@ -367,7 +368,7 @@ flowchart TD
   - 临床青蓝：`#0EA5A4`（传感器数据与图表辅色）
   - 语义告警色：正常 `#059669` / 预警 `#D97706` / 高危红警 `#DC2626`
   - 深墨文字：`#0F2922`（标题）/ `#47635B`（次级说明）；所有传感器与风险数值强制启用 `font-variant-numeric: tabular-nums` 防跳动。
-- **「国创赛可视化大屏」专属双主题切换（16:9 零滚动条 + 一键全屏）**：
+- **「可视化大屏」专属双主题切换（16:9 零滚动条 + 一键全屏）**：
   - **明亮学术屏**：延续生物绿白高对比排版，适合明亮教室/白墙投影。
   - **深翠路演屏**：暗夜翡翠基底 (`#071A16` / `#0D2822` 玻璃卡片 + `#34D399` / `#2DD4BF` 霓虹生物光效)，适合大礼堂 LED 屏路演。
 
@@ -395,13 +396,13 @@ web/src/
 ├── components/                     # 跨业务域通用基础层
 │   ├── ui/                         # shadcn/ui 基础无障碍组件原语
 │   ├── brand/                      # 三大品牌视觉元素 (NanozymeLatticeBg, PatchLogoMark/Loader, BiosignalWave)
-│   ├── shared/                     # DataProvenanceBadge (8态), EChartCard (医疗级统一封装)
+│   ├── shared/                     # DataProvenanceBadge (8态), EChartCard, WoundRoute (URL强绑定), ClinicalDataStatus (fail-closed)
 │   └── layout/                     # 侧边栏、顶部患者/创面切换器、WS 状态呼吸灯
 ├── features/                       # 按业务域划分的核心功能模块
-│   ├── patients/                   # 患者列表、创面档案、创面测量与护理事件弹窗
+│   ├── patients/                   # 患者列表、创面档案、创面测量(保零校验)与护理事件弹窗、useClinicalSave (服务端确认写入)
 │   ├── monitoring/                 # 多患者卡片/列表+排序冻结、五维 KPI、主图优先趋势与独立事件轨道
 │   ├── alerts/                     # 实时分诊队列、告警确认/解除、患者 7 态 SOS 闭环组件
-│   ├── ai/                         # AiPipelineTracker (完成后自动收起)、6态校验徽章、CitationDrawer、RAG管理
+│   ├── ai/                         # AiPipelineTracker (完成后自动收起)、useWoundAiStream (按woundId隔离)、6态校验徽章、CitationDrawer、RAG管理
 │   ├── digital-twin/               # 科研级5层2.5D SVG、连续分解/标签开关/6步讲解、信号链路、Hex终端
 │   └── showcase/                   # 16:9 25/50/25 路演大屏与底部 5-Tab 切换舞台
 └── pages/                          # 轻量路由入口页 (组合 features/ 模块)
@@ -414,13 +415,15 @@ web/src/
 ### 7.1 代码审核检查项
 - **安全与 RBAC**：所有涉及 `patient_id` 的路由与 AI 管线分支必须通过 `authorize_patient_access()` 校验，禁止患者越权查询其他患者数据或调用医护仿真接口；密码强制 Argon2id，密钥严禁硬编码。
 - **AI 防幻觉与韧性**：LLM 调用必须设超时与异常捕获；无 `AI_API_KEY` 或网络中断时必须无感降级本地引擎；所有输出必须经过 `verifier.py` 并返回校验元数据。
-- **硬件协议正确性**：CRC-16/MODBUS 校验失败的非法帧必须明确拒绝并返回 422；Kalman 滤波状态按设备隔离。
+- **硬件协议与遥测一致性**：CRC-16/MODBUS 校验失败的非法帧必须明确拒绝并返回 422；离线补传按 `session_id` + `captured_at` 归属核验且 fail-closed；Kalman 滤波状态按 `(session_id, metric_key)` 隔离、整帧 `INVALID` 零污染，并严格在 DB `commit` 后发布候选状态、换片提交后清理旧会话状态。
+- **前端临床上下文与写入安全**：创面上下文由 URL 强绑定（`WoundRoute`，刷新禁止静默回退至首个病例）；AI 对话/流式请求按 `woundId` 独立隔离；后端拉取失败严格 fail-closed（禁止自动回退内置 Mock 假数据）；测量/护理/换片/告警/仿真等所有临床写入须经服务端确认后更新状态并显式反馈失败，且合法零值（`0 cm² / 0 mm / 0%`）不得被默认值覆盖。
 - **前后端契约一致**：TypeScript 接口与后端 Pydantic Schema 严格一一对应，`tsc --noEmit`、`ruff check`、`mypy app`、`pytest` 全绿。
 
 ### 7.2 上线部署架构
-1. **单服务统一托管（推荐比赛演示与轻量云上线）**：
+1. **单服务统一托管（生产云端与比赛演示）**：
    - 前端执行 `npm run build` 生成 `web/dist/`；
    - FastAPI 挂载 `/assets` 并对非 `/api` 路由回退返回 `web/dist/index.html`（SPA History 路由支持）；
-   - 云端执行 `uv run alembic upgrade head` 初始化 `weimei_db` 16 张表 → `uvicorn app.main:app --host 0.0.0.0 --port 8003`（外层可选 Nginx 反代配置 `proxy_buffering off;` 保障 SSE 与 WebSocket 零缓冲）。
+   - 云端执行 `uv run alembic upgrade head` 同步 `weimei_db` 最新迁移（含 `0002_session_active_uniqueness`）→ 由 `systemd` 托管 `uvicorn app.main:app --host 127.0.0.1 --port 8003`；
+   - 宿主机 **Caddy**（`/etc/caddy/Caddyfile`）统一提供 HTTPS 反向代理，并对 `/api/v1/ai/chat/stream` 排除 gzip/zstd 压缩并设置 `flush_interval -1`（或等效 Nginx `proxy_buffering off;`）保障 SSE 与 WebSocket 零缓冲。
 2. **比赛答辩断网容灾**：
    - 若现场 WiFi 无法连接云端 MySQL 或外网 LLM，仅需将 `.env` 中 `DB_BACKEND=sqlite` 并清空 `AI_API_KEY`，10 秒内即可以完整本地模式无损演示全部功能。
