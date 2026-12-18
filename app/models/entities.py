@@ -12,6 +12,7 @@ from sqlalchemy import (
     String,
     Text,
     UniqueConstraint,
+    text,
 )
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
@@ -205,6 +206,18 @@ class MonitoringSession(Base):
     __table_args__ = (
         Index("idx_session_wound_status", "wound_id", "status"),
         Index("idx_session_device_status", "device_id", "status"),
+        Index(
+            "uq_active_session_wound",
+            "wound_id",
+            unique=True,
+            sqlite_where=text("status = 'ACTIVE'"),
+        ),
+        Index(
+            "uq_active_session_device",
+            "device_id",
+            unique=True,
+            sqlite_where=text("status = 'ACTIVE'"),
+        ),
     )
 
     id: Mapped[int] = mapped_column(AutoBigInt, primary_key=True, autoincrement=True)

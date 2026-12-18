@@ -4,7 +4,8 @@ import json
 from datetime import timedelta
 
 from fastapi import HTTPException, status
-from sqlalchemy import desc, func, or_, select
+from sqlalchemy import CursorResult, desc, func, or_, select, update
+from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.logging import get_logger
@@ -587,96 +588,168 @@ async def create_monitoring_session(
     """Atomically enforce Single Active Session invariant for both DEVICE and WOUND.
 
     When replacing an active session/patch:
-    1. Closes any existing ACTIVE sessions on the target wound or target device.
-    2. Marks all replaced patches as `REPLACED`.
-    3. Marks the new patch as `IN_USE`.
-    4. Opens the new ACTIVE `t_monitoring_session`.
-    5. Inserts a `t_care_event(event_type='PATCH_CHANGE')` in the same transaction.
+    1. On MySQL, locks `t_wound` -> `t_device` -> active `t_monitoring_session` (id ASC)
+       with `SELECT ... FOR UPDATE` in deterministic order to prevent deadlocks.
+    2. Atomically claims the target `UNUSED` patch via conditional `UPDATE`.
+    3. Closes any existing ACTIVE sessions on the target wound/device, marks replaced
+       patches as `REPLACED`, and flushes before inserting the new ACTIVE session.
+    4. Opens the new ACTIVE `t_monitoring_session` and logs `t_care_event('PATCH_CHANGE')`.
     """
-    wound = await session.scalar(select(Wound).where(Wound.id == req.wound_id))
-    if wound is None:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Wound not found")
+    bind = session.get_bind()
+    use_row_locks = bind.dialect.name != "sqlite"
 
-    device = await session.scalar(select(Device).where(Device.id == req.device_id))
-    if device is None:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Device not found")
+    try:
+        wound_stmt = select(Wound).where(Wound.id == req.wound_id)
+        if use_row_locks:
+            wound_stmt = wound_stmt.with_for_update()
+        wound = await session.scalar(wound_stmt)
+        if wound is None:
+            await session.rollback()
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Wound not found")
 
-    new_patch = await session.scalar(select(Patch).where(Patch.id == req.patch_id))
-    if new_patch is None:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Patch not found")
+        device_stmt = select(Device).where(Device.id == req.device_id)
+        if use_row_locks:
+            device_stmt = device_stmt.with_for_update()
+        device = await session.scalar(device_stmt)
+        if device is None:
+            await session.rollback()
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Device not found")
 
-    if new_patch.status != "UNUSED":
+        active_stmt = (
+            select(MonitoringSession)
+            .where(
+                MonitoringSession.status == "ACTIVE",
+                or_(
+                    MonitoringSession.wound_id == wound.id,
+                    MonitoringSession.device_id == device.id,
+                ),
+            )
+            .order_by(MonitoringSession.id.asc())
+        )
+        if use_row_locks:
+            active_stmt = active_stmt.with_for_update()
+        existing_active = list((await session.scalars(active_stmt)).all())
+
+        new_patch = await session.scalar(select(Patch).where(Patch.id == req.patch_id))
+        if new_patch is None:
+            await session.rollback()
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Patch not found")
+
+        new_patch_sn = new_patch.patch_sn
+        new_patch_batch_no = new_patch.batch_no
+        new_patch_status = new_patch.status
+
+        if new_patch_status != "UNUSED":
+            await session.rollback()
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=f"Patch '{new_patch_sn}' is not available (status={new_patch_status})",
+            )
+
+        claim = await session.execute(
+            update(Patch)
+            .where(Patch.id == req.patch_id, Patch.status == "UNUSED")
+            .values(status="IN_USE")
+        )
+        claimed_rows = claim.rowcount if isinstance(claim, CursorResult) else 0
+        if claimed_rows != 1:
+            await session.rollback()
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=(
+                    f"Patch '{new_patch_sn}' is not available "
+                    "(already claimed by another concurrent session)"
+                ),
+            )
+
+        now = now_mysql_naive()
+        closed_ids: list[int] = []
+        replaced_patch_sns: list[str] = []
+        for old_sess in existing_active:
+            old_sess.status = "CLOSED"
+            old_sess.ended_at = now
+            if old_sess.wound_id == wound.id:
+                old_sess.end_reason = req.end_reason
+            else:
+                old_sess.end_reason = "DEVICE_SWAP"
+            closed_ids.append(old_sess.id)
+
+            old_patch_stmt = select(Patch).where(Patch.id == old_sess.patch_id)
+            if use_row_locks:
+                old_patch_stmt = old_patch_stmt.with_for_update()
+            old_patch = await session.scalar(old_patch_stmt)
+            if old_patch is not None and old_patch.id != new_patch.id:
+                old_patch.status = "REPLACED"
+                replaced_patch_sns.append(old_patch.patch_sn)
+
+        # Ensure old ACTIVE sessions transition to CLOSED in DB before inserting
+        # the new ACTIVE session (required by DB-level active-session uniqueness).
+        if existing_active:
+            await session.flush()
+
+        new_session = MonitoringSession(
+            wound_id=wound.id,
+            device_id=device.id,
+            patch_id=new_patch.id,
+            status="ACTIVE",
+            started_at=now,
+            ended_at=None,
+            end_reason=None,
+            cumulative_lacs_release_pct=0.0,
+        )
+        session.add(new_session)
+        await session.flush()
+
+        detail_parts = [
+            f"主控板 {device.device_uid} 绑定新贴片 {new_patch_sn} (批次 {new_patch_batch_no})"
+        ]
+        if replaced_patch_sns:
+            detail_parts.append(f"，替换旧贴片 {', '.join(replaced_patch_sns)}")
+        if req.detail.strip():
+            detail_parts.append(f"；备注：{req.detail.strip()}")
+
+        patch_event = CareEvent(
+            wound_id=wound.id,
+            session_id=new_session.id,
+            operator_user_id=current_user.user_id,
+            event_type="PATCH_CHANGE",
+            title=f"更换智能贴片 ({new_patch.patch_sn})",
+            detail="".join(detail_parts),
+            occurred_at=now,
+        )
+        session.add(patch_event)
+        await session.commit()
+        await session.refresh(new_session)
+        await session.refresh(patch_event)
+    except IntegrityError as exc:
+        await session.rollback()
+        logger.warning(
+            "monitoring_session_integrity_conflict",
+            wound_id=req.wound_id,
+            device_id=req.device_id,
+            patch_id=req.patch_id,
+            error=str(exc.orig) if exc.orig is not None else str(exc),
+        )
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
-            detail=f"Patch '{new_patch.patch_sn}' is not available (status={new_patch.status})",
-        )
-
-    now = now_mysql_naive()
-    existing_active = list(
-        (
-            await session.scalars(
-                select(MonitoringSession).where(
-                    MonitoringSession.status == "ACTIVE",
-                    or_(
-                        MonitoringSession.wound_id == wound.id,
-                        MonitoringSession.device_id == device.id,
-                    ),
-                )
+            detail="Monitoring session conflict: active session or patch already bound",
+        ) from exc
+    except OperationalError as exc:
+        await session.rollback()
+        err_msg = str(exc.orig) if exc.orig is not None else str(exc)
+        if not use_row_locks and "locked" in err_msg.lower():
+            logger.warning(
+                "monitoring_session_sqlite_lock_conflict",
+                wound_id=req.wound_id,
+                device_id=req.device_id,
+                patch_id=req.patch_id,
+                error=err_msg,
             )
-        ).all()
-    )
-
-    closed_ids: list[int] = []
-    replaced_patch_sns: list[str] = []
-    for old_sess in existing_active:
-        old_sess.status = "CLOSED"
-        old_sess.ended_at = now
-        if old_sess.wound_id == wound.id:
-            old_sess.end_reason = req.end_reason
-        else:
-            old_sess.end_reason = "DEVICE_SWAP"
-        closed_ids.append(old_sess.id)
-
-        old_patch = await session.scalar(select(Patch).where(Patch.id == old_sess.patch_id))
-        if old_patch is not None and old_patch.id != new_patch.id:
-            old_patch.status = "REPLACED"
-            replaced_patch_sns.append(old_patch.patch_sn)
-
-    new_patch.status = "IN_USE"
-    new_session = MonitoringSession(
-        wound_id=wound.id,
-        device_id=device.id,
-        patch_id=new_patch.id,
-        status="ACTIVE",
-        started_at=now,
-        ended_at=None,
-        end_reason=None,
-        cumulative_lacs_release_pct=0.0,
-    )
-    session.add(new_session)
-    await session.flush()
-
-    detail_parts = [
-        f"主控板 {device.device_uid} 绑定新贴片 {new_patch.patch_sn} (批次 {new_patch.batch_no})"
-    ]
-    if replaced_patch_sns:
-        detail_parts.append(f"，替换旧贴片 {', '.join(replaced_patch_sns)}")
-    if req.detail.strip():
-        detail_parts.append(f"；备注：{req.detail.strip()}")
-
-    patch_event = CareEvent(
-        wound_id=wound.id,
-        session_id=new_session.id,
-        operator_user_id=current_user.user_id,
-        event_type="PATCH_CHANGE",
-        title=f"更换智能贴片 ({new_patch.patch_sn})",
-        detail="".join(detail_parts),
-        occurred_at=now,
-    )
-    session.add(patch_event)
-    await session.commit()
-    await session.refresh(new_session)
-    await session.refresh(patch_event)
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Concurrent monitoring session update conflict; please retry",
+            ) from exc
+        raise
 
     logger.info(
         "monitoring_session_started",
