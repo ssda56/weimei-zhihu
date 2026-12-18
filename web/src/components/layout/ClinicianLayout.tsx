@@ -127,7 +127,7 @@ export function ClinicianLayout() {
       matchPrefix: "/patient",
     },
     {
-      label: "国创赛可视化大屏",
+      label: "可视化大屏",
       to: "/showcase",
       icon: MonitorPlay,
       matchPrefix: "/showcase",
