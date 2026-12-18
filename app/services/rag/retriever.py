@@ -1,0 +1,178 @@
+"""Hybrid medical retriever: Dense Qdrant + jieba BM25 -> RRF -> Rerank -> Parent."""
+
+import httpx
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.core.config import Settings, get_settings
+from app.core.logging import get_logger
+from app.models import KnowledgeChunk
+from app.services.rag.bm25_index import IndexedChildChunk, get_bm25_index
+from app.services.rag.schemas import LiteratureEvidence
+from app.services.rag.vector_store import LocalQdrantVectorStore
+
+logger = get_logger(__name__)
+
+
+async def _optional_rerank(
+    query: str,
+    candidates: list[tuple[IndexedChildChunk, float]],
+    settings: Settings,
+    *,
+    transport: httpx.AsyncBaseTransport | None = None,
+) -> list[tuple[IndexedChildChunk, float]] | None:
+    """Optionally call DashScope/OpenAI-compatible `gte-rerank` with refusal threshold filtering."""
+    if not (settings.rerank_api_key and settings.rerank_base_url) or not candidates:
+        return None
+
+    payload = {
+        "model": settings.rerank_model,
+        "input": {
+            "query": query,
+            "documents": [item.content for item, _ in candidates],
+        },
+        "parameters": {
+            "return_documents": False,
+            "top_n": len(candidates),
+        },
+    }
+    headers = {
+        "Authorization": f"Bearer {settings.rerank_api_key}",
+        "Content-Type": "application/json",
+    }
+    try:
+        async with httpx.AsyncClient(timeout=12.0, transport=transport) as client:
+            resp = await client.post(settings.rerank_base_url, headers=headers, json=payload)
+            resp.raise_for_status()
+            body = resp.json()
+            results = body.get("output", {}).get("results") or body.get("results") or []
+            if not results:
+                return None
+
+            reranked: list[tuple[IndexedChildChunk, float]] = []
+            for entry in results:
+                idx = int(entry["index"])
+                score = float(entry.get("relevance_score", 0.0))
+                if 0 <= idx < len(candidates) and score >= settings.rerank_refusal_threshold:
+                    reranked.append((candidates[idx][0], score))
+            reranked.sort(key=lambda x: x[1], reverse=True)
+            return reranked
+    except Exception as exc:
+        logger.warning("rag_rerank_degraded", error=str(exc))
+        return None
+
+
+def _rrf_fuse(
+    bm25_hits: list[tuple[IndexedChildChunk, float]],
+    dense_hits: list[tuple[int, float]],
+    *,
+    rrf_k: int = 60,
+) -> list[tuple[IndexedChildChunk, float]]:
+    """Reciprocal Rank Fusion (RRF) combining BM25 and Dense vector candidate lists."""
+    item_by_id = {item.chunk_id: item for item, _ in bm25_hits}
+    scores: dict[int, float] = {}
+
+    for rank, (item, _score) in enumerate(bm25_hits, start=1):
+        scores[item.chunk_id] = scores.get(item.chunk_id, 0.0) + 1.0 / (rrf_k + rank)
+
+    for rank, (chunk_id, _score) in enumerate(dense_hits, start=1):
+        if chunk_id in item_by_id:
+            scores[chunk_id] = scores.get(chunk_id, 0.0) + 1.0 / (rrf_k + rank)
+
+    fused = [(item_by_id[cid], score) for cid, score in scores.items() if cid in item_by_id]
+    fused.sort(key=lambda pair: pair[1], reverse=True)
+    return fused
+
+
+async def retrieve_evidence(
+    session: AsyncSession,
+    *,
+    query: str,
+    wound_type: str | None = None,
+    top_k: int = 5,
+    settings: Settings | None = None,
+    mode_override: str | None = None,
+    transport: httpx.AsyncBaseTransport | None = None,
+) -> list[LiteratureEvidence]:
+    """Retrieve ranked `LiteratureEvidence[]` via Hybrid (Qdrant+BM25+RRF+Rerank) or BM25-Only."""
+    active_settings = settings or get_settings()
+    bm25 = get_bm25_index()
+    total_chunks = await bm25.sync_from_db(session)
+    if total_chunks == 0:
+        return []
+
+    candidate_k = max(top_k * 3, 12)
+    bm25_hits = bm25.search(query, wound_type=wound_type, top_k=candidate_k)
+    if not bm25_hits:
+        return []
+
+    retrieval_mode = "bm25_offline"
+    ranked_candidates = bm25_hits
+
+    use_hybrid = active_settings.rag_hybrid_enabled and (
+        mode_override is None or mode_override.upper() != "BM25_ONLY"
+    )
+    if use_hybrid:
+        vector_store = LocalQdrantVectorStore(active_settings)
+        dense_hits = await vector_store.search(query, top_k=candidate_k, transport=transport)
+        if dense_hits:
+            ranked_candidates = _rrf_fuse(bm25_hits, dense_hits, rrf_k=active_settings.rrf_k)
+            retrieval_mode = "hybrid_rrf"
+
+        reranked = await _optional_rerank(
+            query,
+            ranked_candidates[: max(top_k * 2, 8)],
+            active_settings,
+            transport=transport,
+        )
+        if reranked is not None:
+            ranked_candidates = reranked
+            retrieval_mode = (
+                "hybrid_rrf_rerank" if retrieval_mode == "hybrid_rrf" else "bm25_rerank"
+            )
+
+    selected = ranked_candidates[:top_k]
+
+    # Expand to PARENT chunks for complete clinical context
+    parent_ids = {item.parent_chunk_id for item, _ in selected if item.parent_chunk_id is not None}
+    parent_map: dict[int, str] = {}
+    if parent_ids:
+        parents = list(
+            (
+                await session.scalars(
+                    select(KnowledgeChunk).where(KnowledgeChunk.id.in_(parent_ids))
+                )
+            ).all()
+        )
+        parent_map = {p.id: p.content for p in parents}
+
+    # Normalize relevance scores into a readable (0..1] scale
+    max_raw = max((score for _, score in selected), default=1.0) or 1.0
+    evidences: list[LiteratureEvidence] = []
+    for citation_id, (item, raw_score) in enumerate(selected, start=1):
+        norm_score = (
+            round(min(1.0, raw_score), 4)
+            if "rerank" in retrieval_mode
+            else round(min(0.99, max(0.15, raw_score / max_raw)), 4)
+        )
+        evidences.append(
+            LiteratureEvidence(
+                citation_id=citation_id,
+                doc_id=item.doc_id,
+                chunk_id=item.chunk_id,
+                title=item.title,
+                source_type=item.source_type,
+                evidence_level=item.evidence_level,
+                year=item.year,
+                section_title=item.section_title,
+                page_ref=item.page_ref,
+                doi_or_ref=item.doi_or_ref,
+                excerpt=item.content,
+                parent_context=parent_map.get(item.parent_chunk_id or -1, item.content),
+                supported_assertions=item.supported_assertions,
+                relevance_score=norm_score,
+                retrieval_mode=retrieval_mode,
+            )
+        )
+
+    return evidences
