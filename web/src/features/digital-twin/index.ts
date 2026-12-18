@@ -1,2 +1,4 @@
-/** Scientific-illustration 5-layer 2.5D Smart Patch Digital Twin, signal chain & simulator module. */
-export const DIGITAL_TWIN_FEATURE = "digital-twin" as const;
+export { DigitalTwinPage } from "./DigitalTwinPage";
+export { HardwareSimulatorView } from "./HardwareSimulatorView";
+export { PatchExplodedSvg } from "./PatchExplodedSvg";
+export { SignalChainView } from "./SignalChainView";

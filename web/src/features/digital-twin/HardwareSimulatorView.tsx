@@ -1,0 +1,300 @@
+import { useState } from "react";
+import {
+  AlertTriangle,
+  CheckCircle2,
+  Play,
+  ShieldAlert,
+  Terminal,
+  Zap,
+} from "lucide-react";
+import type { SimulatorScenario } from "@/api/types";
+import { DataProvenanceBadge } from "@/components/shared/DataProvenanceBadge";
+import { Button, Switch } from "@/components/ui/Primitives";
+import { METRIC_REGISTRY } from "@/config/metrics";
+import { formatShortTime } from "@/lib/formatters";
+import { useTelemetryStore } from "@/stores/telemetryStore";
+import { useUiStore } from "@/stores/uiStore";
+import { cn } from "@/lib/utils";
+
+const SCENARIO_CARDS: Array<{
+  key: SimulatorScenario;
+  title: string;
+  desc: string;
+  badge: string;
+  tone: string;
+}> = [
+  {
+    key: "NORMAL_HEALING",
+    title: "正常增殖愈合",
+    desc: "pH 6.72 · ROS 34 · 温度 36.4°C · SOD 促愈主导",
+    badge: "稳态缓释 ~26%",
+    tone: "border-emerald-200 hover:border-emerald-400 bg-emerald-50/40",
+  },
+  {
+    key: "MRSA_INFECTION",
+    title: "MRSA 细菌感染恶化",
+    desc: "pH 8.24 · ROS 428 · 温度 38.55°C · 触发高危红警",
+    badge: "POD 抗菌 + 爆发释药",
+    tone: "border-red-200 hover:border-red-400 bg-red-50/40",
+  },
+  {
+    key: "DIABETIC_OXIDATIVE",
+    title: "糖尿病高糖氧化应激",
+    desc: "pH 7.76 · ROS 292 · 血糖 18.4 mmol/L · 三因子耦合",
+    badge: "高糖炎症预警",
+    tone: "border-amber-200 hover:border-amber-400 bg-amber-50/40",
+  },
+  {
+    key: "LACS_THERAPY_RESPONSE",
+    title: "贴片响应给药好转",
+    desc: "pH 7.04 · ROS 88.5 · 温度 36.85°C · 风险显著回落",
+    badge: "治疗有效过渡",
+    tone: "border-teal-200 hover:border-teal-400 bg-teal-50/40",
+  },
+];
+
+export function HardwareSimulatorView() {
+  const selectedWoundId = useUiStore((s) => s.selectedWoundId);
+  const autoStreamEnabled = useTelemetryStore((s) => s.autoStreamEnabled);
+  const setAutoStreamEnabled = useTelemetryStore((s) => s.setAutoStreamEnabled);
+  const injectScenario = useTelemetryStore((s) => s.injectScenario);
+  const injectSimulatedReading = useTelemetryStore((s) => s.injectSimulatedReading);
+  const hexLogs = useTelemetryStore((s) => s.hexLogs);
+
+  const [ph, setPh] = useState(7.45);
+  const [ros, setRos] = useState(215);
+  const [glucose, setGlucose] = useState(11.6);
+  const [temp, setTemp] = useState(37.45);
+  const [humidity, setHumidity] = useState(75);
+  const [conductivity, setConductivity] = useState(10.8);
+
+  const [faultSuspect, setFaultSuspect] = useState(false);
+  const [faultCrcFail, setFaultCrcFail] = useState(false);
+  const [feedback, setFeedback] = useState<{ ok: boolean; text: string } | null>(null);
+
+  const triggerScenario = (sc: SimulatorScenario) => {
+    const res = injectScenario(selectedWoundId, sc);
+    setFeedback({ ok: res.accepted, text: res.reason });
+  };
+
+  const triggerManualInject = () => {
+    const res = injectSimulatedReading({
+      woundId: selectedWoundId,
+      ph,
+      ros,
+      glucose,
+      temp,
+      humidity,
+      conductivity,
+      faultSuspect,
+      faultCrcFail,
+      scenarioLabel: faultCrcFail
+        ? "CRC 故障注入"
+        : faultSuspect
+          ? "电极高阻待核验"
+          : "手动微调注入",
+    });
+    setFeedback({ ok: res.accepted, text: res.reason });
+  };
+
+  return (
+    <div className="space-y-4">
+      {/* 4 One-Click Clinical Scenario Cards */}
+      <div className="rounded-2xl bg-surface border border-hairline shadow-clinical p-4 space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <Zap className="w-4 h-4 text-brand" />
+            <h3 className="text-sm font-semibold text-ink-primary">
+              四大答辩一键临床场景注入（全链路联动数字孪生 / 曲线 / LACS / 告警）
+            </h3>
+          </div>
+          <DataProvenanceBadge kind="SIMULATED" />
+        </div>
+
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+          {SCENARIO_CARDS.map((card) => (
+            <button
+              key={card.key}
+              type="button"
+              onClick={() => triggerScenario(card.key)}
+              className={cn(
+                "text-left rounded-2xl border p-3.5 transition-all space-y-1.5",
+                card.tone,
+              )}
+            >
+              <div className="flex items-center justify-between gap-1">
+                <span className="text-xs font-bold text-ink-primary">{card.title}</span>
+                <span className="px-1.5 py-0.5 rounded-md bg-white/80 text-[10px] font-medium text-ink-secondary">
+                  {card.badge}
+                </span>
+              </div>
+              <p className="text-[11px] text-ink-secondary leading-relaxed">{card.desc}</p>
+            </button>
+          ))}
+        </div>
+      </div>
+
+      {/* Manual 5-Dim Sliders + Fault Injection + Stream Control */}
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
+        <div className="lg:col-span-5 rounded-2xl bg-surface border border-hairline shadow-clinical p-4 space-y-3.5">
+          <div className="flex items-center justify-between">
+            <h3 className="text-sm font-semibold text-ink-primary">五维手动微调与故障注入</h3>
+            <Switch
+              checked={autoStreamEnabled}
+              onCheckedChange={setAutoStreamEnabled}
+              label="3s 自动流式推送"
+            />
+          </div>
+
+          <div className="space-y-2.5 text-xs">
+            {(
+              [
+                { key: "ph" as const, val: ph, set: setPh, min: 5.2, max: 8.8, step: 0.05 },
+                { key: "ros" as const, val: ros, set: setRos, min: 10, max: 480, step: 5 },
+                { key: "glucose" as const, val: glucose, set: setGlucose, min: 3.5, max: 22, step: 0.2 },
+                { key: "temp" as const, val: temp, set: setTemp, min: 34.0, max: 39.5, step: 0.05 },
+                { key: "humidity" as const, val: humidity, set: setHumidity, min: 30, max: 96, step: 1 },
+                {
+                  key: "conductivity" as const,
+                  val: conductivity,
+                  set: setConductivity,
+                  min: 2.0,
+                  max: 18.0,
+                  step: 0.2,
+                },
+              ] as const
+            ).map((item) => {
+              const spec = METRIC_REGISTRY[item.key];
+              return (
+                <div key={item.key} className="space-y-1">
+                  <div className="flex items-center justify-between">
+                    <span className="inline-flex items-center gap-1.5 text-ink-secondary">
+                      <span
+                        className="w-2 h-2 rounded-full"
+                        style={{ backgroundColor: spec.color }}
+                      />
+                      {spec.label}
+                    </span>
+                    <span className="font-mono font-semibold text-ink-primary tabular-nums">
+                      {item.val.toFixed(spec.precision)} {spec.unit}
+                    </span>
+                  </div>
+                  <input
+                    type="range"
+                    min={item.min}
+                    max={item.max}
+                    step={item.step}
+                    value={item.val}
+                    onChange={(e) => item.set(Number(e.target.value))}
+                    className="w-full accent-emerald-600 h-1.5 rounded-lg bg-subtle cursor-pointer"
+                  />
+                </div>
+              );
+            })}
+          </div>
+
+          <div className="rounded-xl bg-subtle/70 border border-hairline p-3 space-y-2">
+            <div className="text-[11px] font-semibold text-ink-primary flex items-center gap-1.5">
+              <AlertTriangle className="w-3.5 h-3.5 text-amber-600" />
+              质控门禁故障注入开关
+            </div>
+            <div className="flex flex-wrap gap-3">
+              <Switch
+                checked={faultSuspect}
+                onCheckedChange={(v) => {
+                  setFaultSuspect(v);
+                  if (v) setFaultCrcFail(false);
+                }}
+                label="模拟电极接触不良 (SUSPECT)"
+              />
+              <Switch
+                checked={faultCrcFail}
+                onCheckedChange={(v) => {
+                  setFaultCrcFail(v);
+                  if (v) setFaultSuspect(false);
+                }}
+                label="模拟 CRC-16 校验失败 (HTTP 422)"
+              />
+            </div>
+          </div>
+
+          {feedback ? (
+            <div
+              className={cn(
+                "rounded-xl px-3 py-2 text-xs font-medium flex items-center gap-2 border",
+                feedback.ok
+                  ? "bg-emerald-50 text-emerald-800 border-emerald-200"
+                  : "bg-red-50 text-red-800 border-red-200",
+              )}
+            >
+              {feedback.ok ? (
+                <CheckCircle2 className="w-4 h-4 shrink-0" />
+              ) : (
+                <ShieldAlert className="w-4 h-4 shrink-0" />
+              )}
+              <span>{feedback.text}</span>
+            </div>
+          ) : null}
+
+          <Button size="md" className="w-full" onClick={triggerManualInject}>
+            <Play className="w-4 h-4" />
+            <span>封装 20B 十六进制帧并注入流水线</span>
+          </Button>
+        </div>
+
+        {/* Monospace HexFrameTerminal */}
+        <div className="lg:col-span-7 rounded-2xl bg-[#071A16] border border-emerald-500/25 shadow-clinical p-4 flex flex-col text-emerald-100">
+          <div className="flex items-center justify-between gap-2 pb-2.5 border-b border-emerald-500/20">
+            <div className="flex items-center gap-2 text-xs font-mono font-semibold text-emerald-300">
+              <Terminal className="w-4 h-4" />
+              <span>HexFrameTerminal · 20B 0xAA55 CRC16-MODBUS 实时透传流</span>
+            </div>
+            <span className="text-[10px] font-mono text-emerald-400/80 tabular-nums">
+              最近 {hexLogs.length} 帧
+            </span>
+          </div>
+
+          <div className="flex-1 mt-2.5 space-y-2 max-h-[380px] overflow-y-auto pr-1 font-mono text-[11px]">
+            {hexLogs.map((log) => (
+              <div
+                key={log.id}
+                className={cn(
+                  "rounded-xl p-2.5 border space-y-1",
+                  log.crcValid
+                    ? "bg-emerald-950/50 border-emerald-500/20"
+                    : "bg-red-950/60 border-red-500/40",
+                )}
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2 text-[10px]">
+                  <span className="text-emerald-400 tabular-nums">
+                    [{formatShortTime(log.timestamp)}] {log.deviceUid} · seq #{log.seqNo}
+                  </span>
+                  <div className="flex items-center gap-1.5">
+                    <span
+                      className={cn(
+                        "px-1.5 py-0.2 rounded font-semibold",
+                        log.crcValid
+                          ? "bg-emerald-500/20 text-emerald-300"
+                          : "bg-red-500/30 text-red-200",
+                      )}
+                    >
+                      {log.crcValid ? "CRC16 OK" : "CRC16 FAIL · 422"}
+                    </span>
+                    <span className="px-1.5 py-0.2 rounded bg-teal-500/15 text-teal-200">
+                      {log.dedupStatus}
+                    </span>
+                    <span className="text-emerald-400/70 tabular-nums">{log.latencyMs}ms</span>
+                  </div>
+                </div>
+                <div className="text-emerald-200 tracking-wider break-all">
+                  {log.hexFrame}
+                </div>
+                <div className="text-[10px] text-emerald-300/75">{log.summary}</div>
+              </div>
+            ))}
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}

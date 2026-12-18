@@ -1,0 +1,1240 @@
+import { useEffect, useMemo, useState } from "react";
+import { useNavigate, useParams } from "react-router-dom";
+import type { EChartsOption } from "echarts";
+import {
+  ArrowLeft,
+  BatteryCharging,
+  ClipboardPlus,
+  Cpu,
+  FileText,
+  History,
+  Layers,
+  Plus,
+  RefreshCw,
+  Ruler,
+  Sparkles,
+} from "lucide-react";
+import {
+  CARE_EVENT_LABELS,
+  VERIFICATION_META,
+  WOUND_STAGE_LABELS,
+  WOUND_TYPE_LABELS,
+} from "@/api/types";
+import { MODEL_VERSION } from "@/api/mockData";
+import { DataProvenanceBadge } from "@/components/shared/DataProvenanceBadge";
+import {
+  downsamplePreserveExtrema,
+  EChartCard,
+} from "@/components/shared/EChartCard";
+import { SafeMarkdown } from "@/components/shared/SafeMarkdown";
+import { Button, SegmentedTabs } from "@/components/ui/Primitives";
+import {
+  formatMetricValue,
+  METRIC_KEYS,
+  METRIC_REGISTRY,
+  type MetricKey,
+} from "@/config/metrics";
+import {
+  AddCareEventDialog,
+  AddMeasurementDialog,
+  ReplacePatchDialog,
+} from "@/features/patients/WoundActionDialogs";
+import {
+  formatDateOnly,
+  formatFullDateTime,
+  formatShortTime,
+  getMetricSeverity,
+  hoursSince,
+  resolveQualityBadge,
+  resolveSourceProvenance,
+} from "@/lib/formatters";
+import { useTelemetryStore } from "@/stores/telemetryStore";
+import { useUiStore } from "@/stores/uiStore";
+import { cn } from "@/lib/utils";
+
+type TimeWindow = "6h" | "24h" | "72h" | "all";
+type RailTab = "device" | "model" | "ai";
+type BottomTab = "history" | "measurements" | "events" | "reports";
+
+const METRIC_FIELD_GETTER: Record<
+  MetricKey,
+  (r: {
+    phValue: number | null;
+    rosUmol: number | null;
+    glucoseMmol: number | null;
+    tempC: number | null;
+    humidityPct: number | null;
+    conductivityMs: number | null;
+  }) => number | null
+> = {
+  ph: (r) => r.phValue,
+  ros: (r) => r.rosUmol,
+  glucose: (r) => r.glucoseMmol,
+  temp: (r) => r.tempC,
+  humidity: (r) => r.humidityPct,
+  conductivity: (r) => r.conductivityMs,
+};
+
+export function WoundDetailView() {
+  const { woundId: woundIdParam } = useParams();
+  const navigate = useNavigate();
+
+  const patients = useTelemetryStore((s) => s.patients);
+  const wounds = useTelemetryStore((s) => s.wounds);
+  const devices = useTelemetryStore((s) => s.devices);
+  const patches = useTelemetryStore((s) => s.patches);
+  const sessions = useTelemetryStore((s) => s.sessions);
+  const readingsByWound = useTelemetryStore((s) => s.readingsByWound);
+  const kineticsByWound = useTelemetryStore((s) => s.kineticsByWound);
+  const measurementsByWound = useTelemetryStore((s) => s.measurementsByWound);
+  const careEventsByWound = useTelemetryStore((s) => s.careEventsByWound);
+  const aiReportsByWound = useTelemetryStore((s) => s.aiReportsByWound);
+  const liveTick = useTelemetryStore((s) => s.liveTick);
+  const setSelectedWoundId = useUiStore((s) => s.setSelectedWoundId);
+
+  const woundId = Number(woundIdParam) || 201;
+  const wound = wounds.find((w) => w.id === woundId) ?? wounds[0];
+  const patient = patients.find((p) => p.id === wound.patientId);
+
+  useEffect(() => {
+    setSelectedWoundId(wound.id);
+  }, [wound.id, setSelectedWoundId]);
+
+  const woundSessions = useMemo(
+    () => sessions.filter((s) => s.woundId === wound.id),
+    [sessions, wound.id],
+  );
+  const activeSession =
+    woundSessions.find((s) => s.status === "ACTIVE") ?? woundSessions[0];
+  const [selectedSessionId, setSelectedSessionId] = useState<number>(
+    activeSession?.id ?? 501,
+  );
+
+  useEffect(() => {
+    if (activeSession) setSelectedSessionId(activeSession.id);
+  }, [activeSession?.id]);
+
+  const viewedSession =
+    woundSessions.find((s) => s.id === selectedSessionId) ?? activeSession;
+  const isHistoricalSession = viewedSession?.status === "CLOSED";
+
+  const device = devices.find((d) => d.id === activeSession?.deviceId);
+  const patch = patches.find((p) => p.id === activeSession?.patchId);
+
+  const allReadings = readingsByWound[wound.id] ?? [];
+  const latestValid = useMemo(
+    () => [...allReadings].reverse().find((r) => r.qualityStatus !== "INVALID"),
+    [allReadings],
+  );
+  const kineticsList = kineticsByWound[wound.id] ?? [];
+  const latestKinetics = kineticsList[kineticsList.length - 1];
+  const measurements = measurementsByWound[wound.id] ?? [];
+  const careEvents = careEventsByWound[wound.id] ?? [];
+  const aiReports = aiReportsByWound[wound.id] ?? [];
+  const latestAiReport = aiReports[0];
+
+  // Primary chart states
+  const [activeMetrics, setActiveMetrics] = useState<MetricKey[]>(["ros", "ph"]);
+  const [timeWindow, setTimeWindow] = useState<TimeWindow>("24h");
+  const [smoothCurve, setSmoothCurve] = useState(false); // Default smooth: false per rule #5
+  const [railTab, setRailTab] = useState<RailTab>("model");
+  const [bottomTab, setBottomTab] = useState<BottomTab>("measurements");
+  const [expandedReportId, setExpandedReportId] = useState<number | null>(
+    latestAiReport?.id ?? null,
+  );
+
+  // Dialog states
+  const [measureOpen, setMeasureOpen] = useState(false);
+  const [eventOpen, setEventOpen] = useState(false);
+  const [patchOpen, setPatchOpen] = useState(false);
+
+  const toggleMetric = (key: MetricKey) => {
+    setActiveMetrics((prev) => {
+      if (prev.includes(key)) {
+        if (prev.length === 1) return prev; // Keep at least 1 active
+        return prev.filter((k) => k !== key);
+      }
+      // Enforce max 2 Y-axes clarity: keep up to 2 different-unit metrics smoothly
+      if (prev.length >= 2) {
+        return [prev[1], key];
+      }
+      return [...prev, key];
+    });
+  };
+
+  // Filter readings by time window + extrema-preserving downsampling
+  const windowedReadings = useMemo(() => {
+    const countMap: Record<TimeWindow, number> = {
+      "6h": 14,
+      "24h": 32,
+      "72h": 48,
+      all: allReadings.length,
+    };
+    const sliced = allReadings.slice(-countMap[timeWindow]);
+    return downsamplePreserveExtrema(
+      sliced,
+      44,
+      (r) => METRIC_FIELD_GETTER[activeMetrics[0]](r),
+      (r) => r.qualityStatus !== "VALID",
+    );
+  }, [allReadings, timeWindow, activeMetrics]);
+
+  // Build primary multi-parameter ECharts option (following ALL 12 medical rules)
+  const primaryChartOption: EChartsOption = useMemo(() => {
+    const isSingle = activeMetrics.length === 1;
+    const xLabels = windowedReadings.map((r) => formatShortTime(r.recordedAt));
+
+    const yAxes = activeMetrics.map((key, idx) => {
+      const spec = METRIC_REGISTRY[key];
+      return {
+        type: "value" as const,
+        name: `${spec.shortLabel} (${spec.unit})`,
+        position: idx === 0 ? ("left" as const) : ("right" as const),
+        nameTextStyle: { color: "#4A655D", fontSize: 11 },
+        axisLabel: { color: "#4A655D", fontSize: 11 },
+        splitLine: {
+          show: idx === 0,
+          lineStyle: { color: "#E8F0EC", type: "dashed" as const },
+        },
+      };
+    });
+
+    const series = activeMetrics.map((key, idx) => {
+      const spec = METRIC_REGISTRY[key];
+      const data = windowedReadings.map((r) =>
+        r.qualityStatus === "INVALID" ? null : METRIC_FIELD_GETTER[key](r),
+      );
+      const markLineData: Array<{
+        yAxis: number;
+        name: string;
+        lineStyle: { color: string; type: "dashed" };
+      }> = [];
+      if (spec.warningHigh !== undefined) {
+        markLineData.push({
+          yAxis: spec.warningHigh,
+          name: "预警上限",
+          lineStyle: { color: "#D97706", type: "dashed" },
+        });
+      }
+      if (spec.criticalHigh !== undefined) {
+        markLineData.push({
+          yAxis: spec.criticalHigh,
+          name: "高危阈值",
+          lineStyle: { color: "#DC2626", type: "dashed" },
+        });
+      }
+
+      return {
+        name: `${spec.label} (${spec.unit})`,
+        type: "line" as const,
+        yAxisIndex: idx,
+        smooth: smoothCurve,
+        connectNulls: false, // Rule #4: explicit break for missing/INVALID
+        showSymbol: false,
+        symbolSize: 6,
+        itemStyle: { color: spec.color },
+        lineStyle: { color: spec.color, width: 2.2 },
+        // Rule #6: subtle gradient ONLY on single-metric curve; multi-metric pure polyline
+        areaStyle: isSingle
+          ? {
+              color: {
+                type: "linear" as const,
+                x: 0,
+                y: 0,
+                x2: 0,
+                y2: 1,
+                colorStops: [
+                  { offset: 0, color: `${spec.color}1F` }, // ~0.12 alpha
+                  { offset: 1, color: `${spec.color}03` }, // ~0.01 alpha
+                ],
+              },
+            }
+          : undefined,
+        markLine:
+          idx === 0 && markLineData.length > 0
+            ? {
+                silent: true,
+                symbol: "none",
+                label: {
+                  formatter: "{b}: {c}",
+                  fontSize: 10,
+                  color: "#4A655D",
+                },
+                data: markLineData,
+              }
+            : undefined,
+        data,
+      };
+    });
+
+    return {
+      tooltip: {
+        trigger: "axis",
+        backgroundColor: "rgba(255,255,255,0.96)",
+        borderColor: "#E1ECE7",
+        textStyle: { color: "#0F2922", fontSize: 12 },
+      },
+      legend: {
+        top: 0,
+        left: 0,
+        textStyle: { color: "#4A655D", fontSize: 11 },
+      },
+      grid: { left: 56, right: activeMetrics.length > 1 ? 56 : 24, top: 38, bottom: 52 },
+      xAxis: {
+        type: "category",
+        data: xLabels,
+        axisLine: { lineStyle: { color: "#D6E5DF" } },
+        axisLabel: { color: "#4A655D", fontSize: 11 },
+      },
+      yAxis: yAxes,
+      dataZoom: [
+        { type: "inside", start: 0, end: 100 },
+        {
+          type: "slider",
+          height: 18,
+          bottom: 8,
+          borderColor: "#E1ECE7",
+          fillerColor: "rgba(5,150,105,0.14)",
+          handleStyle: { color: "#059669" },
+        },
+      ],
+      series,
+    };
+  }, [windowedReadings, activeMetrics, smoothCurve]);
+
+  // Swift Medical longitudinal wound measurement dual-axis chart
+  const measurementChartOption: EChartsOption = useMemo(() => {
+    const dates = measurements.map((m) => formatDateOnly(m.measuredAt));
+    const areas = measurements.map((m) => m.areaCm2);
+    const granulations = measurements.map((m) => m.granulationPct);
+
+    const hasForecast = wound.forecastEligible && measurements.length >= 2;
+    const xDates = hasForecast ? [...dates, "推演 +7d", "推演 +14d"] : dates;
+    const measuredSeriesData: (number | null)[] = hasForecast
+      ? [...areas, null, null]
+      : areas;
+    const lastArea = areas[areas.length - 1] ?? wound.initialAreaCm2;
+    const forecastData: (number | null)[] = hasForecast
+      ? [
+          ...areas.slice(0, -1).map(() => null),
+          lastArea,
+          Number(Math.max(0.4, lastArea * 0.76).toFixed(2)),
+          Number(Math.max(0.1, lastArea * 0.54).toFixed(2)),
+        ]
+      : [];
+
+    return {
+      tooltip: { trigger: "axis" },
+      legend: { top: 0, textStyle: { fontSize: 11, color: "#4A655D" } },
+      grid: { left: 52, right: 52, top: 38, bottom: 28 },
+      xAxis: {
+        type: "category",
+        data: xDates,
+        axisLabel: { color: "#4A655D", fontSize: 11 },
+      },
+      yAxis: [
+        {
+          type: "value",
+          name: "面积 (cm²)",
+          nameTextStyle: { fontSize: 11, color: "#4A655D" },
+          axisLabel: { fontSize: 11, color: "#4A655D" },
+          splitLine: { lineStyle: { color: "#E8F0EC", type: "dashed" } },
+        },
+        {
+          type: "value",
+          name: "肉芽 (%)",
+          max: 100,
+          nameTextStyle: { fontSize: 11, color: "#4A655D" },
+          axisLabel: { fontSize: 11, color: "#4A655D" },
+          splitLine: { show: false },
+        },
+      ],
+      series: [
+        {
+          name: "肉芽覆盖率 (%) [人工测量]",
+          type: "bar",
+          yAxisIndex: 1,
+          barMaxWidth: 26,
+          itemStyle: { color: "rgba(16, 185, 129, 0.25)", borderRadius: [6, 6, 0, 0] },
+          data: hasForecast ? [...granulations, null, null] : granulations,
+        },
+        {
+          name: "创面面积 (cm²) [人工测量]",
+          type: "line",
+          yAxisIndex: 0,
+          smooth: false,
+          connectNulls: false,
+          symbolSize: 8,
+          itemStyle: { color: "#0EA5A4" },
+          lineStyle: { color: "#0EA5A4", width: 2.5 },
+          data: measuredSeriesData,
+        },
+        ...(hasForecast
+          ? [
+              {
+                name: `面积推演 (${MODEL_VERSION}) [模型推演]`,
+                type: "line" as const,
+                yAxisIndex: 0,
+                smooth: false,
+                connectNulls: false,
+                itemStyle: { color: "#4F46E5" },
+                lineStyle: { color: "#4F46E5", width: 2, type: "dashed" as const },
+                data: forecastData,
+              },
+            ]
+          : []),
+      ],
+    };
+  }, [measurements, wound.forecastEligible, wound.initialAreaCm2]);
+
+  const provenance = resolveSourceProvenance(
+    latestValid?.dataSource,
+    device,
+    isHistoricalSession,
+  );
+  const elapsedHours = activeSession ? hoursSince(activeSession.startedAt) : 0;
+
+  return (
+    <div className="space-y-4">
+      {/* Top Clinical Header Bar (MD+ style) */}
+      <section className="rounded-2xl bg-surface border border-hairline shadow-clinical p-4 flex flex-wrap items-center justify-between gap-4">
+        <div className="flex items-start gap-3 min-w-0">
+          <button
+            type="button"
+            onClick={() => navigate("/clinician/monitor")}
+            className="mt-0.5 p-1.5 rounded-xl bg-subtle border border-hairline text-ink-secondary hover:text-ink-primary"
+            title="返回多患者监测"
+          >
+            <ArrowLeft className="w-4 h-4" />
+          </button>
+          <div className="min-w-0">
+            <div className="flex items-center gap-2 flex-wrap">
+              <h1 className="text-lg font-bold text-ink-primary">
+                {patient?.name}
+              </h1>
+              <span className="text-xs text-ink-secondary">
+                {patient?.gender} · {patient?.age}岁 · {patient?.ward} {patient?.bedNo}
+              </span>
+              <span className="px-2 py-0.5 rounded-full text-[11px] font-semibold bg-brand-soft text-brand border border-brand/20">
+                {wound.woundCode} · {WOUND_TYPE_LABELS[wound.woundType]}
+              </span>
+              <span className="px-2 py-0.5 rounded-full text-[11px] font-medium bg-subtle text-ink-primary border border-hairline">
+                {WOUND_STAGE_LABELS[wound.currentStage]}
+              </span>
+              <DataProvenanceBadge kind={provenance} />
+            </div>
+            <p className="text-xs text-ink-secondary mt-1">
+              创面部位：{wound.woundSite} · 活跃会话 #{activeSession?.id ?? "--"} · 主控板{" "}
+              <span className="font-mono">{device?.deviceUid ?? "--"}</span> · 贴片{" "}
+              <span className="font-mono">{patch?.patchSn ?? "--"}</span>（已佩戴{" "}
+              <span className="tabular-nums font-medium">{elapsedHours}h</span> / 参考上限 72h）
+            </p>
+          </div>
+        </div>
+
+        <div className="flex items-center gap-2 flex-wrap">
+          <Button size="sm" variant="outline" onClick={() => setMeasureOpen(true)}>
+            <Ruler className="w-3.5 h-3.5" />
+            <span>录入创面测量</span>
+          </Button>
+          <Button size="sm" variant="outline" onClick={() => setEventOpen(true)}>
+            <ClipboardPlus className="w-3.5 h-3.5" />
+            <span>记录护理干预</span>
+          </Button>
+          <Button size="sm" variant="primary" onClick={() => setPatchOpen(true)}>
+            <RefreshCw className="w-3.5 h-3.5" />
+            <span>更换贴片</span>
+          </Button>
+        </div>
+      </section>
+
+      {/* Row 1: 5 Equal-Width Microenvironment KPI Cards */}
+      <section className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3">
+        {(["ph", "ros", "glucose", "temp"] as const).map((key) => {
+          const spec = METRIC_REGISTRY[key];
+          const val = latestValid ? METRIC_FIELD_GETTER[key](latestValid) : null;
+          const qStatus = latestValid?.metricQuality[key];
+          const qBadge = resolveQualityBadge(qStatus);
+          const sev = getMetricSeverity(key, val);
+
+          return (
+            <div
+              key={key}
+              onClick={() => toggleMetric(key)}
+              role="button"
+              tabIndex={0}
+              onKeyDown={(e) => {
+                if (e.key === "Enter" || e.key === " ") {
+                  e.preventDefault();
+                  toggleMetric(key);
+                }
+              }}
+              className={cn(
+                "rounded-2xl bg-surface border p-3.5 shadow-clinical cursor-pointer transition-all",
+                activeMetrics.includes(key)
+                  ? "border-brand ring-1 ring-brand/25"
+                  : "border-hairline hover:border-brand/40",
+              )}
+            >
+              <div className="flex items-center justify-between gap-1.5">
+                <div className="flex items-center gap-1.5 text-xs text-ink-secondary">
+                  <span
+                    className="w-2.5 h-2.5 rounded-full"
+                    style={{ backgroundColor: spec.color }}
+                  />
+                  <span className="font-medium">{spec.label}</span>
+                </div>
+                {qBadge ? (
+                  <DataProvenanceBadge kind={qBadge} />
+                ) : (
+                  <span
+                    className={cn(
+                      "text-[10px] font-semibold px-1.5 py-0.5 rounded-full",
+                      sev === "critical"
+                        ? "bg-red-50 text-red-700"
+                        : sev === "warning"
+                          ? "bg-amber-50 text-amber-700"
+                          : "bg-emerald-50 text-emerald-700",
+                    )}
+                  >
+                    {sev === "critical" ? "高危" : sev === "warning" ? "预警" : "正常"}
+                  </span>
+                )}
+              </div>
+              <div className="mt-2 flex items-baseline gap-1.5">
+                <span className="text-2xl font-bold text-ink-primary tabular-nums">
+                  {formatMetricValue(key, val)}
+                </span>
+                <span className="text-xs text-ink-secondary">{spec.unit}</span>
+              </div>
+              <div className="text-[11px] text-ink-secondary mt-1 tabular-nums">
+                参考：{spec.normalMin}–{spec.normalMax} {spec.unit}
+              </div>
+            </div>
+          );
+        })}
+
+        {/* Column 5: Merged Humidity & Conductivity Card — STRICT independent units & independent DataProvenanceBadge! */}
+        <div className="rounded-2xl bg-surface border border-hairline p-3.5 shadow-clinical flex flex-col justify-between gap-2">
+          {/* Humidity Sub-row */}
+          <div
+            onClick={() => toggleMetric("humidity")}
+            role="button"
+            tabIndex={0}
+            onKeyDown={(e) => {
+              if (e.key === "Enter" || e.key === " ") {
+                e.preventDefault();
+                toggleMetric("humidity");
+              }
+            }}
+            className={cn(
+              "rounded-xl px-2.5 py-1.5 border cursor-pointer transition-colors",
+              activeMetrics.includes("humidity")
+                ? "bg-sky-50/70 border-sky-300"
+                : "bg-subtle/50 border-hairline hover:border-sky-300",
+            )}
+          >
+            <div className="flex items-center justify-between gap-1">
+              <span className="inline-flex items-center gap-1 text-[11px] text-ink-secondary">
+                <span
+                  className="w-2 h-2 rounded-full"
+                  style={{ backgroundColor: METRIC_REGISTRY.humidity.color }}
+                />
+                {METRIC_REGISTRY.humidity.shortLabel}
+              </span>
+              <DataProvenanceBadge
+                kind={
+                  resolveQualityBadge(latestValid?.metricQuality.humidity) ??
+                  provenance
+                }
+              />
+            </div>
+            <div className="mt-0.5 flex items-baseline gap-1">
+              <span className="text-lg font-bold text-ink-primary tabular-nums leading-tight">
+                {formatMetricValue("humidity", latestValid?.humidityPct)}
+              </span>
+              <span className="text-[11px] text-ink-secondary">
+                {METRIC_REGISTRY.humidity.unit}
+              </span>
+            </div>
+          </div>
+
+          {/* Conductivity Sub-row (completely independent unit & independent quality badge) */}
+          <div
+            onClick={() => toggleMetric("conductivity")}
+            role="button"
+            tabIndex={0}
+            onKeyDown={(e) => {
+              if (e.key === "Enter" || e.key === " ") {
+                e.preventDefault();
+                toggleMetric("conductivity");
+              }
+            }}
+            className={cn(
+              "rounded-xl px-2.5 py-1.5 border cursor-pointer transition-colors",
+              activeMetrics.includes("conductivity")
+                ? "bg-purple-50/70 border-purple-300"
+                : "bg-subtle/50 border-hairline hover:border-purple-300",
+            )}
+          >
+            <div className="flex items-center justify-between gap-1">
+              <span className="inline-flex items-center gap-1 text-[11px] text-ink-secondary">
+                <span
+                  className="w-2 h-2 rounded-full"
+                  style={{ backgroundColor: METRIC_REGISTRY.conductivity.color }}
+                />
+                {METRIC_REGISTRY.conductivity.shortLabel}
+              </span>
+              <DataProvenanceBadge
+                kind={
+                  resolveQualityBadge(latestValid?.metricQuality.conductivity) ??
+                  provenance
+                }
+                detail={
+                  latestValid?.metricQuality.conductivity === "SUSPECT"
+                    ? latestValid.qualityFlags[0] ?? "IDE 接触阻抗偏高，电导率待核验"
+                    : undefined
+                }
+              />
+            </div>
+            <div className="mt-0.5 flex items-baseline gap-1">
+              <span className="text-lg font-bold text-ink-primary tabular-nums leading-tight">
+                {formatMetricValue("conductivity", latestValid?.conductivityMs)}
+              </span>
+              <span className="text-[11px] text-ink-secondary">
+                {METRIC_REGISTRY.conductivity.unit}
+              </span>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      {/* Row 2: Primary Chart First (Left 8 cols) + Right 3-State Tabbed Rail (Right 4 cols) */}
+      <section className="grid grid-cols-1 xl:grid-cols-12 gap-4 items-stretch">
+        <div className="xl:col-span-8">
+          <EChartCard
+            title="五维微环境核心实时趋势图"
+            subtitle="支持点击上方 KPI 卡或下方标签切换单/双轴指标 · 缺失或 INVALID 区间显式断开"
+            option={primaryChartOption}
+            height={340}
+            provenance={provenance}
+            qualityBadge={resolveQualityBadge(latestValid?.qualityStatus)}
+            qualityDetail={latestValid?.qualityFlags.join("；")}
+            exportUnits={activeMetrics
+              .map((k) => `${METRIC_REGISTRY[k].shortLabel}(${METRIC_REGISTRY[k].unit})`)
+              .join(", ")}
+            connectGroup={`wound-detail-${wound.id}`}
+            smooth={smoothCurve}
+            onSmoothChange={setSmoothCurve}
+            liveTick={liveTick}
+            isHistoricalSession={isHistoricalSession}
+            careEvents={careEvents}
+            headerExtra={
+              <div className="flex items-center gap-1 bg-subtle p-0.5 rounded-lg border border-hairline">
+                {(["6h", "24h", "72h", "all"] as const).map((w) => (
+                  <button
+                    key={w}
+                    type="button"
+                    onClick={() => setTimeWindow(w)}
+                    className={cn(
+                      "px-2 py-0.5 rounded-md text-[11px] font-medium transition-colors",
+                      timeWindow === w
+                        ? "bg-surface text-brand shadow-sm"
+                        : "text-ink-secondary hover:text-ink-primary",
+                    )}
+                  >
+                    {w === "all" ? "全部会话" : w}
+                  </button>
+                ))}
+              </div>
+            }
+          />
+          <div className="mt-2 flex flex-wrap items-center gap-1.5 px-1">
+            <span className="text-[11px] text-ink-secondary mr-1">叠加指标（最多双 Y 轴）：</span>
+            {METRIC_KEYS.map((k) => {
+              const spec = METRIC_REGISTRY[k];
+              const active = activeMetrics.includes(k);
+              return (
+                <button
+                  key={k}
+                  type="button"
+                  onClick={() => toggleMetric(k)}
+                  className={cn(
+                    "inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-medium border transition-colors",
+                    active
+                      ? "bg-surface text-ink-primary border-brand shadow-sm"
+                      : "bg-subtle/70 text-ink-secondary border-hairline hover:text-ink-primary",
+                  )}
+                >
+                  <span
+                    className="w-2 h-2 rounded-full"
+                    style={{ backgroundColor: spec.color }}
+                  />
+                  <span>{spec.shortLabel}</span>
+                </button>
+              );
+            })}
+          </div>
+        </div>
+
+        {/* Right 4 Columns: Device | Model | AI 3-Tab Rail */}
+        <aside className="xl:col-span-4 rounded-2xl bg-surface border border-hairline shadow-clinical p-4 flex flex-col">
+          <div className="flex items-center justify-between mb-3">
+            <SegmentedTabs<RailTab>
+              layoutGroup="wound-right-rail"
+              size="sm"
+              value={railTab}
+              onChange={setRailTab}
+              items={[
+                { value: "device", label: "设备", icon: <Cpu className="w-3.5 h-3.5" /> },
+                { value: "model", label: "模型", icon: <Layers className="w-3.5 h-3.5" /> },
+                { value: "ai", label: "AI", icon: <Sparkles className="w-3.5 h-3.5" /> },
+              ]}
+            />
+          </div>
+
+          {railTab === "device" ? (
+            <div className="space-y-3 text-xs flex-1">
+              <div className="flex items-center justify-between">
+                <span className="font-semibold text-ink-primary">硬件与耗材状态</span>
+                <DataProvenanceBadge kind={device?.isOnline ? "LIVE_DEVICE" : "DEVICE_OFFLINE"} />
+              </div>
+
+              <div className="rounded-xl bg-subtle/70 border border-hairline p-3 space-y-2">
+                <div className="flex justify-between">
+                  <span className="text-ink-secondary">主控板 UID</span>
+                  <span className="font-mono font-semibold">{device?.deviceUid}</span>
+                </div>
+                <div className="flex justify-between">
+                  <span className="text-ink-secondary">固件 / 通信</span>
+                  <span className="font-mono">
+                    {device?.firmwareVersion} · {device?.commMode}
+                  </span>
+                </div>
+                <div className="flex justify-between items-center">
+                  <span className="text-ink-secondary">MAX17048 电量</span>
+                  <span className="font-semibold tabular-nums inline-flex items-center gap-1">
+                    <BatteryCharging className="w-3.5 h-3.5 text-brand" />
+                    {device?.batteryPct}% ({device?.batteryMv} mV)
+                  </span>
+                </div>
+                <div className="flex justify-between">
+                  <span className="text-ink-secondary">TP4056 充电状态</span>
+                  <span className="font-mono">{device?.chargingState}</span>
+                </div>
+              </div>
+
+              <div className="rounded-xl bg-subtle/70 border border-hairline p-3 space-y-2">
+                <div className="font-semibold text-ink-primary">一次性智能贴片</div>
+                <div className="flex justify-between">
+                  <span className="text-ink-secondary">序列号 / 批次</span>
+                  <span className="font-mono">{patch?.batchNo}</span>
+                </div>
+                <div className="flex justify-between">
+                  <span className="text-ink-secondary">已佩戴 / 参考上限</span>
+                  <span className="font-semibold tabular-nums">
+                    {elapsedHours}h / {patch?.shelfLifeHours ?? 72}h
+                  </span>
+                </div>
+                <div className="w-full h-2 rounded-full bg-surface overflow-hidden border border-hairline">
+                  <div
+                    className="h-full bg-brand rounded-full"
+                    style={{
+                      width: `${Math.min(100, (elapsedHours / (patch?.shelfLifeHours ?? 72)) * 100)}%`,
+                    }}
+                  />
+                </div>
+              </div>
+
+              <div className="rounded-xl bg-subtle/70 border border-hairline p-3 space-y-2">
+                <div className="font-semibold text-ink-primary">
+                  双 TMUX1108 四路电极接触自检
+                </div>
+                <div className="grid grid-cols-2 gap-2">
+                  {(
+                    [
+                      ["葡萄糖 WE_G", device?.muxChannelHealth.glucose],
+                      ["ROS WE_R", device?.muxChannelHealth.ros],
+                      ["pH OPA377", device?.muxChannelHealth.ph],
+                      ["IDE 叉指电极", device?.muxChannelHealth.ide],
+                    ] as const
+                  ).map(([label, st]) => (
+                    <div
+                      key={label}
+                      className="rounded-lg bg-surface border border-hairline px-2.5 py-1.5 flex items-center justify-between"
+                    >
+                      <span className="text-[11px] text-ink-secondary">{label}</span>
+                      <span
+                        className={cn(
+                          "text-[10px] font-semibold",
+                          st === "OK" ? "text-emerald-600" : "text-amber-600",
+                        )}
+                      >
+                        {st === "OK" ? "正常" : "高阻待核验"}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            </div>
+          ) : null}
+
+          {railTab === "model" ? (
+            <div className="space-y-3.5 text-xs flex-1">
+              <div className="flex items-center justify-between gap-2">
+                <span className="font-semibold text-ink-primary">LACS / ZFMs 动力学推演</span>
+                <DataProvenanceBadge
+                  kind="MODEL_INFERENCE"
+                  detail={latestKinetics?.modelVersion ?? MODEL_VERSION}
+                />
+              </div>
+
+              {/* Risk Score */}
+              <div className="rounded-xl bg-subtle/70 border border-hairline p-3.5">
+                <div className="flex items-center justify-between">
+                  <span className="text-ink-secondary">综合感染风险评分</span>
+                  <span className="text-xl font-bold text-ink-primary tabular-nums">
+                    {latestKinetics?.riskScore ?? "--"}
+                    <span className="text-xs font-normal text-ink-secondary"> / 100</span>
+                  </span>
+                </div>
+                <div className="w-full h-2.5 rounded-full bg-surface border border-hairline mt-2 overflow-hidden">
+                  <div
+                    className={cn(
+                      "h-full rounded-full transition-all",
+                      (latestKinetics?.riskScore ?? 0) >= 70
+                        ? "bg-red-500"
+                        : (latestKinetics?.riskScore ?? 0) >= 45
+                          ? "bg-amber-500"
+                          : "bg-emerald-500",
+                    )}
+                    style={{ width: `${latestKinetics?.riskScore ?? 0}%` }}
+                  />
+                </div>
+              </div>
+
+              {/* LACS Release */}
+              <div className="rounded-xl bg-subtle/70 border border-hairline p-3.5 space-y-2">
+                <div className="flex items-center justify-between">
+                  <span className="font-medium text-ink-primary">
+                    4% LACS 24h 实时推演释药率
+                  </span>
+                  <span className="text-base font-bold text-indigo-700 tabular-nums">
+                    {latestKinetics?.lacsReleaseRatePct.toFixed(1) ?? "--"}%
+                  </span>
+                </div>
+                <div className="flex items-center justify-between text-[11px] text-ink-secondary">
+                  <span>会话累计释药估算</span>
+                  <span className="font-semibold text-ink-primary tabular-nums">
+                    {activeSession?.cumulativeLacsReleasePct.toFixed(1) ?? "--"}%
+                  </span>
+                </div>
+                <p className="text-[11px] text-ink-secondary leading-relaxed">
+                  基于 pH/ROS/高糖三因子耦合模型推演（生理基准 25%–28%，强刺激最高 86.3%）。
+                </p>
+              </div>
+
+              {/* ZFMs POD vs SOD Dual-Enzyme Balance */}
+              <div className="rounded-xl bg-subtle/70 border border-hairline p-3.5 space-y-2.5">
+                <div className="font-medium text-ink-primary">ZFMs 双酶活性平衡 (POD vs SOD)</div>
+                <div className="space-y-1.5">
+                  <div className="flex justify-between text-[11px]">
+                    <span className="text-amber-700 font-medium">POD 类过氧化物酶（产 ·OH 抗菌）</span>
+                    <span className="font-semibold tabular-nums">
+                      {latestKinetics?.zfmsPodActivity.toFixed(1) ?? "--"}%
+                    </span>
+                  </div>
+                  <div className="w-full h-2 rounded-full bg-surface overflow-hidden">
+                    <div
+                      className="h-full bg-amber-500 rounded-full"
+                      style={{ width: `${latestKinetics?.zfmsPodActivity ?? 0}%` }}
+                    />
+                  </div>
+                </div>
+                <div className="space-y-1.5">
+                  <div className="flex justify-between text-[11px]">
+                    <span className="text-emerald-700 font-medium">SOD 类超氧化物歧化酶（清除 ROS 促愈）</span>
+                    <span className="font-semibold tabular-nums">
+                      {latestKinetics?.zfmsSodActivity.toFixed(1) ?? "--"}%
+                    </span>
+                  </div>
+                  <div className="w-full h-2 rounded-full bg-surface overflow-hidden">
+                    <div
+                      className="h-full bg-emerald-500 rounded-full"
+                      style={{ width: `${latestKinetics?.zfmsSodActivity ?? 0}%` }}
+                    />
+                  </div>
+                </div>
+              </div>
+            </div>
+          ) : null}
+
+          {railTab === "ai" ? (
+            <div className="space-y-3 text-xs flex-1 flex flex-col justify-between">
+              <div className="space-y-2.5">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-semibold text-ink-primary">最新已校验 AI 摘要</span>
+                  {latestAiReport ? (
+                    <span
+                      className={cn(
+                        "px-2 py-0.5 rounded-full text-[10px] font-semibold border",
+                        VERIFICATION_META[latestAiReport.verification.status].tone === "emerald" &&
+                          "bg-emerald-50 text-emerald-700 border-emerald-200",
+                        VERIFICATION_META[latestAiReport.verification.status].tone === "amber" &&
+                          "bg-amber-50 text-amber-700 border-amber-200",
+                        VERIFICATION_META[latestAiReport.verification.status].tone === "red" &&
+                          "bg-red-50 text-red-700 border-red-200",
+                      )}
+                    >
+                      {VERIFICATION_META[latestAiReport.verification.status].shortLabel}
+                    </span>
+                  ) : null}
+                </div>
+                {latestAiReport ? (
+                  <div className="rounded-xl bg-subtle/60 border border-hairline p-3 max-h-60 overflow-y-auto">
+                    <SafeMarkdown
+                      content={latestAiReport.summaryMd}
+                      citations={latestAiReport.citations}
+                    />
+                  </div>
+                ) : (
+                  <p className="text-ink-secondary">暂无持久化报告。</p>
+                )}
+              </div>
+
+              <Button
+                size="sm"
+                variant="primary"
+                className="w-full"
+                onClick={() => navigate("/clinician/ai")}
+              >
+                <Sparkles className="w-3.5 h-3.5" />
+                <span>进入完整 AI 分析中心</span>
+              </Button>
+            </div>
+          ) : null}
+        </aside>
+      </section>
+
+      {/* Row 3: Bottom 4-Tab On-Demand Detail Area (No Clutter) */}
+      <section className="rounded-2xl bg-surface border border-hairline shadow-clinical p-4 space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <SegmentedTabs<BottomTab>
+            layoutGroup="wound-bottom-tabs"
+            value={bottomTab}
+            onChange={setBottomTab}
+            items={[
+              { value: "history", label: "监测历史", icon: <History className="w-3.5 h-3.5" /> },
+              {
+                value: "measurements",
+                label: "创面测量",
+                icon: <Ruler className="w-3.5 h-3.5" />,
+                badge: measurements.length,
+              },
+              {
+                value: "events",
+                label: "护理事件",
+                icon: <ClipboardPlus className="w-3.5 h-3.5" />,
+                badge: careEvents.length,
+              },
+              {
+                value: "reports",
+                label: "AI 报告",
+                icon: <FileText className="w-3.5 h-3.5" />,
+                badge: aiReports.length,
+              },
+            ]}
+          />
+
+          {bottomTab === "history" ? (
+            <div className="flex items-center gap-2 text-xs">
+              <span className="text-ink-secondary">监测会话：</span>
+              <select
+                value={selectedSessionId}
+                onChange={(e) => setSelectedSessionId(Number(e.target.value))}
+                className="px-2.5 py-1 rounded-lg bg-subtle border border-hairline text-xs"
+              >
+                {woundSessions.map((s) => (
+                  <option key={s.id} value={s.id}>
+                    会话 #{s.id} ({s.status === "ACTIVE" ? "进行中" : "已结束 · 历史"})
+                  </option>
+                ))}
+              </select>
+            </div>
+          ) : null}
+        </div>
+
+        {/* Tab 1: Monitoring History */}
+        {bottomTab === "history" ? (
+          <div className="overflow-x-auto">
+            <table className="w-full text-left border-collapse text-xs">
+              <thead>
+                <tr className="bg-subtle/80 border-b border-hairline text-[11px] text-ink-secondary">
+                  <th className="py-2.5 px-3">时间 / Seq</th>
+                  <th className="py-2.5 px-3">pH (mV OCP)</th>
+                  <th className="py-2.5 px-3">ROS (nA DPV)</th>
+                  <th className="py-2.5 px-3">葡萄糖 (nA)</th>
+                  <th className="py-2.5 px-3">温度 (°C)</th>
+                  <th className="py-2.5 px-3">湿润度 / 电导率 (Ω IDE)</th>
+                  <th className="py-2.5 px-3">来源与质控</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-hairline">
+                {[...allReadings]
+                  .reverse()
+                  .slice(0, 12)
+                  .map((r) => (
+                    <tr
+                      key={r.id}
+                      className={cn(
+                        r.qualityStatus === "INVALID" && "opacity-55 bg-slate-50/70",
+                      )}
+                    >
+                      <td className="py-2 px-3 font-mono tabular-nums">
+                        <div>{formatFullDateTime(r.recordedAt)}</div>
+                        <div className="text-[10px] text-ink-secondary">seq #{r.seqNo}</div>
+                      </td>
+                      <td className="py-2 px-3 tabular-nums">
+                        <span className="font-semibold">
+                          {formatMetricValue("ph", r.phValue)}
+                        </span>
+                        <span className="text-[10px] text-ink-secondary ml-1 font-mono">
+                          ({r.rawPhOcpMv} mV)
+                        </span>
+                      </td>
+                      <td className="py-2 px-3 tabular-nums">
+                        <span className="font-semibold">
+                          {formatMetricValue("ros", r.rosUmol)}
+                        </span>
+                        <span className="text-[10px] text-ink-secondary ml-1 font-mono">
+                          ({r.rawRosDpvNa} nA)
+                        </span>
+                      </td>
+                      <td className="py-2 px-3 tabular-nums">
+                        <span className="font-semibold">
+                          {formatMetricValue("glucose", r.glucoseMmol)}
+                        </span>
+                        <span className="text-[10px] text-ink-secondary ml-1 font-mono">
+                          ({r.rawGlucoseNa} nA)
+                        </span>
+                      </td>
+                      <td className="py-2 px-3 font-semibold tabular-nums">
+                        {formatMetricValue("temp", r.tempC)}
+                      </td>
+                      <td className="py-2 px-3 tabular-nums">
+                        <span>{formatMetricValue("humidity", r.humidityPct)}%</span>
+                        <span className="mx-1 text-ink-secondary">/</span>
+                        <span>{formatMetricValue("conductivity", r.conductivityMs)} mS/cm</span>
+                        <span className="text-[10px] text-ink-secondary ml-1 font-mono">
+                          ({r.rawIdeImpedanceOhm} Ω)
+                        </span>
+                      </td>
+                      <td className="py-2 px-3">
+                        <div className="flex items-center gap-1 flex-wrap">
+                          <DataProvenanceBadge
+                            kind={resolveSourceProvenance(r.dataSource, device, isHistoricalSession)}
+                          />
+                          {resolveQualityBadge(r.qualityStatus) ? (
+                            <DataProvenanceBadge
+                              kind={resolveQualityBadge(r.qualityStatus)!}
+                              detail={r.qualityFlags.join("；")}
+                            />
+                          ) : null}
+                        </div>
+                      </td>
+                    </tr>
+                  ))}
+              </tbody>
+            </table>
+          </div>
+        ) : null}
+
+        {/* Tab 2: Wound Measurements (Swift Medical) */}
+        {bottomTab === "measurements" ? (
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
+            <div className="lg:col-span-7">
+              <EChartCard
+                title="Swift Medical 创面面积与肉芽覆盖率纵向追踪"
+                subtitle="遵循 BMJ 预测模型验证规范：动物/文献研究中的愈合周期缩短比例仅作科研参考，不作为个体患者固定对照线"
+                option={measurementChartOption}
+                height={260}
+                provenance="MANUAL_ENTRY"
+                modelVersion={wound.forecastEligible ? MODEL_VERSION : undefined}
+                exportUnits="面积(cm²), 肉芽(%)"
+              />
+            </div>
+            <div className="lg:col-span-5 space-y-2.5">
+              <div className="flex items-center justify-between">
+                <span className="text-xs font-semibold text-ink-primary">人工测量随访明细</span>
+                <Button size="xs" variant="secondary" onClick={() => setMeasureOpen(true)}>
+                  <Plus className="w-3 h-3" />
+                  <span>补录测量</span>
+                </Button>
+              </div>
+              <div className="space-y-2 max-h-64 overflow-y-auto pr-1">
+                {[...measurements].reverse().map((m) => {
+                  const deltaPct = (
+                    ((m.areaCm2 - wound.initialAreaCm2) / wound.initialAreaCm2) *
+                    100
+                  ).toFixed(1);
+                  return (
+                    <div
+                      key={m.id}
+                      className="rounded-xl bg-subtle/60 border border-hairline p-3 text-xs space-y-1"
+                    >
+                      <div className="flex items-center justify-between">
+                        <span className="font-semibold text-ink-primary tabular-nums">
+                          {formatDateOnly(m.measuredAt)} · 面积 {m.areaCm2.toFixed(1)} cm²
+                          <span
+                            className={cn(
+                              "ml-1.5 text-[11px]",
+                              Number(deltaPct) <= 0 ? "text-emerald-700" : "text-red-600",
+                            )}
+                          >
+                            ({Number(deltaPct) > 0 ? `+${deltaPct}%` : `${deltaPct}%`} vs 基线)
+                          </span>
+                        </span>
+                        <DataProvenanceBadge kind="MANUAL_ENTRY" />
+                      </div>
+                      <div className="text-[11px] text-ink-secondary tabular-nums">
+                        深度 {m.depthMm} mm · 肉芽 {m.granulationPct}% · 渗出 {m.exudateLevel} ·{" "}
+                        {m.recordedByName}
+                      </div>
+                      <p className="text-[11px] text-ink-secondary">{m.notes}</p>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          </div>
+        ) : null}
+
+        {/* Tab 3: Care Events */}
+        {bottomTab === "events" ? (
+          <div className="space-y-2.5">
+            <div className="flex items-center justify-between text-xs">
+              <span className="text-ink-secondary">
+                共 {careEvents.length} 条干预与症状记录（仅记录客观时间先后关联）
+              </span>
+              <Button size="xs" variant="secondary" onClick={() => setEventOpen(true)}>
+                <Plus className="w-3 h-3" />
+                <span>新增护理事件</span>
+              </Button>
+            </div>
+            <div className="space-y-2">
+              {careEvents.map((ev) => (
+                <div
+                  key={ev.id}
+                  className="rounded-xl bg-subtle/60 border border-hairline p-3 flex items-start justify-between gap-4 text-xs"
+                >
+                  <div>
+                    <div className="flex items-center gap-2">
+                      <span className="px-2 py-0.5 rounded-full bg-surface border border-hairline text-[10px] font-semibold text-brand">
+                        {CARE_EVENT_LABELS[ev.eventType]}
+                      </span>
+                      <span className="font-semibold text-ink-primary">{ev.title}</span>
+                    </div>
+                    <p className="text-ink-secondary mt-1">{ev.detail}</p>
+                  </div>
+                  <div className="text-right shrink-0 text-[11px] text-ink-secondary tabular-nums">
+                    <div>{formatFullDateTime(ev.occurredAt)}</div>
+                    <div>{ev.operatorName}</div>
+                  </div>
+                </div>
+              ))}
+            </div>
+          </div>
+        ) : null}
+
+        {/* Tab 4: Persisted AI Reports */}
+        {bottomTab === "reports" ? (
+          <div className="space-y-3">
+            {aiReports.map((rep) => {
+              const expanded = expandedReportId === rep.id;
+              const vMeta = VERIFICATION_META[rep.verification.status];
+              return (
+                <div
+                  key={rep.id}
+                  className="rounded-xl bg-subtle/50 border border-hairline p-3.5 space-y-2.5"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-2 flex-wrap">
+                      <span className="text-xs font-bold text-ink-primary">
+                        AI 临床分析报告 #{rep.id}
+                      </span>
+                      <span className="px-2 py-0.5 rounded-full text-[11px] font-semibold bg-surface border border-hairline text-ink-primary">
+                        {vMeta.label}
+                      </span>
+                      <span className="text-[11px] text-ink-secondary font-mono">
+                        {rep.modelUsed}
+                      </span>
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <span className="text-[11px] text-ink-secondary tabular-nums">
+                        {formatFullDateTime(rep.createdAt)}
+                      </span>
+                      <Button
+                        size="xs"
+                        variant="outline"
+                        onClick={() =>
+                          setExpandedReportId(expanded ? null : rep.id)
+                        }
+                      >
+                        {expanded ? "收起明细" : "展开完整报告与五层校验"}
+                      </Button>
+                    </div>
+                  </div>
+                  {expanded ? (
+                    <div className="pt-2 border-t border-hairline space-y-3">
+                      <SafeMarkdown
+                        content={rep.summaryMd}
+                        citations={rep.citations}
+                      />
+                      <div className="grid grid-cols-1 sm:grid-cols-5 gap-2">
+                        {rep.verification.layers.map((layer) => (
+                          <div
+                            key={layer.layer}
+                            className="rounded-lg bg-surface border border-hairline p-2 text-[11px]"
+                          >
+                            <div className="font-semibold text-ink-primary">
+                              L{layer.layer} · {layer.name}
+                            </div>
+                            <div
+                              className={cn(
+                                "text-[10px] font-semibold mt-0.5",
+                                layer.passed ? "text-emerald-600" : "text-amber-600",
+                              )}
+                            >
+                              {layer.statusLabel}
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  ) : null}
+                </div>
+              );
+            })}
+          </div>
+        ) : null}
+      </section>
+
+      {/* Clinical Action Dialogs */}
+      <AddMeasurementDialog
+        open={measureOpen}
+        onClose={() => setMeasureOpen(false)}
+        woundId={wound.id}
+      />
+      <AddCareEventDialog
+        open={eventOpen}
+        onClose={() => setEventOpen(false)}
+        woundId={wound.id}
+      />
+      <ReplacePatchDialog
+        open={patchOpen}
+        onClose={() => setPatchOpen(false)}
+        woundId={wound.id}
+      />
+    </div>
+  );
+}

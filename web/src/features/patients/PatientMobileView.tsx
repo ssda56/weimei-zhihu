@@ -1,0 +1,664 @@
+import { useMemo, useState, type FormEvent } from "react";
+import { useNavigate } from "react-router-dom";
+import {
+  BatteryCharging,
+  CalendarClock,
+  ClipboardList,
+  HeartPulse,
+  LogOut,
+  MessageCircleHeart,
+  Plus,
+  Send,
+  ShieldCheck,
+  Smartphone,
+  Watch,
+} from "lucide-react";
+import { streamAiAnalysis } from "@/api/service";
+import { CARE_EVENT_LABELS, type AiMessage } from "@/api/types";
+import { PatchLogoMark } from "@/components/brand/BrandMotifs";
+import { DataProvenanceBadge } from "@/components/shared/DataProvenanceBadge";
+import { SafeMarkdown } from "@/components/shared/SafeMarkdown";
+import { Button } from "@/components/ui/Primitives";
+import { formatMetricValue, METRIC_REGISTRY, type MetricKey } from "@/config/metrics";
+import { PatientSosFlow } from "@/features/alerts/PatientSosFlow";
+import {
+  formatDateOnly,
+  formatFullDateTime,
+  getMetricSeverity,
+  hoursSince,
+  resolveSourceProvenance,
+} from "@/lib/formatters";
+import { useAuthStore } from "@/stores/authStore";
+import { useTelemetryStore } from "@/stores/telemetryStore";
+import { useUiStore } from "@/stores/uiStore";
+import { cn } from "@/lib/utils";
+
+type PatientTab = "overview" | "records" | "assistant";
+
+const PATIENT_QUICK_QUESTIONS = [
+  "洗澡时贴片防水吗？",
+  "现在需要去医院换药吗？",
+  "今天我的监测指标在参考区间吗？",
+];
+
+function getPlainMetricDesc(key: MetricKey, val: number | null | undefined): {
+  title: string;
+  desc: string;
+  tone: "normal" | "warning" | "critical";
+} {
+  const sev = getMetricSeverity(key, val);
+  const titleMap: Record<MetricKey, string> = {
+    ph: "酸碱环境",
+    ros: "氧化应激指标",
+    glucose: "局部血糖",
+    temp: "局部温度",
+    humidity: "创面湿润度",
+    conductivity: "渗出液电导率",
+  };
+  if (val === null || val === undefined) {
+    return { title: titleMap[key], desc: "暂无有效读数", tone: "normal" };
+  }
+  if (sev === "critical") {
+    return { title: titleMap[key], desc: "高于关注线 · 建议联系医护", tone: "critical" };
+  }
+  if (sev === "warning") {
+    return { title: titleMap[key], desc: "轻度偏离参考区间", tone: "warning" };
+  }
+  return { title: titleMap[key], desc: "处于参考区间", tone: "normal" };
+}
+
+export function PatientMobileView() {
+  const navigate = useNavigate();
+  const user = useAuthStore((s) => s.user);
+  const logout = useAuthStore((s) => s.logout);
+  const setAlertSheetOpen = useUiStore((s) => s.setAlertSheetOpen);
+
+  const patients = useTelemetryStore((s) => s.patients);
+  const wounds = useTelemetryStore((s) => s.wounds);
+  const devices = useTelemetryStore((s) => s.devices);
+  const patches = useTelemetryStore((s) => s.patches);
+  const sessions = useTelemetryStore((s) => s.sessions);
+  const readingsByWound = useTelemetryStore((s) => s.readingsByWound);
+  const kineticsByWound = useTelemetryStore((s) => s.kineticsByWound);
+  const measurementsByWound = useTelemetryStore((s) => s.measurementsByWound);
+  const careEventsByWound = useTelemetryStore((s) => s.careEventsByWound);
+  const addCareEvent = useTelemetryStore((s) => s.addCareEvent);
+
+  const isDoctorPreview = user?.role === "DOCTOR";
+
+  // PATIENT strictly sees ONLY their linked patient record (id 104 / wound 204)
+  const targetPatientId = user?.linkedPatientId ?? 104;
+  const patient =
+    patients.find((p) => p.id === targetPatientId) ?? patients[3];
+  const wound =
+    wounds.find((w) => w.patientId === patient.id) ?? wounds[3];
+  const session = sessions.find(
+    (s) => s.woundId === wound.id && s.status === "ACTIVE",
+  );
+  const device = devices.find((d) => d.id === session?.deviceId);
+  const patch = patches.find((p) => p.id === session?.patchId);
+
+  const readings = readingsByWound[wound.id] ?? [];
+  const latestValid = useMemo(
+    () => [...readings].reverse().find((r) => r.qualityStatus !== "INVALID"),
+    [readings],
+  );
+  const kinetics = kineticsByWound[wound.id] ?? [];
+  const latestKinetics = kinetics[kinetics.length - 1];
+  const measurements = measurementsByWound[wound.id] ?? [];
+  const latestMeasurement = measurements[measurements.length - 1];
+  const careEvents = careEventsByWound[wound.id] ?? [];
+
+  const [tab, setTab] = useState<PatientTab>("overview");
+
+  // Patient self-report symptom state
+  const [symptomTitle, setSymptomTitle] = useState("");
+  const [symptomDetail, setSymptomDetail] = useState("");
+  const [showSymptomForm, setShowSymptomForm] = useState(false);
+
+  // Patient AI Care Assistant (strictly Layer-5 protected)
+  const [aiInput, setAiInput] = useState("");
+  const [aiBusy, setAiBusy] = useState(false);
+  const [aiMessages, setAiMessages] = useState<AiMessage[]>([
+    {
+      id: "pat-ai-welcome",
+      role: "assistant",
+      createdAt: new Date().toISOString(),
+      content: `您好，${patient.name}！我是微酶智护居家护理助手。我可以帮您解读今日监测数据与日常护理解答；**不替代医生诊断或开具处方**，如遇突发不适请直接点击「一键 SOS」。`,
+    },
+  ]);
+
+  const provenance = resolveSourceProvenance(latestValid?.dataSource, device);
+  const elapsedHours = session ? hoursSince(session.startedAt) : 0;
+  const areaDeltaPct = latestMeasurement
+    ? (
+        ((latestMeasurement.areaCm2 - wound.initialAreaCm2) /
+          wound.initialAreaCm2) *
+        100
+      ).toFixed(1)
+    : null;
+
+  // Coverage ring geometry (strictly TODAY'S VALID MONITORING COVERAGE %, never 100 - risk_score!)
+  const coveragePct = wound.todayValidCoveragePct;
+  const radius = 38;
+  const circumference = 2 * Math.PI * radius;
+  const strokeOffset = circumference * (1 - coveragePct / 100);
+
+  const handleAddSymptom = (e: FormEvent) => {
+    e.preventDefault();
+    if (!symptomTitle.trim()) return;
+    addCareEvent(wound.id, {
+      eventType: "PATIENT_SYMPTOM",
+      title: symptomTitle.trim(),
+      detail: symptomDetail.trim() || "患者居家移动端自报主观感受。",
+      operatorName: patient.name,
+      operatorRole: "PATIENT",
+    });
+    setSymptomTitle("");
+    setSymptomDetail("");
+    setShowSymptomForm(false);
+  };
+
+  const askPatientAi = async (q: string) => {
+    const clean = q.trim();
+    if (!clean || aiBusy) return;
+    const uId = `pu-${Date.now()}`;
+    const aId = `pa-${Date.now() + 1}`;
+    setAiMessages((prev) => [
+      ...prev,
+      { id: uId, role: "user", content: clean, createdAt: new Date().toISOString() },
+      { id: aId, role: "assistant", content: "", createdAt: new Date().toISOString() },
+    ]);
+    setAiInput("");
+    setAiBusy(true);
+    try {
+      await streamAiAnalysis(
+        {
+          question: clean,
+          wound,
+          latestReading: latestValid,
+          latestKinetics,
+          patientSafeMode: true,
+        },
+        {
+          onStage: () => {},
+          onVerification: (verification) => {
+            setAiMessages((prev) =>
+              prev.map((m) => (m.id === aId ? { ...m, verification } : m)),
+            );
+          },
+          onChunk: (acc) => {
+            setAiMessages((prev) =>
+              prev.map((m) => (m.id === aId ? { ...m, content: acc } : m)),
+            );
+          },
+          onCharts: () => {},
+          onCitations: () => {},
+          onDone: () => {},
+        },
+      );
+    } finally {
+      setAiBusy(false);
+    }
+  };
+
+  const phoneBody = (
+    <div className="flex flex-col h-full bg-[#F6FAF8] text-ink-primary overflow-hidden">
+      {/* Mobile Top Header */}
+      <header className="px-4 py-3 bg-surface border-b border-hairline flex items-center justify-between shrink-0">
+        <div className="flex items-center gap-2 min-w-0">
+          <PatchLogoMark className="w-6 h-6 shrink-0" />
+          <div className="min-w-0">
+            <div className="text-xs font-bold text-ink-primary truncate">
+              微酶智护 · 居家守护
+            </div>
+            <div className="text-[10px] text-ink-secondary truncate">
+              {patient.name} · {wound.woundSite}
+            </div>
+          </div>
+        </div>
+        <div className="flex items-center gap-1.5">
+          <DataProvenanceBadge kind={provenance} />
+          {!isDoctorPreview ? (
+            <button
+              type="button"
+              onClick={() => {
+                logout();
+                navigate("/login");
+              }}
+              aria-label="退出登录"
+              className="p-1.5 rounded-lg text-ink-secondary hover:text-red-600 hover:bg-red-50"
+            >
+              <LogOut className="w-3.5 h-3.5" />
+            </button>
+          ) : null}
+        </div>
+      </header>
+
+      {/* Scrollable Mobile Content */}
+      <div className="flex-1 overflow-y-auto p-3.5 space-y-3.5">
+        {tab === "overview" ? (
+          <>
+            {/* Top Monitoring Coverage Ring & Measured Area Progress Card */}
+            <section className="rounded-2xl bg-surface border border-hairline shadow-clinical p-4 space-y-3">
+              <div className="flex items-center gap-4">
+                {/* Ring: TODAY'S VALID MONITORING COVERAGE (%) — NEVER 100 - risk_score */}
+                <div className="relative w-24 h-24 shrink-0 flex items-center justify-center">
+                  <svg className="w-24 h-24 -rotate-90" viewBox="0 0 96 96">
+                    <circle
+                      cx="48"
+                      cy="48"
+                      r={radius}
+                      fill="none"
+                      stroke="#E6F1EC"
+                      strokeWidth="8"
+                    />
+                    <circle
+                      cx="48"
+                      cy="48"
+                      r={radius}
+                      fill="none"
+                      stroke="#059669"
+                      strokeWidth="8"
+                      strokeLinecap="round"
+                      strokeDasharray={circumference}
+                      strokeDashoffset={strokeOffset}
+                    />
+                  </svg>
+                  <div className="absolute inset-0 flex flex-col items-center justify-center text-center">
+                    <span className="text-xl font-bold text-ink-primary tabular-nums leading-none">
+                      {coveragePct}%
+                    </span>
+                    <span className="text-[9px] text-ink-secondary mt-0.5">
+                      今日有效覆盖
+                    </span>
+                  </div>
+                </div>
+
+                <div className="min-w-0 flex-1 space-y-1.5">
+                  <div className="text-xs font-bold text-ink-primary">
+                    今日有效监测覆盖率
+                  </div>
+                  <div className="rounded-xl bg-subtle/70 border border-hairline p-2 space-y-0.5">
+                    <div className="flex items-center justify-between gap-1">
+                      <span className="text-[10px] text-ink-secondary">
+                        面积较基线变化
+                      </span>
+                      <DataProvenanceBadge kind="MANUAL_ENTRY" />
+                    </div>
+                    <div className="text-sm font-bold text-emerald-700 tabular-nums">
+                      {areaDeltaPct !== null
+                        ? `${Number(areaDeltaPct) > 0 ? `+${areaDeltaPct}%` : `${areaDeltaPct}%`}`
+                        : "--"}
+                      <span className="text-[10px] font-normal text-ink-secondary ml-1">
+                        ({latestMeasurement ? formatDateOnly(latestMeasurement.measuredAt) : "暂无"})
+                      </span>
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              {/* Objective Daily Monitoring Summary */}
+              <div className="rounded-xl bg-subtle/60 border border-hairline p-2.5 text-[11px] text-ink-primary leading-relaxed">
+                <span className="font-semibold text-brand">今日监测摘要：</span>
+                {wound.todayObjectiveSummary}
+              </div>
+
+              {/* Gated Healing Time Forecast */}
+              <div className="flex items-center justify-between gap-2 text-[11px] pt-1 border-t border-hairline">
+                <span className="text-ink-secondary">预计恢复参考</span>
+                {wound.forecastEligible && wound.predictedHealingDays ? (
+                  <div className="flex items-center gap-1.5">
+                    <span className="font-semibold text-ink-primary tabular-nums">
+                      约 {wound.predictedHealingRangeDays?.[0]}–
+                      {wound.predictedHealingRangeDays?.[1]} 天
+                    </span>
+                    <DataProvenanceBadge
+                      kind="MODEL_INFERENCE"
+                      detail={wound.modelVersion}
+                    />
+                  </div>
+                ) : (
+                  <span className="text-amber-700 font-medium">
+                    数据不足，暂无法预测
+                  </span>
+                )}
+              </div>
+            </section>
+
+            {/* Plain-Language 5-Dim Microenvironment Status Cards (2x2 + 1) */}
+            <section className="space-y-2">
+              <div className="flex items-center justify-between px-0.5">
+                <h3 className="text-xs font-bold text-ink-primary">今日微环境状态</h3>
+                <DataProvenanceBadge kind={provenance} />
+              </div>
+              <div className="grid grid-cols-2 gap-2">
+                {(
+                  [
+                    { key: "ph" as const, val: latestValid?.phValue },
+                    { key: "ros" as const, val: latestValid?.rosUmol },
+                    { key: "glucose" as const, val: latestValid?.glucoseMmol },
+                    { key: "temp" as const, val: latestValid?.tempC },
+                  ] as const
+                ).map(({ key, val }) => {
+                  const spec = METRIC_REGISTRY[key];
+                  const info = getPlainMetricDesc(key, val);
+                  return (
+                    <div
+                      key={key}
+                      className="rounded-xl bg-surface border border-hairline p-2.5 space-y-1"
+                    >
+                      <div className="flex items-center justify-between">
+                        <span className="text-[11px] text-ink-secondary flex items-center gap-1">
+                          <span
+                            className="w-2 h-2 rounded-full"
+                            style={{ backgroundColor: spec.color }}
+                          />
+                          {info.title}
+                        </span>
+                        <span className="text-xs font-bold tabular-nums text-ink-primary">
+                          {formatMetricValue(key, val)}
+                          <span className="text-[10px] font-normal text-ink-secondary ml-0.5">
+                            {spec.unit === "pH" ? "" : spec.unit}
+                          </span>
+                        </span>
+                      </div>
+                      <div
+                        className={cn(
+                          "text-[10px] font-medium",
+                          info.tone === "critical"
+                            ? "text-red-600"
+                            : info.tone === "warning"
+                              ? "text-amber-700"
+                              : "text-emerald-700",
+                        )}
+                      >
+                        {info.desc}
+                      </div>
+                    </div>
+                  );
+                })}
+                {/* 5th card spanning 2 cols: Humidity & Conductivity with independent units */}
+                <div className="col-span-2 rounded-xl bg-surface border border-hairline p-2.5 flex items-center justify-between gap-2">
+                  <div>
+                    <div className="text-[11px] text-ink-secondary">
+                      创面渗出液湿润度 / 电导率
+                    </div>
+                    <div className="text-[10px] text-emerald-700 font-medium mt-0.5">
+                      湿润平衡处于参考范围，继续保持边缘干燥
+                    </div>
+                  </div>
+                  <div className="text-right tabular-nums text-xs font-bold text-ink-primary shrink-0">
+                    <div>
+                      {formatMetricValue("humidity", latestValid?.humidityPct)}{" "}
+                      <span className="text-[10px] font-normal text-ink-secondary">
+                        {METRIC_REGISTRY.humidity.unit}
+                      </span>
+                    </div>
+                    <div>
+                      {formatMetricValue("conductivity", latestValid?.conductivityMs)}{" "}
+                      <span className="text-[10px] font-normal text-ink-secondary">
+                        {METRIC_REGISTRY.conductivity.unit}
+                      </span>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </section>
+
+            {/* TWO SEPARATE CARDS: Patch Usage (72h ref limit) vs Clinician Dressing Schedule */}
+            <section className="grid grid-cols-2 gap-2.5">
+              <div className="rounded-2xl bg-surface border border-hairline p-3 space-y-1.5">
+                <div className="flex items-center gap-1.5 text-[11px] font-semibold text-ink-primary">
+                  <Watch className="w-3.5 h-3.5 text-brand" />
+                  <span>贴片佩戴时长</span>
+                </div>
+                <div className="text-base font-bold text-ink-primary tabular-nums">
+                  {elapsedHours}h
+                  <span className="text-[10px] font-normal text-ink-secondary">
+                    {" "}
+                    / 参考上限 {patch?.shelfLifeHours ?? 72}h
+                  </span>
+                </div>
+                <div className="text-[10px] text-ink-secondary flex items-center gap-1 tabular-nums">
+                  <BatteryCharging className="w-3 h-3 text-teal-clinical" />
+                  <span>主控电量 {device?.batteryPct ?? "--"}%</span>
+                </div>
+              </div>
+
+              <div className="rounded-2xl bg-surface border border-hairline p-3 space-y-1.5">
+                <div className="flex items-center gap-1.5 text-[11px] font-semibold text-ink-primary">
+                  <CalendarClock className="w-3.5 h-3.5 text-teal-clinical" />
+                  <span>医护换药安排</span>
+                </div>
+                <div className="text-sm font-bold text-brand tabular-nums">
+                  {formatFullDateTime(wound.nextDressingDueAt)}
+                </div>
+                <div className="text-[10px] text-ink-secondary">
+                  临床医嘱复诊（与贴片 72h 上限独立）
+                </div>
+              </div>
+            </section>
+
+            {/* Complete 7-State One-Click SOS Closed Loop */}
+            <PatientSosFlow woundId={wound.id} patient={patient} />
+          </>
+        ) : null}
+
+        {tab === "records" ? (
+          <div className="space-y-3">
+            <div className="flex items-center justify-between">
+              <h3 className="text-xs font-bold text-ink-primary">护理与症状时间轴</h3>
+              <Button
+                size="xs"
+                variant="secondary"
+                onClick={() => setShowSymptomForm((v) => !v)}
+              >
+                <Plus className="w-3 h-3" />
+                <span>自报症状</span>
+              </Button>
+            </div>
+
+            {showSymptomForm ? (
+              <form
+                onSubmit={handleAddSymptom}
+                className="rounded-2xl bg-surface border border-brand/30 p-3 space-y-2 text-xs"
+              >
+                <input
+                  type="text"
+                  required
+                  value={symptomTitle}
+                  onChange={(e) => setSymptomTitle(e.target.value)}
+                  placeholder="简要描述感受（如：今日轻度瘙痒/无渗液）"
+                  className="w-full px-3 py-1.5 rounded-xl bg-subtle border border-hairline"
+                />
+                <textarea
+                  rows={2}
+                  value={symptomDetail}
+                  onChange={(e) => setSymptomDetail(e.target.value)}
+                  placeholder="补充说明（选填）..."
+                  className="w-full px-3 py-1.5 rounded-xl bg-subtle border border-hairline"
+                />
+                <div className="flex justify-end gap-1.5">
+                  <Button
+                    type="button"
+                    size="xs"
+                    variant="outline"
+                    onClick={() => setShowSymptomForm(false)}
+                  >
+                    取消
+                  </Button>
+                  <Button type="submit" size="xs">
+                    提交给主管医护
+                  </Button>
+                </div>
+              </form>
+            ) : null}
+
+            <div className="space-y-2">
+              {careEvents.map((ev) => (
+                <div
+                  key={ev.id}
+                  className="rounded-2xl bg-surface border border-hairline p-3 text-xs space-y-1"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="px-2 py-0.5 rounded-full bg-brand-soft text-brand text-[10px] font-semibold">
+                      {CARE_EVENT_LABELS[ev.eventType]}
+                    </span>
+                    <span className="text-[10px] text-ink-secondary tabular-nums">
+                      {formatFullDateTime(ev.occurredAt)}
+                    </span>
+                  </div>
+                  <div className="font-semibold text-ink-primary">{ev.title}</div>
+                  <p className="text-[11px] text-ink-secondary leading-relaxed">
+                    {ev.detail}
+                  </p>
+                </div>
+              ))}
+            </div>
+          </div>
+        ) : null}
+
+        {tab === "assistant" ? (
+          <div className="flex flex-col h-full space-y-3">
+            <div className="rounded-xl bg-emerald-50 border border-emerald-200 px-3 py-2 text-[11px] text-emerald-900 flex items-center gap-2">
+              <ShieldCheck className="w-4 h-4 text-emerald-600 shrink-0" />
+              <span>已启用患者端第 5 层安全红线：绝不输出处方或确诊诊断</span>
+            </div>
+
+            <div className="space-y-2.5 flex-1">
+              {aiMessages.map((msg) => (
+                <div
+                  key={msg.id}
+                  className={cn(
+                    "flex",
+                    msg.role === "user" ? "justify-end" : "justify-start",
+                  )}
+                >
+                  <div
+                    className={cn(
+                      "max-w-[90%] rounded-2xl px-3.5 py-2.5 text-xs",
+                      msg.role === "user"
+                        ? "bg-brand text-white rounded-tr-sm"
+                        : "bg-surface border border-hairline text-ink-primary rounded-tl-sm shadow-sm",
+                    )}
+                  >
+                    {msg.role === "user" ? (
+                      msg.content
+                    ) : msg.content ? (
+                      <SafeMarkdown content={msg.content} />
+                    ) : (
+                      <span className="text-ink-secondary">正在通过安全红线校验...</span>
+                    )}
+                  </div>
+                </div>
+              ))}
+            </div>
+
+            <div className="flex flex-wrap gap-1.5">
+              {PATIENT_QUICK_QUESTIONS.map((q) => (
+                <button
+                  key={q}
+                  type="button"
+                  disabled={aiBusy}
+                  onClick={() => void askPatientAi(q)}
+                  className="px-2.5 py-1 rounded-full bg-surface border border-hairline text-[11px] text-ink-primary hover:border-brand"
+                >
+                  {q}
+                </button>
+              ))}
+            </div>
+
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                void askPatientAi(aiInput);
+              }}
+              className="flex gap-1.5"
+            >
+              <input
+                type="text"
+                value={aiInput}
+                onChange={(e) => setAiInput(e.target.value)}
+                placeholder="输入居家护理问题..."
+                className="flex-1 px-3 py-2 rounded-xl bg-surface border border-hairline text-xs focus:outline-none focus:border-brand"
+              />
+              <Button size="sm" type="submit" disabled={aiBusy || !aiInput.trim()}>
+                <Send className="w-3.5 h-3.5" />
+              </Button>
+            </form>
+          </div>
+        ) : null}
+      </div>
+
+      {/* Bottom 3-Tab Navigation */}
+      <nav className="h-14 bg-surface border-t border-hairline grid grid-cols-3 shrink-0">
+        {(
+          [
+            { key: "overview" as const, label: "健康概览", icon: HeartPulse },
+            { key: "records" as const, label: "护理记录", icon: ClipboardList },
+            { key: "assistant" as const, label: "AI 助手", icon: MessageCircleHeart },
+          ] as const
+        ).map((item) => {
+          const Icon = item.icon;
+          const active = tab === item.key;
+          return (
+            <button
+              key={item.key}
+              type="button"
+              onClick={() => setTab(item.key)}
+              className={cn(
+                "flex flex-col items-center justify-center gap-0.5 text-[11px] font-medium transition-colors",
+                active ? "text-brand" : "text-ink-secondary",
+              )}
+            >
+              <Icon className="w-4 h-4" />
+              <span>{item.label}</span>
+            </button>
+          );
+        })}
+      </nav>
+    </div>
+  );
+
+  // DOCTOR previews inside centered 390x844 phone bezel; PATIENT gets full-screen responsive shell
+  if (!isDoctorPreview) {
+    return (
+      <div className="min-h-screen bg-[#F6FAF8] flex justify-center">
+        <div className="w-full max-w-md min-h-screen bg-[#F6FAF8] shadow-clinical flex flex-col">
+          {phoneBody}
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <div className="space-y-4">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <h1 className="text-xl font-bold text-ink-primary tracking-tight flex items-center gap-2">
+            <Smartphone className="w-5 h-5 text-brand" />
+            <span>患者移动端双端联动预览 (390×844)</span>
+          </h1>
+          <p className="text-xs text-ink-secondary mt-0.5">
+            OneWound 温暖严谨风格 · 可在下方触发一键 SOS 并点击右上角铃铛在医护分诊队列毫秒级确认回执
+          </p>
+        </div>
+        <Button size="sm" variant="secondary" onClick={() => setAlertSheetOpen(true)}>
+          打开医护分诊抽屉演示联动
+        </Button>
+      </div>
+
+      <div className="flex justify-center py-2">
+        {/* Sleek 390x844 Phone Simulation Frame */}
+        <div className="w-[390px] h-[844px] rounded-[44px] bg-[#0F2922] p-3 shadow-2xl border-4 border-[#1D3E35] relative flex flex-col">
+          {/* Dynamic Island Notch */}
+          <div className="w-28 h-5 bg-[#0F2922] rounded-full mx-auto absolute top-4 left-1/2 -translate-x-1/2 z-20" />
+          <div className="flex-1 rounded-[34px] overflow-hidden bg-[#F6FAF8] pt-4 flex flex-col">
+            {phoneBody}
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
