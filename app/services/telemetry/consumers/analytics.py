@@ -1,11 +1,106 @@
 """Consumer 3: Versioned LACS (4% grafting) tri-responsive & ZFMs POD/SOD analytics engine."""
 
+from collections.abc import Sequence
+from datetime import datetime
+
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.metrics import METRIC_REGISTRY
-from app.models import KineticsAssessment, MonitoringSession, SensorReading, Wound
+from app.models import (
+    KineticsAssessment,
+    MonitoringSession,
+    SensorReading,
+    Wound,
+    WoundMeasurement,
+)
 
 KINETICS_MODEL_VERSION = "lacs-zfms-v1.0"
+DEFAULT_MAX_INTEGRATION_GAP_HOURS = 4.0
+
+
+def integrate_cumulative_lacs_release(
+    points: Sequence[tuple[datetime, int, float]],
+    *,
+    session_started_at: datetime,
+    max_gap_hours: float = DEFAULT_MAX_INTEGRATION_GAP_HOURS,
+) -> float:
+    """Deterministically integrate 24h LACS release rate (% / 24h) over real elapsed time.
+
+    Each entry in `points` is `(assessed_at, row_id, lacs_release_rate_pct)` corresponding to
+    a non-INVALID observation. Accumulation stays in full `float` precision to avoid rounding
+    stall under high-frequency (e.g., 3s) sampling, and clamps strictly to `[0.0, 100.0]`.
+    """
+    if not points:
+        return 0.0
+
+    ordered = sorted(points, key=lambda item: (item[0], item[1]))
+    total = 0.0
+
+    first_ts, _, first_rate = ordered[0]
+    dt0_hours = (first_ts - session_started_at).total_seconds() / 3600.0
+    if 0.0 < dt0_hours <= max_gap_hours:
+        total += first_rate * (dt0_hours / 24.0)
+
+    prev_ts, _, prev_rate = ordered[0]
+    for curr_ts, _, curr_rate in ordered[1:]:
+        dt_hours = (curr_ts - prev_ts).total_seconds() / 3600.0
+        if 0.0 < dt_hours <= max_gap_hours:
+            total += 0.5 * (prev_rate + curr_rate) * (dt_hours / 24.0)
+        prev_ts = curr_ts
+        prev_rate = curr_rate
+
+    return min(100.0, max(0.0, total))
+
+
+async def resolve_wound_current_stage(
+    session: AsyncSession,
+    wound: Wound,
+) -> str:
+    """Resolve authoritative `wound.current_stage` from latest measurement vs ACTIVE kinetics.
+
+    Newer timestamp wins; when `latest_measurement.measured_at >= latest_kinetics.assessed_at`,
+    clinician macroscopic measurement (`stage_label`) takes precedence over model inference.
+    """
+    latest_measurement = await session.scalar(
+        select(WoundMeasurement)
+        .where(WoundMeasurement.wound_id == wound.id)
+        .order_by(WoundMeasurement.measured_at.desc(), WoundMeasurement.id.desc())
+        .limit(1)
+    )
+
+    active_session_id = await session.scalar(
+        select(MonitoringSession.id)
+        .where(
+            MonitoringSession.wound_id == wound.id,
+            MonitoringSession.status == "ACTIVE",
+        )
+        .limit(1)
+    )
+
+    latest_kinetics: KineticsAssessment | None = None
+    if active_session_id is not None:
+        latest_kinetics = await session.scalar(
+            select(KineticsAssessment)
+            .where(KineticsAssessment.session_id == active_session_id)
+            .order_by(KineticsAssessment.assessed_at.desc(), KineticsAssessment.id.desc())
+            .limit(1)
+        )
+
+    if latest_measurement is not None and latest_kinetics is not None:
+        if latest_measurement.measured_at >= latest_kinetics.assessed_at:
+            resolved = latest_measurement.stage_label
+        else:
+            resolved = latest_kinetics.wound_stage
+    elif latest_measurement is not None:
+        resolved = latest_measurement.stage_label
+    elif latest_kinetics is not None:
+        resolved = latest_kinetics.wound_stage
+    else:
+        resolved = wound.current_stage
+
+    wound.current_stage = resolved
+    return resolved
 
 
 def compute_lacs_zfms_kinetics(
@@ -140,15 +235,34 @@ async def run_kinetics_assessment(
         assessed_at=reading.recorded_at,
     )
     session.add(assessment)
+    await session.flush()
 
-    # Integrate cumulative LACS release monotonically (bounded at 100%)
-    increment = round(assessment.lacs_release_rate_pct * 0.025, 2)
-    monitoring_session.cumulative_lacs_release_pct = min(
-        100.0,
-        round(monitoring_session.cumulative_lacs_release_pct + increment, 2),
+    # Recompute cumulative LACS release deterministically from all non-INVALID kinetics points
+    # in this session so in-order and out-of-order arrivals yield identical trapezoidal integrals.
+    rows = (
+        await session.execute(
+            select(
+                KineticsAssessment.assessed_at,
+                KineticsAssessment.id,
+                KineticsAssessment.lacs_release_rate_pct,
+            )
+            .where(
+                KineticsAssessment.session_id == monitoring_session.id,
+                KineticsAssessment.model_version == KINETICS_MODEL_VERSION,
+            )
+            .order_by(KineticsAssessment.assessed_at.asc(), KineticsAssessment.id.asc())
+        )
+    ).all()
+    points: list[tuple[datetime, int, float]] = [
+        (row[0], int(row[1]), float(row[2])) for row in rows
+    ]
+    monitoring_session.cumulative_lacs_release_pct = integrate_cumulative_lacs_release(
+        points,
+        session_started_at=monitoring_session.started_at,
     )
-    if update_wound_stage:
-        wound.current_stage = assessment.wound_stage
+
+    if update_wound_stage and monitoring_session.status == "ACTIVE":
+        await resolve_wound_current_stage(session, wound)
 
     await session.flush()
     return assessment

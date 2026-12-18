@@ -2,7 +2,7 @@
 
 import json
 import math
-from datetime import timedelta
+from datetime import datetime, timedelta
 
 from sqlalchemy import func, select
 
@@ -26,7 +26,10 @@ from app.models import (
 from app.models.base import now_mysql_naive
 from app.services.rag import DocumentMetadata, ingest_document
 from app.services.rag.bm25_index import get_bm25_index
-from app.services.telemetry.consumers.analytics import compute_lacs_zfms_kinetics
+from app.services.telemetry.consumers.analytics import (
+    compute_lacs_zfms_kinetics,
+    integrate_cumulative_lacs_release,
+)
 from app.services.telemetry.parser import encode_hex20_frame, physical_to_raw_signals
 
 logger = get_logger(__name__)
@@ -372,7 +375,7 @@ async def seed_demo_data_if_empty(
 
         first_critical_reading_id: int | None = None
         for idx, (ms, wound, prof) in enumerate(zip(mon_sessions, wounds, profiles, strict=True)):
-            cum_release = 0.0
+            session_kinetics_points: list[tuple[datetime, int, float]] = []
             for step in range(24):
                 ts = now - timedelta(hours=(23 - step) * 2)
                 seq_no = step + 1
@@ -480,11 +483,15 @@ async def seed_demo_data_if_empty(
                         assessed_at=ts,
                     )
                     session.add(assessment)
-                    cum_release = min(
-                        100.0, round(cum_release + float(kin["lacs_release_rate_pct"]) * 0.025, 2)
+                    await session.flush()
+                    session_kinetics_points.append(
+                        (assessment.assessed_at, assessment.id, assessment.lacs_release_rate_pct)
                     )
 
-            ms.cumulative_lacs_release_pct = cum_release
+            ms.cumulative_lacs_release_pct = integrate_cumulative_lacs_release(
+                session_kinetics_points,
+                session_started_at=ms.started_at,
+            )
             wound.current_stage = (
                 "INFECTION" if idx == 0 else ("INFLAMMATION" if idx == 1 else "PROLIFERATION")
             )

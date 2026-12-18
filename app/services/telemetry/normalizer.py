@@ -229,11 +229,14 @@ class TelemetryNormalizer:
         frame: ParsedFrame,
         envelope: RawTelemetryEnvelope,
         device_id: int | None = None,
+        allow_kalman_update: bool = True,
     ) -> tuple[NormalizedReading, dict[str, ScalarKalmanState]]:
         """Normalize a frame and return `(NormalizedReading, kalman_candidates)` without mutation.
 
-        When `overall_quality == QualityStatus.INVALID`, `kalman_candidates` is guaranteed empty
-        and all 6 biomarkers retain their calibrated raw values.
+        When `overall_quality == QualityStatus.INVALID` or `allow_kalman_update=False`
+        (e.g., historical/out-of-order backfill), `kalman_candidates` is guaranteed empty,
+        the online Kalman state is neither read nor modified, and all 6 biomarkers retain
+        their calibrated raw values while preserving full 6-metric quality evaluation.
         """
         _ = device_id  # Retained as optional parameter for caller compatibility; keyed by session.
         calibrated = calibrate_frame(frame)
@@ -241,7 +244,7 @@ class TelemetryNormalizer:
 
         filtered: dict[str, float] = {}
         candidates: dict[str, ScalarKalmanState] = {}
-        if overall_quality == QualityStatus.INVALID:
+        if overall_quality == QualityStatus.INVALID or not allow_kalman_update:
             for key, spec in METRIC_REGISTRY.items():
                 filtered[key] = round(calibrated[key], spec.precision)
         else:

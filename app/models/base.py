@@ -16,5 +16,14 @@ def now_mysql_naive() -> datetime:
     return datetime.now(tz=MYSQL_TZ).replace(tzinfo=None)
 
 
+def to_mysql_naive(value: datetime | None) -> datetime | None:
+    """Normalize timezone-aware datetimes to naive UTC+08:00; leave naive datetimes unchanged."""
+    if value is None:
+        return None
+    if value.tzinfo is not None:
+        return value.astimezone(MYSQL_TZ).replace(tzinfo=None)
+    return value
+
+
 class Base(DeclarativeBase):
     """Shared SQLAlchemy ORM base for `weimei_db`."""

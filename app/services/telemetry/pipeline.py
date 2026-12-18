@@ -6,9 +6,10 @@ import json
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
+from datetime import datetime
 
 from fastapi import HTTPException, status
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -222,6 +223,8 @@ class TelemetryPipeline:
         broadcast_payload: _BroadcastPayload | None = None
         committed_cum_release = 0.0
         committed_wound_stage = ""
+        is_out_of_order = False
+        latest_session_recorded_at: datetime | None = None
 
         async with self._acquire_session_lock(target_session_id):
             # End any read-only snapshot from pre-lock validation so we observe the
@@ -255,14 +258,29 @@ class TelemetryPipeline:
                     detail="Target device, monitoring session, or wound no longer exists",
                 )
 
-            is_live_session = (not is_historical_backfill) and (
-                monitoring_session.status == "ACTIVE"
+            effective_recorded_at = (
+                frame.captured_at or envelope.captured_at or envelope.received_at
+            )
+            latest_session_recorded_at = await session.scalar(
+                select(func.max(SensorReading.recorded_at)).where(
+                    SensorReading.session_id == target_session_id
+                )
+            )
+            is_out_of_order = (
+                latest_session_recorded_at is not None
+                and effective_recorded_at < latest_session_recorded_at
+            )
+            is_live_latest = (
+                (not is_historical_backfill)
+                and (monitoring_session.status == "ACTIVE")
+                and (not is_out_of_order)
             )
             normalized, kalman_candidates = self.normalizer.normalize_with_candidate(
                 device_id=device.id,
                 session_id=target_session_id,
                 frame=frame,
                 envelope=envelope,
+                allow_kalman_update=is_live_latest,
             )
 
             try:
@@ -271,18 +289,18 @@ class TelemetryPipeline:
                     normalized,
                     device,
                     frame,
-                    update_device_state=is_live_session,
+                    update_device_state=is_live_latest,
                 )
                 kinetics = await run_kinetics_assessment(
                     session,
                     reading,
                     monitoring_session,
                     wound,
-                    update_wound_stage=is_live_session,
+                    update_wound_stage=(monitoring_session.status == "ACTIVE"),
                 )
                 alerts = (
                     await evaluate_alerts(session, reading, monitoring_session)
-                    if is_live_session
+                    if is_live_latest
                     else []
                 )
                 await session.commit()
@@ -309,9 +327,7 @@ class TelemetryPipeline:
 
             # Publish Kalman candidates strictly after DB commit succeeds.
             if kalman_candidates:
-                self.normalizer.kalman_bank.commit_candidate(
-                    target_session_id, kalman_candidates
-                )
+                self.normalizer.kalman_bank.commit_candidate(target_session_id, kalman_candidates)
 
             await session.refresh(reading)
             if kinetics is not None:
@@ -320,7 +336,7 @@ class TelemetryPipeline:
             committed_cum_release = monitoring_session.cumulative_lacs_release_pct
             committed_wound_stage = wound.current_stage
             reading_resp = reading_to_response(reading, kinetics)
-            if is_live_session:
+            if is_live_latest:
                 broadcast_payload = _BroadcastPayload(
                     patient_id=wound.patient_id,
                     wound_id=wound.id,
@@ -346,6 +362,19 @@ class TelemetryPipeline:
                     reading_id=reading.id,
                     error=str(exc),
                 )
+        elif is_out_of_order and not is_historical_backfill:
+            logger.info(
+                "telemetry_out_of_order_backfill_persisted",
+                session_id=reading.session_id,
+                seq_no=reading.seq_no,
+                reading_id=reading.id,
+                recorded_at=reading.recorded_at.isoformat(),
+                latest_session_recorded_at=(
+                    latest_session_recorded_at.isoformat()
+                    if latest_session_recorded_at is not None
+                    else None
+                ),
+            )
         else:
             logger.info(
                 "telemetry_historical_backfill_persisted",
