@@ -51,9 +51,6 @@ export function VerificationBanner({
           <div className="min-w-0">
             <div className="text-xs font-bold flex items-center gap-2 flex-wrap">
               <span>{meta.label}</span>
-              <span className="font-mono text-[10px] opacity-75 uppercase">
-                ({verification.status})
-              </span>
               {verification.repairRetryCount > 0 ? (
                 <span className="px-1.5 py-0.2 rounded bg-white/70 text-[10px] font-medium">
                   已静默重试 {verification.repairRetryCount} 次
@@ -66,7 +63,7 @@ export function VerificationBanner({
           </div>
         </div>
         <span className="inline-flex items-center gap-1 text-[11px] font-medium shrink-0">
-          <span>五层审计</span>
+          <span>检查明细</span>
           {expanded ? (
             <ChevronUp className="w-3.5 h-3.5" />
           ) : (

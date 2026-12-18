@@ -152,7 +152,7 @@ export function ClinicianLayout() {
                   微酶智护
                 </div>
                 <div className="text-[10px] text-ink-secondary truncate">
-                  Medora Clinical OS
+                  智能创面监测平台
                 </div>
               </div>
             ) : null}
@@ -367,7 +367,7 @@ export function ClinicianLayout() {
         open={alertSheetOpen}
         onClose={() => setAlertSheetOpen(false)}
         title="临床高危告警与患者 SOS 处置中心"
-        description="确认患者 SOS 后将通过 WebSocket 毫秒级同步至患者移动端"
+        description="确认患者紧急求助后将实时同步至患者移动端"
       >
         <LiveTriageQueue onNavigate={() => setAlertSheetOpen(false)} />
       </Sheet>

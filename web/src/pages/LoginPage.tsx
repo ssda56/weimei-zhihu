@@ -122,7 +122,7 @@ export function LoginPage() {
           >
             <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-surface/90 border border-hairline text-xs font-medium text-brand shadow-sm">
               <ShieldCheck className="w-3.5 h-3.5" />
-              生理微环境响应给药 × 五维可视化监测 × Verify-Before-Emit AI
+              生理微环境响应给药 × 五维可视化监测 × 可验证临床 AI
             </span>
             <h1 className="text-2xl sm:text-4xl font-bold tracking-tight text-ink-primary leading-tight">
               让慢性难愈合创面的每一次
@@ -179,8 +179,8 @@ export function LoginPage() {
         </div>
 
         <div className="relative z-10 text-xs text-ink-secondary flex flex-wrap items-center justify-between gap-2">
-          <span>Argon2id + JWT · DOCTOR / PATIENT 严格 RBAC 隔离</span>
-          <span className="font-mono text-[11px]">Demo Mode · USE_MOCK_DATA = true</span>
+          <span>医护 / 患者双端权限隔离 · 临床数据加密传输</span>
+          <span className="text-[11px]">智愈生物科技 · 智能创面监测平台</span>
         </div>
       </section>
 
@@ -286,8 +286,8 @@ export function LoginPage() {
           {/* One-click Demo Account Login */}
           <div className="pt-4 border-t border-hairline space-y-2.5">
             <div className="text-xs font-medium text-ink-secondary flex items-center justify-between">
-              <span>答辩演示快捷入口（一键填充并登录）</span>
-              <span className="font-mono text-[10px]">RBAC Demo</span>
+              <span>答辩体验快捷入口（一键登录）</span>
+              <span className="text-[10px]">双端角色体验</span>
             </div>
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
               <button
@@ -301,7 +301,7 @@ export function LoginPage() {
                   <span>医护演示账号</span>
                 </div>
                 <div className="text-[11px] text-ink-secondary mt-1">
-                  DOCTOR · 全 4 大板块 + 大屏
+                  医护工作台 · 数字孪生 · 路演大屏
                 </div>
               </button>
 
@@ -316,7 +316,7 @@ export function LoginPage() {
                   <span>患者演示账号</span>
                 </div>
                 <div className="text-[11px] text-ink-secondary mt-1">
-                  PATIENT · 仅本人 `/patient/*`
+                  居家监测 · 护理记录 · 一键求助
                 </div>
               </button>
             </div>

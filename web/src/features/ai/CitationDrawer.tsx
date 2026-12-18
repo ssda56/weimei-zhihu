@@ -76,7 +76,7 @@ export function CitationDrawer({
 
           <div className="space-y-1.5">
             <div className="font-semibold text-ink-primary">
-              第 3 层证据一致性校验支持断言 (`supported_assertions`)
+              文献核心支持结论
             </div>
             <div className="space-y-1.5">
               {citation.supportedAssertions.map((a, idx) => (

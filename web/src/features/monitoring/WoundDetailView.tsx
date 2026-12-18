@@ -614,7 +614,7 @@ export function WoundDetailView() {
         <div className="xl:col-span-8">
           <EChartCard
             title="五维微环境核心实时趋势图"
-            subtitle="支持点击上方 KPI 卡或下方标签切换单/双轴指标 · 缺失或 INVALID 区间显式断开"
+            subtitle="支持点击上方 KPI 卡或下方标签切换单/双轴指标 · 缺失或无效数据区间显式断开"
             option={primaryChartOption}
             height={340}
             provenance={provenance}
@@ -1054,7 +1054,7 @@ export function WoundDetailView() {
           <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
             <div className="lg:col-span-7">
               <EChartCard
-                title="Swift Medical 创面面积与肉芽覆盖率纵向追踪"
+                title="创面面积与肉芽覆盖率纵向追踪"
                 subtitle="遵循 BMJ 预测模型验证规范：动物/文献研究中的愈合周期缩短比例仅作科研参考，不作为个体患者固定对照线"
                 option={measurementChartOption}
                 height={260}

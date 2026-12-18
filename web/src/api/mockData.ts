@@ -1458,7 +1458,7 @@ export function buildAiDemoPayload(
 
 1. **实测数值（已核正）**：当前最新有效 **ROS ${ros} μmol/L**、**pH ${ph}**、**局部葡萄糖 ${glu} mmol/L**、**温度 ${temp} °C**。
 2. **干预后时间关联**：更换微酶智护贴片后，4% LACS 水凝胶在偏碱/高 ROS 条件下维持 **${lacs}%** 响应释药率 [2]，ZFMs 纳米酶在感染炎症窗口发挥双酶调节作用 [3]。
-3. **自动修正说明**：模型初稿中曾将 ROS 单位误写为 \`mmol/L\` 且包含一条未检索到的 \`[4]\` 角标，Verify-Before-Emit 校验器已在推送前端前完成安全修正与越界角标剔除。`,
+3. **自动修正说明**：模型初稿中曾将 ROS 单位误写为 \`mmol/L\` 且包含一条未检索到的 \`[4]\` 角标，内容一致性校验器已在输出前完成安全修正与越界角标剔除。`,
       verification: {
         status: "corrected",
         headline: "部分内容已修正",
@@ -1515,7 +1515,7 @@ export function buildAiDemoPayload(
 根据第 4 层数据充分性门禁核查，当前创面数据尚未满足个体化愈合周期拟合与感染拐点推断的最低统计要求，系统拒绝强行编造预测天数：
 
 - **缺失或不足的数据项**：
-  1. 创面宏观测量随访次数不足（需至少 **2 次间隔 ≥ 24h** 的标准化 \`t_wound_measurement\` 人工测量记录）；
+  1. 创面宏观测量随访次数不足（需至少 **2 次间隔 ≥ 24h** 的标准化人工创面测量记录）；
   2. 近 24h 连续 \`VALID\` 遥测覆盖率偏低（存在离线断流区间）。
 - **可执行下一步**：请先检查 ESP32-S3 蓝牙/Wi-Fi 连接恢复遥测，并在创面详情页点击「录入创面测量」补齐随访基线。`,
       verification: {
@@ -1595,7 +1595,7 @@ export function generateInitialAiReports(
         verification: payload.verification,
         citations: payload.citations,
         charts: payload.charts,
-        modelUsed: "DeepSeek-V3 + Verify-Before-Emit v1.0",
+        modelUsed: "微酶智护临床推理引擎 v1.0",
         createdAt: hoursAgoIso(1.5),
       },
     ];

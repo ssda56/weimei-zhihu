@@ -44,7 +44,7 @@ const LAYER_SPECS: Record<PatchLayerId, LayerSpec> = {
     material: "医用级对二甲苯气相沉积薄膜 (IP67)",
     principle: "致密针孔自由阻隔外界细菌与液态水侵入，同时保持水蒸气透过率满足创面透湿呼吸需求。",
     verifiedParam: "IP67 防护 · 厚度 ~5 μm · 生物相容性通过 ISO 10993 细胞毒性评估",
-    sourceNote: "项目硬件封装规范 (Schematic1 V1.0)",
+    sourceNote: "项目硬件封装规范 (V1.0)",
   },
   2: {
     id: 2,
@@ -53,7 +53,7 @@ const LAYER_SPECS: Record<PatchLayerId, LayerSpec> = {
     material: "沉金柔性/半刚性 FR4 基板 (ENIG)",
     principle: "ESP32-S3 通过 SPI 驱动 AD5940，经双 TMUX1108 轮询葡萄糖/ROS/IDE 电极，OPA377 提供 pH 高阻单位增益缓冲，MAX17048 + TP4056 精准管电。",
     verifiedParam: "20B 0xAA55 + CRC16-MODBUS 透传帧 · 独立双 LDO (ME6211 / LP5907)",
-    sourceNote: "嘉立创 EDA Schematic1 V1.0 真实原理图",
+    sourceNote: "微酶智护 V1.0 硬件电路设计",
   },
   3: {
     id: 3,
@@ -138,7 +138,7 @@ const GUIDED_STEPS: Array<{
     explodePct: 64,
     focusLayer: 5,
     overlays: { labels: true, signalPath: true, chipDesignators: false, rawSignals: false },
-    narration: "聚焦 L5 ZFMs 催化界面与 AI 闭环：Verify-Before-Emit 三路并行管线结合趋势、愈合测量与独立 RAG，经五层一致性校验后输出可溯源临床决策建议。",
+    narration: "聚焦 L5 ZFMs 催化界面与 AI 闭环：三路并行分析结合微环境趋势、创面随访测量与医学文献检索，经五项内容一致性检查后输出可溯源辅助建议。",
   },
 ];
 
@@ -220,7 +220,7 @@ export function DigitalTwinPage() {
             智能贴片数字孪生与硬件仿真
           </h1>
           <p className="text-xs text-ink-secondary mt-0.5">
-            Wyrelane + Oura 风格 · 科研插图级 5 层材质 2.5D SVG · 支持键盘 `← / →` 6 步答辩讲解
+            五层纳米酶智能贴片结构拆解 · 支持连续展开与键盘 ← / → 分步讲解
           </p>
         </div>
 

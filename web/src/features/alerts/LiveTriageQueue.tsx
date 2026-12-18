@@ -138,7 +138,7 @@ export function LiveTriageQueue({ compact = false, onNavigate }: LiveTriageQueue
                       onClick={() => handleAck(alert)}
                       className="flex-1"
                     >
-                      确认 (ACKNOWLEDGED)
+                      确认接警
                     </Button>
                   ) : null}
                   <Button
@@ -147,7 +147,7 @@ export function LiveTriageQueue({ compact = false, onNavigate }: LiveTriageQueue
                     onClick={() => resolveAlert(alert.id)}
                     className="flex-1"
                   >
-                    解除 (RESOLVED)
+                    解除告警
                   </Button>
                 </div>
               </div>

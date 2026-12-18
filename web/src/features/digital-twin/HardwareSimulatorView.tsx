@@ -205,7 +205,7 @@ export function HardwareSimulatorView() {
                   setFaultSuspect(v);
                   if (v) setFaultCrcFail(false);
                 }}
-                label="模拟电极接触不良 (SUSPECT)"
+                label="模拟电极接触不良（待核验）"
               />
               <Switch
                 checked={faultCrcFail}
@@ -213,7 +213,7 @@ export function HardwareSimulatorView() {
                   setFaultCrcFail(v);
                   if (v) setFaultSuspect(false);
                 }}
-                label="模拟 CRC-16 校验失败 (HTTP 422)"
+                label="模拟 CRC-16 帧校验失败拦截"
               />
             </div>
           </div>

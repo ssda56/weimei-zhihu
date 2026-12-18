@@ -636,22 +636,22 @@ export function ShowcaseScreen() {
         {/* RIGHT 25% (3 cols): Verify-Before-Emit AI Pipeline (Dynamic 6-State, NEVER hardcoded PASSED) */}
         <section className="col-span-3 rounded-2xl bg-surface border border-hairline p-3 flex flex-col justify-between gap-2 min-h-0 shadow-clinical">
           <div className="flex items-center justify-between gap-1">
-            <h2 className="text-xs font-bold">Verify-Before-Emit AI 流程</h2>
+            <h2 className="text-xs font-bold">AI 智能分析流程</h2>
             <select
               value={demoStatusMode}
               onChange={(e) =>
                 setDemoStatusMode(e.target.value as VerificationStatus | "auto")
               }
-              aria-label="选择校验演示状态"
+              aria-label="选择核验状态场景"
               className="px-1.5 py-0.5 rounded-lg bg-subtle border border-hairline text-[10px]"
             >
-              <option value="auto">真实自动</option>
-              <option value="passed">PASSED</option>
-              <option value="partial">PARTIAL</option>
-              <option value="corrected">CORRECTED</option>
-              <option value="failed">FAILED</option>
-              <option value="insufficient_evidence">INSUFFICIENT</option>
-              <option value="unverified">UNVERIFIED</option>
+              <option value="auto">自动判定</option>
+              <option value="passed">校验通过</option>
+              <option value="partial">部分证据有限</option>
+              <option value="corrected">已自动修正</option>
+              <option value="failed">受限摘要</option>
+              <option value="insufficient_evidence">数据不足</option>
+              <option value="unverified">服务暂不可用</option>
             </select>
           </div>
 

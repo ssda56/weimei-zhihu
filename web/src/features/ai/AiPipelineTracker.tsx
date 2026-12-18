@@ -57,7 +57,7 @@ export function AiPipelineTracker({
       >
         <div className="flex items-center gap-2.5 min-w-0 flex-wrap">
           {isRunning ? (
-            <PatchLayerLoader className="w-6 h-6" label="Verify-Before-Emit 正在执行服务端校验..." />
+            <PatchLayerLoader className="w-6 h-6" label="正在执行五项内容一致性检查..." />
           ) : vMeta ? (
             <>
               {vMeta.tone === "emerald" ? (
@@ -76,7 +76,7 @@ export function AiPipelineTracker({
             </>
           ) : (
             <span className="text-xs font-semibold text-ink-primary">
-              Verify-Before-Emit 临床决策管线
+              AI 临床分析与一致性核验流程
             </span>
           )}
         </div>

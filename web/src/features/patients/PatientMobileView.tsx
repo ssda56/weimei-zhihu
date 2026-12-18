@@ -641,7 +641,7 @@ export function PatientMobileView() {
             <span>患者移动端双端联动预览 (390×844)</span>
           </h1>
           <p className="text-xs text-ink-secondary mt-0.5">
-            OneWound 温暖严谨风格 · 可在下方触发一键 SOS 并点击右上角铃铛在医护分诊队列毫秒级确认回执
+            患者居家端模拟视图 · 触发一键求助后可在右上角医护分诊队列实时确认回执
           </p>
         </div>
         <Button size="sm" variant="secondary" onClick={() => setAlertSheetOpen(true)}>

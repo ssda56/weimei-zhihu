@@ -44,8 +44,8 @@ export function AddMeasurementDialog({
     <Dialog
       open={open}
       onClose={onClose}
-      title="录入创面宏观测量随访 (t_wound_measurement)"
-      description="所有人工测量记录将自动标注 [人工测量] 并进入 Swift Medical 纵向面积追踪曲线"
+      title="录入创面测量随访"
+      description="所有人工测量记录将自动标注「人工测量」并同步至纵向面积追踪曲线"
     >
       <form onSubmit={handleSubmit} className="space-y-3.5 text-xs">
         <div className="grid grid-cols-3 gap-3">
@@ -176,7 +176,7 @@ export function AddCareEventDialog({
     <Dialog
       open={open}
       onClose={onClose}
-      title="记录临床护理与干预事件 (t_care_event)"
+      title="记录临床护理与干预事件"
       description="写入后将自动叠加至主趋势图下方的独立时间轴轨道，便于观察干预前后时间关联"
     >
       <form onSubmit={handleSubmit} className="space-y-3.5 text-xs">

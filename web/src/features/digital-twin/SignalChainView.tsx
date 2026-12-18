@@ -153,7 +153,7 @@ export function SignalChainView({
     {
       step: "05",
       title: "单设备 Kalman + 质控",
-      detail: "按 device_id 隔离滤波，拦截 INVALID 点",
+      detail: "按设备独立滤波，自动拦截无效异常点",
       value: latest
         ? `pH ${formatMetricValue("ph", latest.phValue)} · ROS ${formatMetricValue("ros", latest.rosUmol)}`
         : "--",
@@ -168,7 +168,7 @@ export function SignalChainView({
           <div className="flex items-center gap-2">
             <Radio className="w-4 h-4 text-brand" />
             <h3 className="text-sm font-semibold text-ink-primary">
-              Wyrelane 精密硬件信号全链路拓扑 (`Schematic1 V1.0`)
+              硬件电化学信号全链路拓扑 (V1.0)
             </h3>
           </div>
           <div className="flex items-center gap-1.5">

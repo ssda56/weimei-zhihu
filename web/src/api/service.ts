@@ -174,7 +174,7 @@ export async function streamAiAnalysis(
     { key: "aggregate", label: "证据汇总", sublabel: "生成不可篡改 GroundTruth JSON", status: "pending" },
     { key: "draft", label: "结构化草稿", sublabel: "服务端缓冲，绝不裸推未校验正文", status: "pending" },
     { key: "verify", label: "五层一致性校验", sublabel: "数值·引用·证据·充分性·红线", status: "pending" },
-    { key: "emit", label: "裁决并输出", sublabel: "Verify-Before-Emit 门禁放行", status: "pending" },
+    { key: "emit", label: "裁决并输出", sublabel: "内容一致性门禁放行", status: "pending" },
   ];
 
   const sleep = (ms: number) =>
