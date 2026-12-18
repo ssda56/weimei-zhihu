@@ -1,3 +1,4 @@
+import { ClinicalDataStatus } from "@/components/shared/ClinicalDataStatus";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { NavLink, Outlet, useLocation, useNavigate } from "react-router-dom";
 import { motion } from "framer-motion";
@@ -31,6 +32,7 @@ export function ClinicianLayout() {
   const user = useAuthStore((s) => s.user);
   const logout = useAuthStore((s) => s.logout);
 
+  const hydrated = useTelemetryStore((s) => s.hydrated);
   const patients = useTelemetryStore((s) => s.patients);
   const wounds = useTelemetryStore((s) => s.wounds);
   const alerts = useTelemetryStore((s) => s.alerts);
@@ -94,6 +96,8 @@ export function ClinicianLayout() {
         );
       });
   }, [wounds, patients, searchQuery]);
+
+  if (!hydrated || !patients.length || !wounds.length) return <ClinicalDataStatus />;
 
   const navItems = [
     {

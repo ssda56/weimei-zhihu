@@ -1,3 +1,4 @@
+import { ClinicalDataStatus } from "@/components/shared/ClinicalDataStatus";
 import { useEffect, useMemo, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import type { EChartsOption } from "echarts";
@@ -17,6 +18,7 @@ import {
   ShieldAlert,
   Sun,
 } from "lucide-react";
+import { USE_MOCK_DATA } from "@/api/service";
 import { MODEL_VERSION } from "@/api/mockData";
 import { useWoundAiStream } from "@/features/ai/useWoundAiStream";
 import {
@@ -84,8 +86,8 @@ export function ShowcaseScreen() {
   const selectedWoundId = useUiStore((s) => s.selectedWoundId);
   const wound = useTelemetryStore((s) => s.wounds.find((w) => w.id === selectedWoundId));
   const [activeTab, setActiveTab] = useState<StageTab>(1);
-  if (!hydrated) return <p>正在获取创面资料…</p>;
-  if (!wound) return <p>请先选择患者和创面。</p>;
+  const hasPatient = useTelemetryStore((s) => s.patients.some((p) => p.id === wound?.patientId));
+  if (!hydrated || !wound || !hasPatient) return <ClinicalDataStatus />;
   return (
     <WoundShowcase
       key={`${wound.patientId}:${wound.id}`}
@@ -153,7 +155,7 @@ function WoundShowcase({
   }, []);
 
   useEffect(() => {
-    if (!autoStreamEnabled) return;
+    if (!USE_MOCK_DATA || !autoStreamEnabled) return;
     const tId = window.setInterval(() => {
       tickLiveTelemetry();
     }, 3000);

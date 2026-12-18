@@ -47,18 +47,19 @@ export default function App() {
   const user = useAuthStore((s) => s.user);
   const token = useAuthStore((s) => s.token);
   const hydrateFromBackend = useTelemetryStore((s) => s.hydrateFromBackend);
+  const hydrated = useTelemetryStore((s) => s.hydrated);
   const connectWebSocket = useTelemetryStore((s) => s.connectWebSocket);
   const disconnectWebSocket = useTelemetryStore((s) => s.disconnectWebSocket);
 
   useEffect(() => {
-    if (token && user) {
-      void hydrateFromBackend(token, user.role);
-      connectWebSocket(token);
-      return () => disconnectWebSocket();
-    }
-    disconnectWebSocket();
-    return undefined;
-  }, [token, user, hydrateFromBackend, connectWebSocket, disconnectWebSocket]);
+    if (token && user) void hydrateFromBackend(token, user.role);
+  }, [token, user, hydrateFromBackend]);
+
+  useEffect(() => {
+    if (!token || !hydrated) return;
+    connectWebSocket(token);
+    return disconnectWebSocket;
+  }, [token, hydrated, connectWebSocket, disconnectWebSocket]);
 
   return (
     <BrowserRouter>

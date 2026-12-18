@@ -15,6 +15,7 @@ import {
   Sparkles,
 } from "lucide-react";
 import {
+  type WoundRecord,
   CARE_EVENT_LABELS,
   EXUDATE_LEVEL_LABELS,
   VERIFICATION_META,
@@ -77,11 +78,15 @@ const METRIC_FIELD_GETTER: Record<
 };
 
 export function WoundDetailView() {
-  const { woundId: woundIdParam } = useParams();
-  const navigate = useNavigate();
+  const { woundId } = useParams();
+  const wound = useTelemetryStore((s) => s.wounds.find((w) => w.id === Number(woundId)));
+  if (!wound) return <p>未找到该创面，请重新选择患者。</p>;
+  return <WoundDetail key={wound.id} wound={wound} />;
+}
 
+function WoundDetail({ wound }: { wound: WoundRecord }) {
+  const navigate = useNavigate();
   const patients = useTelemetryStore((s) => s.patients);
-  const wounds = useTelemetryStore((s) => s.wounds);
   const devices = useTelemetryStore((s) => s.devices);
   const patches = useTelemetryStore((s) => s.patches);
   const sessions = useTelemetryStore((s) => s.sessions);
@@ -93,8 +98,6 @@ export function WoundDetailView() {
   const liveTick = useTelemetryStore((s) => s.liveTick);
   const setSelectedWoundId = useUiStore((s) => s.setSelectedWoundId);
 
-  const woundId = Number(woundIdParam) || 201;
-  const wound = wounds.find((w) => w.id === woundId) ?? wounds[0];
   const patient = patients.find((p) => p.id === wound.patientId);
 
   useEffect(() => {

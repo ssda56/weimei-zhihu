@@ -1,3 +1,4 @@
+import { ClinicalDataStatus } from "@/components/shared/ClinicalDataStatus";
 import { useMemo, useState, type FormEvent } from "react";
 import { useNavigate } from "react-router-dom";
 import {
@@ -82,8 +83,7 @@ export function PatientMobileView() {
   const wound = accessible.find((w) => w.id === selectedWoundId)
     ?? (isDoctorPreview ? undefined : accessible[0]);
   const patient = patients.find((p) => p.id === wound?.patientId);
-  if (!hydrated) return <p>正在获取创面资料…</p>;
-  if (!wound || !patient) return <p>暂无可查看的创面。</p>;
+  if (!hydrated || !wound || !patient) return <ClinicalDataStatus />;
 
   return (
     <PatientWoundView

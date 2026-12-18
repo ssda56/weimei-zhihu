@@ -50,7 +50,7 @@ import type {
   WoundMeasurement,
   WoundRecord,
 } from "@/api/types";
-import type { UserRole } from "@/stores/authStore";
+import { useAuthStore, type UserRole } from "@/stores/authStore";
 
 const SCENARIO_PRESETS: Record<
   SimulatorScenario,
@@ -118,6 +118,9 @@ export interface InjectReadingInput {
 interface TelemetryState {
   wsConnected: boolean;
   hydrated: boolean;
+  hydrating: boolean;
+  hydrateError: string | null;
+  resetClinicalData: () => void;
   autoStreamEnabled: boolean;
   patients: PatientRecord[];
   wounds: WoundRecord[];
@@ -185,9 +188,32 @@ interface TelemetryState {
   addKnowledgeDoc: (doc: KnowledgeDocument) => void;
 }
 
-const seed = generateInitialSeries();
-const initialAiReports = generateInitialAiReports(seed.readingsByWound, seed.kineticsByWound);
+function initialClinicalData() {
+  const seed = USE_MOCK_DATA ? generateInitialSeries() : null;
+  return {
+    hydrated: USE_MOCK_DATA,
+    hydrating: false,
+    hydrateError: null,
+    autoStreamEnabled: USE_MOCK_DATA,
+    patients: USE_MOCK_DATA ? INITIAL_PATIENTS : [],
+    wounds: USE_MOCK_DATA ? INITIAL_WOUNDS : [],
+    devices: USE_MOCK_DATA ? INITIAL_DEVICES : [],
+    patches: USE_MOCK_DATA ? INITIAL_PATCHES : [],
+    sessions: USE_MOCK_DATA ? INITIAL_SESSIONS : [],
+    readingsByWound: seed?.readingsByWound ?? {},
+    kineticsByWound: seed?.kineticsByWound ?? {},
+    measurementsByWound: USE_MOCK_DATA ? INITIAL_MEASUREMENTS : {},
+    careEventsByWound: USE_MOCK_DATA ? INITIAL_CARE_EVENTS : {},
+    aiReportsByWound: seed ? generateInitialAiReports(seed.readingsByWound, seed.kineticsByWound) : {},
+    alerts: USE_MOCK_DATA ? INITIAL_ALERTS : [],
+    knowledgeDocs: USE_MOCK_DATA ? INITIAL_KNOWLEDGE_DOCS : [],
+    hexLogs: seed?.hexLogs ?? [],
+    liveTick: 0,
+  };
+}
 
+// A superseded load must never restore a previous account's data or error.
+let loadVersion = 0;
 let nextReadingId = 9000;
 let nextKineticsId = 19000;
 let nextAlertId = 1200;
@@ -201,27 +227,22 @@ let wsPingTimer: number | null = null;
 
 export const useTelemetryStore = create<TelemetryState>((set, get) => ({
   wsConnected: USE_MOCK_DATA,
-  hydrated: USE_MOCK_DATA,
-  autoStreamEnabled: USE_MOCK_DATA,
-  patients: INITIAL_PATIENTS,
-  wounds: INITIAL_WOUNDS,
-  devices: INITIAL_DEVICES,
-  patches: INITIAL_PATCHES,
-  sessions: INITIAL_SESSIONS,
-  readingsByWound: seed.readingsByWound,
-  kineticsByWound: seed.kineticsByWound,
-  measurementsByWound: INITIAL_MEASUREMENTS,
-  careEventsByWound: INITIAL_CARE_EVENTS,
-  aiReportsByWound: initialAiReports,
-  alerts: INITIAL_ALERTS,
-  knowledgeDocs: INITIAL_KNOWLEDGE_DOCS,
-  hexLogs: seed.hexLogs,
-  liveTick: 0,
+  ...initialClinicalData(),
+
+  resetClinicalData: () => {
+    loadVersion++;
+    get().disconnectWebSocket();
+    set(initialClinicalData());
+    useUiStore.setState({ selectedWoundId: USE_MOCK_DATA ? 201 : 0, alertSheetOpen: false });
+  },
 
   hydrateFromBackend: async (token, role) => {
     if (USE_MOCK_DATA) return;
+    const version = ++loadVersion;
+    set({ hydrating: true, hydrated: false, hydrateError: null });
     try {
       const bundle = await fetchBootstrapData(token, role);
+      if (version !== loadVersion) return;
       const hexLogs: HexFrameLogEntry[] = [];
       for (const w of bundle.wounds) {
         const list = bundle.readingsByWound[w.id] ?? [];
@@ -248,6 +269,7 @@ export const useTelemetryStore = create<TelemetryState>((set, get) => ({
         ...bundle,
         hexLogs: hexLogs.slice(0, 40),
         hydrated: true,
+        hydrating: false,
         liveTick: get().liveTick + 1,
       });
       if (bundle.wounds.length > 0) {
@@ -257,7 +279,11 @@ export const useTelemetryStore = create<TelemetryState>((set, get) => ({
         }
       }
     } catch {
-      // Keep current store state if network is momentarily unavailable
+      if (version !== loadVersion) return;
+      set({
+        ...initialClinicalData(),
+        hydrateError: "临床监测数据加载失败，请检查网络连接后重试。",
+      });
     }
   },
 
@@ -270,20 +296,25 @@ export const useTelemetryStore = create<TelemetryState>((set, get) => ({
       const ws = new WebSocket(url);
       activeWs = ws;
       ws.onopen = () => {
+        if (activeWs !== ws) return;
         set({ wsConnected: true });
         wsPingTimer = window.setInterval(() => {
           if (ws.readyState === WebSocket.OPEN) ws.send("ping");
         }, 25000);
       };
       ws.onclose = () => {
+        if (activeWs !== ws) return;
         set({ wsConnected: false });
         if (wsPingTimer !== null) {
           window.clearInterval(wsPingTimer);
           wsPingTimer = null;
         }
       };
-      ws.onerror = () => set({ wsConnected: false });
+      ws.onerror = () => {
+        if (activeWs === ws) set({ wsConnected: false });
+      };
       ws.onmessage = (evt) => {
+        if (activeWs !== ws || !get().hydrated) return;
         try {
           const msg = JSON.parse(String(evt.data)) as {
             event?: string;
@@ -376,6 +407,7 @@ export const useTelemetryStore = create<TelemetryState>((set, get) => ({
   },
 
   tickLiveTelemetry: () => {
+    if (!USE_MOCK_DATA) return;
     const state = get();
     const nextReadings = { ...state.readingsByWound };
     const nextKinetics = { ...state.kineticsByWound };
@@ -957,3 +989,10 @@ export const useTelemetryStore = create<TelemetryState>((set, get) => ({
     }));
   },
 }));
+
+// Reset synchronously, before React can render a new account with the old records.
+useAuthStore.subscribe((next, previous) => {
+  if (next.user !== previous.user || next.token !== previous.token) {
+    useTelemetryStore.getState().resetClinicalData();
+  }
+});
