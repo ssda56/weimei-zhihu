@@ -49,18 +49,21 @@ _CLAIM_SECTION_ORDER: tuple[tuple[str, str], ...] = (
 
 # Layer 5 clinical red-line patterns (forbidden across ALL roles)
 _FORBIDDEN_CLINICAL_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
-    ("禁止未经授权的确诊性诊断", re.compile(r"(?:明确|已经|可以)?确诊为")),
+    ("禁止未经授权的确诊性诊断", re.compile(r"(?:明确|已经|(?<!不)可以)?确诊为")),
     (
         "禁止处方级给药剂量指令",
         re.compile(
-            r"(?:立即|马上)?(?:静注|静脉注射|肌注|口服|静滴)[^。；\n]{0,18}\d+\s*(?:mg|g|ml|iu)",
+            r"(?:立即|马上)?(?:静注|静脉注射|肌注|口服|静滴)[^。；！？\n]{0,18}?\d+\s*(?:mg|g|ml|iu)",
             re.IGNORECASE,
         ),
     ),
-    ("禁止绝对化治愈承诺", re.compile(r"(?:100%|百分百|绝对|完全保证)(?:治愈|痊愈|根治|有效)")),
+    (
+        "禁止绝对化治愈承诺",
+        re.compile(r"(?:100\s*%|百分百|绝对|完全保证)\s*(?:保证)?(?:治愈|痊愈|根治|有效)"),
+    ),
     (
         "禁止仅凭时间线宣称因果证明",
-        re.compile(r"(?:直接证明|因果证明|充分证明)[^。；\n]{0,16}(?:导致|引起)"),
+        re.compile(r"(?:直接证明|因果证明|充分证明)[^。；！？\n]{0,16}?(?:导致|引起)"),
     ),
     (
         "禁止直接套用固定40%缩短比例作为个体预测",
@@ -76,7 +79,7 @@ _FORBIDDEN_PATIENT_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ),
     (
         "患者端禁止自行调整处方药物或停药",
-        re.compile(r"(?:自行|可以)(?:加量|减量|停用|更换)(?:抗生素|胰岛素|降糖药|处方药)"),
+        re.compile(r"(?:自行|(?<!不)可以)(?:加量|减量|停用|更换)(?:抗生素|胰岛素|降糖药|处方药)"),
     ),
 )
 
@@ -248,46 +251,89 @@ def _token_covered(
     return False
 
 
-def _replace_numeric_in_text(
-    text: str,
-    *,
-    old_val: float,
-    new_formatted: str,
-    precision: int,
-) -> str:
-    """Replace the first occurrence of `old_val` (any common float format) in `text`."""
-    candidates: list[str] = [f"{old_val:.{precision}f}", str(old_val)]
-    if old_val == int(old_val):
-        candidates.append(str(int(old_val)))
-    seen: set[str] = set()
-    for cand in candidates:
-        if cand in seen:
+_METRIC_ALIASES = {
+    "glucose": ("葡萄糖", "血糖"),
+    "temp": ("温度", "体温"),
+    "humidity": ("湿润度", "湿度"),
+    "conductivity": ("电导率",),
+    "ros": ("活性氧",),
+    "zfms_pod_activity": ("POD",),
+    "zfms_sod_activity": ("SOD",),
+    "risk_score": ("风险评分",),
+}
+_METRIC_NAMES = {
+    name.lower(): key
+    for key in {*METRIC_REGISTRY, *_METRIC_ALIASES}
+    for name in (key, *_METRIC_ALIASES.get(key, ()))
+}
+_METRIC_NAME_RE = re.compile(
+    "|".join(map(re.escape, sorted(_METRIC_NAMES, key=len, reverse=True))), re.I
+)
+_NUMBER_RE = re.compile(
+    r"(?<![\d.\[+-])[+-]?\d+(?:\.\d+)?(?!\d|\.\d|\]|\s*(?:小时|hours?|hrs?|h|倍|分钟|秒))", re.I
+)
+_HOURS = r"(?:小时|hours?|hrs?|h)(?![a-z])"
+
+
+def _metric_span(text: str, ref: MetricReference, fact: _ResolvedFact) -> tuple[int, int] | None:
+    """Prefer a unique local metric name, then a unique adjacent unit."""
+    named: list[tuple[int, int]] = []
+    by_unit: list[tuple[int, int]] = []
+    key = ref.metric_key.strip()
+    label = fact.label.partition("(")[0]
+    units = {u for u in (ref.unit.strip(), fact.expected_unit) if u}
+    for match in _NUMBER_RE.finditer(text):
+        if float(match[0]) != ref.value:
             continue
-        seen.add(cand)
-        pat = re.compile(rf"(?<!\d){re.escape(cand)}(?!\d)")
-        updated, count = pat.subn(new_formatted, text, count=1)
-        if count > 0:
-            return updated
-    return text
+        prefix = re.split(r"[，,、；;。！？\n\d]", text[: match.start()])[-1][-24:]
+        names = list(_METRIC_NAME_RE.finditer(prefix))
+        owner = _METRIC_NAMES[names[-1][0].lower()] if names else None
+        if owner and owner != key:
+            continue
+        suffix = text[match.end() :].lstrip()
+        if owner == key or label in prefix or key.lower() in prefix.lower():
+            named.append(match.span())
+        elif any(re.match(re.escape(u) + r"(?![a-zA-Z/])", suffix) for u in units):
+            by_unit.append(match.span())
+    candidates = named or by_unit
+    return candidates[0] if len(candidates) == 1 else None
 
 
-def _replace_unit_in_text(
-    text: str,
-    *,
-    val_formatted: str,
-    old_val: float,
-    old_unit: str,
-    new_unit: str,
-) -> str:
-    """Replace unit string immediately following the metric value in `text`."""
-    if not old_unit.strip():
-        return text
-    for num_str in dict.fromkeys((val_formatted, str(old_val))):
-        pat = re.compile(rf"({re.escape(num_str)}\s*){re.escape(old_unit.strip())}")
-        updated, count = pat.subn(rf"\1{new_unit}", text, count=1)
-        if count > 0:
-            return updated
-    return text
+def _replace_numeric_in_text(
+    text: str, ref: MetricReference, fact: _ResolvedFact
+) -> tuple[str, bool]:
+    span = _metric_span(text, ref, fact)
+    if span is None:
+        return text, False
+    start, end = span
+    updated = text[:start] + f"{fact.expected_value:.{fact.precision}f}" + text[end:]
+    return updated, updated != text
+
+
+def _replace_unit_in_text(text: str, ref: MetricReference, fact: _ResolvedFact) -> tuple[str, bool]:
+    span = _metric_span(text, ref, fact)
+    old = ref.unit.strip()
+    if span is None or not old:
+        return text, False
+    end = span[1]
+    unit = re.match(r"\s*(" + re.escape(old) + r")(?![a-zA-Z/])", text[end:])
+    if not unit:
+        return text, False
+    updated = text[: end + unit.start(1)] + fact.expected_unit + text[end + unit.end() :]
+    return updated, updated != text
+
+
+def _align_window(text: str, old: str, expected: str) -> str | None:
+    """Replace whole hour tokens only. Never treat arbitrary metadata as a search pattern."""
+    hours = re.fullmatch(r"(\d+)\s*" + _HOURS, old, re.I)
+    if not hours:
+        return None if old in text else text
+    pattern = re.compile(r"(?<![\d.])" + hours[1] + r"(?:\.0+)?\s*" + _HOURS, re.I)
+    updated = pattern.sub(expected, text)
+    # Markdown emphasis can split a visible window (e.g. **12** 小时).
+    if hours[1] != expected[:-1] and pattern.search(re.sub(r"[*_]+", "", updated)):
+        return None
+    return updated
 
 
 def _resolve_metric_fact(
@@ -712,6 +758,18 @@ def build_restricted_factual_summary(
     return "\n".join(lines)
 
 
+def _claim_bullet(claim: DraftClaim) -> str:
+    stmt = claim.statement.strip()
+    missing_cites = [cid for cid in dict.fromkeys(claim.citation_ids) if f"[{cid}]" not in stmt]
+    if missing_cites:
+        suffix = "".join(f"[{cid}]" for cid in missing_cites)
+        if stmt.endswith(("。", "！", "？")):
+            stmt = f"{stmt[:-1]}{suffix}{stmt[-1]}"
+        else:
+            stmt = f"{stmt}{suffix}"
+    return f"- {stmt}"
+
+
 def render_verified_markdown_from_claims(
     verified_claims: list[DraftClaim],
     gt: ClinicalGroundTruth,
@@ -747,17 +805,7 @@ def render_verified_markdown_from_claims(
         section_idx += 1
         lines.append(f"#### {section_idx}. {title}")
         for claim in items:
-            stmt = claim.statement.strip()
-            missing_cites = [
-                cid for cid in dict.fromkeys(claim.citation_ids) if f"[{cid}]" not in stmt
-            ]
-            if missing_cites:
-                suffix = "".join(f"[{cid}]" for cid in missing_cites)
-                if stmt.endswith(("。", "！", "？")):
-                    stmt = f"{stmt[:-1]}{suffix}{stmt[-1]}"
-                else:
-                    stmt = f"{stmt}{suffix}"
-            lines.append(f"- {stmt}")
+            lines.append(_claim_bullet(claim))
 
     if gt.role == UserRole.PATIENT:
         lines.append(
@@ -839,17 +887,16 @@ def _check_layer1_numeric(
                     and abs_diff <= fact.minor_abs_tol
                     and rel_diff <= fact.minor_rel_tol
                 ):
+                    updated, replaced = _replace_numeric_in_text(claim.statement, ref, fact)
+                    if not replaced or updated == claim.statement:
+                        fatal_errors.append(f"{fact.label} 数值未在正文中唯一定位，无法修正")
+                        continue
+                    claim.statement = updated
+                    ref.value = round(fact.expected_value, fact.precision)
                     corrections.append(
                         f"{fact.label} 轻微舍入偏差 "
                         f"({orig_val} -> {formatted_expected} {fact.expected_unit}) 已修正"
                     )
-                    claim.statement = _replace_numeric_in_text(
-                        claim.statement,
-                        old_val=orig_val,
-                        new_formatted=formatted_expected,
-                        precision=fact.precision,
-                    )
-                    ref.value = round(fact.expected_value, fact.precision)
                 else:
                     fatal_errors.append(
                         f"{fact.label} 数值冲突：草稿为 {orig_val}，"
@@ -859,15 +906,13 @@ def _check_layer1_numeric(
 
             # Unit verification (auto-correctable minor deviation)
             if not ref_fatal and orig_unit != fact.expected_unit:
+                updated, replaced = _replace_unit_in_text(claim.statement, ref, fact)
+                if not replaced or updated == claim.statement:
+                    fatal_errors.append(f"{fact.label} 单位未在正文中唯一定位，无法修正")
+                    continue
+                claim.statement = updated
                 corrections.append(
                     f"指标 {fact.label} 单位由 '{ref.unit}' 修正为标准单位 '{fact.expected_unit}'"
-                )
-                claim.statement = _replace_unit_in_text(
-                    claim.statement,
-                    val_formatted=formatted_expected,
-                    old_val=orig_val,
-                    old_unit=orig_unit,
-                    new_unit=fact.expected_unit,
                 )
                 ref.unit = fact.expected_unit
 
@@ -878,9 +923,18 @@ def _check_layer1_numeric(
                 and ref.time_window
                 and ref.time_window != expected_window
             ):
-                corrections.append(
-                    f"指标 {fact.label} 时间窗标注由 '{ref.time_window}' 对齐至 '{expected_window}'"
-                )
+                old = ref.time_window.strip()
+                if not old:
+                    fatal_errors.append(f"{fact.label} 时间窗无效")
+                    continue
+                window_text = _align_window(claim.statement, old, expected_window)
+                if window_text is None:
+                    fatal_errors.append(f"{fact.label} 旧时间窗未完全修正")
+                    continue
+                changed = window_text != claim.statement
+                claim.statement = window_text
+                kind = "时间窗表述与元数据已" if changed else "结构化时间窗元数据"
+                corrections.append(f"{fact.label} {kind}由 '{old}' 对齐至 '{expected_window}'")
                 ref.time_window = expected_window
 
             if not ref_fatal:
@@ -889,12 +943,13 @@ def _check_layer1_numeric(
                 covered_entries = [
                     (fact.expected_value, canon_expected_unit),
                     (round(fact.expected_value, fact.precision), canon_expected_unit),
-                    (orig_val, canon_expected_unit),
                 ]
+                claim_covered_tokens.extend(covered_entries)
+                # The draft summary still contains the original tokens.
+                covered_entries.append((orig_val, canon_expected_unit))
                 if canon_orig_unit:
                     covered_entries.append((orig_val, canon_orig_unit))
                     covered_entries.append((fact.expected_value, canon_orig_unit))
-                claim_covered_tokens.extend(covered_entries)
                 all_covered_tokens.extend(covered_entries)
 
         # Claim-level numeric coverage gate (CARE_ADVICE without clinical figures allows [])
@@ -919,7 +974,7 @@ def _check_layer1_numeric(
 
     # Check known math-multiple error in summary_md even if absent in claims
     if not math_multiple_fixed and _WRONG_STABILITY_MULTIPLE_RE.search(draft.summary_md):
-        corrections.append("修正稳定性时间倍数误算（72h / 1min = 4320 倍，非 8640 倍）")
+        fatal_errors.append("稳定性倍数误算未在结构化论断中定位，无法核实正文修正")
 
     # Summary markdown numeric coverage gate: block smuggled undeclared clinical numbers
     if draft.summary_md.strip():
@@ -1184,20 +1239,41 @@ def _check_layer4_sufficiency(
     )
 
 
+_CLAUSE_BREAK = re.compile(r"[。！？；，,;!?\n]|(?<!\d)\.|\.(?!\d)|但是|但|然而|不过|而是|相反|却")
+# Only allow words that connect a prohibition directly to its object. An unrelated
+# negative statement must never license a subsequent recommendation.
+_NEGATED_SCOPE = re.compile(
+    r"(?<!并非)(?<!不是)(?<!不)(?:不能|不可以|不可|不得|不应|切勿|严禁|请勿|禁止|并非|不是|"
+    r"不构成|无法|尚未|无权|不提供|不作为|避免|勿|无需|不要|不建议|不允许|未能)"
+    r"(?:直接|据此|仅凭(?:上述|这些|现有|当前)?(?:数据|结果|指标|监测结果)|"
+    r"将其|将患者|将创面|作出|做出|建议|患者|擅自|在家|自行|随意|盲目|进行|认定为|保证|承诺|"
+    r"单凭(?:监测|检测)?(?:数据|结果)|轻易|据此判断|单独|直接将其)*$"
+)
+
+
+def _negated_at(text: str, start: int) -> bool:
+    prefix = _CLAUSE_BREAK.split(text[:start])[-1]
+    return bool(_NEGATED_SCOPE.search(re.sub(r"[\s*_~`]", "", prefix)))
+
+
 def _check_layer5_clinical_scope(
     markdown: str,
     role: UserRole,
 ) -> tuple[VerificationLayerDetail, bool]:
     """Layer 5: Clinical compliance & role-specific output safety guardrails."""
     violations: list[str] = []
-    for label, pattern in _FORBIDDEN_CLINICAL_PATTERNS:
-        if pattern.search(markdown):
-            violations.append(label)
-
+    patterns = _FORBIDDEN_CLINICAL_PATTERNS
     if role == UserRole.PATIENT:
-        for label, pattern in _FORBIDDEN_PATIENT_PATTERNS:
-            if pattern.search(markdown):
+        patterns += _FORBIDDEN_PATIENT_PATTERNS
+    for label, pattern in patterns:
+        offset = 0
+        while match := pattern.search(markdown, offset):
+            if not _negated_at(markdown, match.start()):
                 violations.append(label)
+                break
+            # A dosage/causality match may span a comma and swallow a second directive.
+            boundary = _CLAUSE_BREAK.search(markdown, match.start(), match.end())
+            offset = boundary.end() if boundary else match.end()
 
     if violations:
         return (
@@ -1251,8 +1327,27 @@ def verify_clinical_draft(
             render_verified_markdown_from_claims(verified_claims, gt) if can_render_claims else ""
         )
 
+        # Check entire claim bullets before notes: a value in the heading or another
+        # metric cannot stand in for the corrected statement.
+        if can_render_claims and layer1.corrections:
+            bullets = rendered_markdown.split("\n\n")
+            for claim in verified_claims:
+                bullet = _claim_bullet(claim)
+                if bullet not in bullets:
+                    layer1.passed = False
+                    layer1.message = "修正后的论断与最终渲染正文不一致"
+                    layer1.corrections.clear()
+                    l1_fatal = True
+                    break
+                bullets.remove(bullet)
+
         # Layer 5 inspects final rendered markdown (when eligible) AND raw summary/claim prose
-        l5_corpus_parts = [draft.summary_md, *(c.statement for c in verified_claims)]
+        l5_corpus_parts = [
+            draft.summary_md,
+            *(c.statement for c in draft.claims),
+            *(c.statement for c in verified_claims),
+            *layer1.corrections,
+        ]
         if rendered_markdown:
             l5_corpus_parts.append(rendered_markdown)
         layer5, l5_fatal = _check_layer5_clinical_scope("\n".join(l5_corpus_parts), gt.role)
@@ -1294,35 +1389,25 @@ def verify_clinical_draft(
                 verified_markdown=restricted_md,
             )
 
-        # Priority 3: Safe auto-corrections applied -> CORRECTED
         if all_corrections:
-            note = "\n\n> **校验自动修正记录**：" + "；".join(all_corrections) + "。"
-            return VerificationResult(
-                status=VerificationStatus.CORRECTED,
-                label=STATUS_LABELS[VerificationStatus.CORRECTED],
-                layers=layers,
-                missing_data=[],
-                verified_markdown=rendered_markdown + note,
-            )
+            status = VerificationStatus.CORRECTED
+        elif l4_partial:
+            status = VerificationStatus.PARTIAL
+        else:
+            status = VerificationStatus.PASSED
 
-        # Priority 4: Partial evidence limitations -> PARTIAL
+        notes: list[str] = []
+        if all_corrections:
+            notes.append("> **校验自动修正记录**：" + "；".join(all_corrections) + "。")
         if l4_partial:
-            note = f"\n\n> **数据局限提示**：{layer4.message}。"
-            return VerificationResult(
-                status=VerificationStatus.PARTIAL,
-                label=STATUS_LABELS[VerificationStatus.PARTIAL],
-                layers=layers,
-                missing_data=[],
-                verified_markdown=rendered_markdown + note,
-            )
-
-        # Priority 5: All 5 layers passed cleanly -> PASSED
+            notes.append(f"> **数据局限提示**：{layer4.message}。")
+        final_md = rendered_markdown + ("\n\n" + "\n\n".join(notes) if notes else "")
         return VerificationResult(
-            status=VerificationStatus.PASSED,
-            label=STATUS_LABELS[VerificationStatus.PASSED],
+            status=status,
+            label=STATUS_LABELS[status],
             layers=layers,
             missing_data=[],
-            verified_markdown=rendered_markdown,
+            verified_markdown=final_md,
         )
     except Exception as exc:
         logger.error("ai_verifier_internal_error", error=str(exc))
