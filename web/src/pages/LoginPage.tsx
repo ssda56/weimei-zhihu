@@ -1,5 +1,5 @@
 import { useState, type FormEvent } from "react";
-import { useNavigate } from "react-router-dom";
+import { useLocation, useNavigate } from "react-router-dom";
 import { motion } from "framer-motion";
 import {
   Activity,
@@ -23,6 +23,10 @@ import { useAuthStore, type UserRole } from "@/stores/authStore";
 
 export function LoginPage() {
   const navigate = useNavigate();
+  const from = useLocation().state?.from;
+  const clinicianTarget = typeof from === "string" &&
+    /^\/(clinician|digital-twin|patient|showcase)(?:[/?]|$)/.test(from)
+    ? from : "/clinician/monitor";
   const setAuth = useAuthStore((s) => s.setAuth);
 
   const [mode, setMode] = useState<"login" | "register">("login");
@@ -40,7 +44,7 @@ export function LoginPage() {
       const res = await loginApi(u, p);
       setAuth(res.token, res.user);
       navigate(
-        res.user.role === "PATIENT" ? "/patient/overview" : "/clinician/monitor",
+        res.user.role === "PATIENT" ? "/patient/overview" : clinicianTarget,
         { replace: true },
       );
     } catch (err) {

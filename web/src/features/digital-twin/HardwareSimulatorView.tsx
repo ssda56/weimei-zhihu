@@ -14,7 +14,6 @@ import { Button, Switch } from "@/components/ui/Primitives";
 import { METRIC_REGISTRY } from "@/config/metrics";
 import { formatShortTime } from "@/lib/formatters";
 import { useTelemetryStore } from "@/stores/telemetryStore";
-import { useUiStore } from "@/stores/uiStore";
 import { cn } from "@/lib/utils";
 
 const SCENARIO_CARDS: Array<{
@@ -54,11 +53,10 @@ const SCENARIO_CARDS: Array<{
   },
 ];
 
-export function HardwareSimulatorView() {
-  const selectedWoundId = useUiStore((s) => s.selectedWoundId);
+export function HardwareSimulatorView({ selectedWoundId }: { selectedWoundId: number }) {
   const injectScenario = useTelemetryStore((s) => s.injectScenario);
   const injectSimulatedReading = useTelemetryStore((s) => s.injectSimulatedReading);
-  const hexLogs = useTelemetryStore((s) => s.hexLogs);
+  const hexLogs = useTelemetryStore((s) => s.hexLogs).filter((log) => log.woundId === selectedWoundId);
 
   const [ph, setPh] = useState(7.45);
   const [ros, setRos] = useState(215);
@@ -147,7 +145,7 @@ export function HardwareSimulatorView() {
         <div className="lg:col-span-5 rounded-2xl bg-surface border border-hairline shadow-clinical p-4 space-y-3.5">
           <div className="flex items-center justify-between">
             <h3 className="text-sm font-semibold text-ink-primary">五维手动微调与故障注入</h3>
-            <SimulatorStreamSwitch />
+            <SimulatorStreamSwitch woundId={selectedWoundId} />
           </div>
 
           <div className="space-y-2.5 text-xs">

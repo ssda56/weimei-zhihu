@@ -33,7 +33,6 @@ import {
   resolveSourceProvenance,
 } from "@/lib/formatters";
 import { useTelemetryStore } from "@/stores/telemetryStore";
-import { useUiStore } from "@/stores/uiStore";
 import { cn } from "@/lib/utils";
 
 type ViewMode = "card" | "table";
@@ -50,7 +49,6 @@ export function MultiPatientMonitor() {
   const kineticsByWound = useTelemetryStore((s) => s.kineticsByWound);
   const alerts = useTelemetryStore((s) => s.alerts);
   const liveTick = useTelemetryStore((s) => s.liveTick);
-  const setSelectedWoundId = useUiStore((s) => s.setSelectedWoundId);
 
   const [viewMode, setViewMode] = useState<ViewMode>("card");
   const [typeFilter, setTypeFilter] = useState<WoundType | "ALL">("ALL");
@@ -173,7 +171,6 @@ export function MultiPatientMonitor() {
   const pendingAlertsCount = alerts.filter((a) => a.status !== "RESOLVED").length;
 
   const openWoundDetail = (woundId: number) => {
-    setSelectedWoundId(woundId);
     navigate(`/clinician/wounds/${woundId}`);
   };
 

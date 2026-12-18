@@ -15,7 +15,7 @@ interface UiState {
 }
 
 export const useUiStore = create<UiState>((set) => ({
-  selectedWoundId: 201,
+  selectedWoundId: 0,
   sidebarCollapsed: false,
   alertSheetOpen: false,
   showcaseTheme: "light",

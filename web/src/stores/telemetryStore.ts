@@ -154,7 +154,7 @@ interface TelemetryState {
   disconnectWebSocket: () => void;
 
   // Actions
-  setAutoStreamEnabled: (enabled: boolean) => Promise<void>;
+  setAutoStreamEnabled: (enabled: boolean, woundId: number) => Promise<void>;
   tickLiveTelemetry: () => void;
   injectSimulatedReading: (input: InjectReadingInput) => Promise<InjectionResult>;
   injectScenario: (woundId: number, scenario: SimulatorScenario) => Promise<InjectionResult>;
@@ -238,6 +238,7 @@ function appendReading(
   const hexEntry: HexFrameLogEntry | null = mapped.reading.rawHexFrame
     ? {
         id: `hex-${mapped.reading.id}`,
+        woundId: wid,
         timestamp: mapped.reading.recordedAt,
         deviceUid,
         seqNo: mapped.reading.seqNo,
@@ -275,7 +276,7 @@ export const useTelemetryStore = create<TelemetryState>((set, get) => ({
     loadVersion++;
     get().disconnectWebSocket();
     set(initialClinicalData());
-    useUiStore.setState({ selectedWoundId: USE_MOCK_DATA ? 201 : 0, alertSheetOpen: false });
+    useUiStore.setState({ selectedWoundId: 0, alertSheetOpen: false });
   },
 
   hydrateFromBackend: async (token, role) => {
@@ -294,6 +295,7 @@ export const useTelemetryStore = create<TelemetryState>((set, get) => ({
           if (!r.rawHexFrame) continue;
           hexLogs.push({
             id: `hex-db-${r.id}`,
+            woundId: w.id,
             timestamp: r.recordedAt,
             deviceUid: device?.deviceUid ?? "设备编号未提供",
             seqNo: r.seqNo,
@@ -313,12 +315,6 @@ export const useTelemetryStore = create<TelemetryState>((set, get) => ({
         hydrating: false,
         liveTick: get().liveTick + 1,
       });
-      if (bundle.wounds.length > 0) {
-        const curId = useUiStore.getState().selectedWoundId;
-        if (!bundle.wounds.some((w) => w.id === curId)) {
-          useUiStore.getState().setSelectedWoundId(bundle.wounds[0].id);
-        }
-      }
     } catch {
       if (version !== loadVersion) return;
       set({
@@ -409,13 +405,12 @@ export const useTelemetryStore = create<TelemetryState>((set, get) => ({
     set({ wsConnected: false });
   },
 
-  setAutoStreamEnabled: async (enabled) => {
+  setAutoStreamEnabled: async (enabled, woundId) => {
     if (USE_MOCK_DATA) {
       set({ autoStreamEnabled: enabled });
       return;
     }
     const state = get();
-    const woundId = useUiStore.getState().selectedWoundId;
     const session = state.sessions.find((s) => s.woundId === woundId && s.status === "ACTIVE");
     const device = state.devices.find((d) => d.id === session?.deviceId);
     if (state.streamBusy || !device?.deviceUid) throw new Error("无法切换当前设备的推送状态");

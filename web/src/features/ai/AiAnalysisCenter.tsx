@@ -1,3 +1,4 @@
+import { useRouteWoundContext, WoundSelectionPrompt } from "@/components/shared/WoundRoute";
 import { useMemo, useRef, useState, type FormEvent } from "react";
 import {
   BookOpen,
@@ -52,11 +53,9 @@ const QUICK_PROMPTS = [
 
 export function AiAnalysisCenter() {
   const hydrated = useTelemetryStore((s) => s.hydrated);
-  const selectedWoundId = useUiStore((s) => s.selectedWoundId);
-  const wound = useTelemetryStore((s) => s.wounds.find((w) => w.id === selectedWoundId));
-  const patient = useTelemetryStore((s) => s.patients.find((p) => p.id === wound?.patientId));
+  const { wound, patient } = useRouteWoundContext();
   if (!hydrated) return <p>正在获取创面资料…</p>;
-  if (!wound || !patient) return <p>请先选择患者和创面。</p>;
+  if (!wound || !patient) return <WoundSelectionPrompt />;
 
   // A new key discards the entire conversation, including chart and drawer state, before paint.
   return (

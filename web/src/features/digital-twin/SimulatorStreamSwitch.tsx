@@ -2,10 +2,8 @@ import { useState } from "react";
 import { USE_MOCK_DATA } from "@/api/service";
 import { Switch } from "@/components/ui/Primitives";
 import { useTelemetryStore } from "@/stores/telemetryStore";
-import { useUiStore } from "@/stores/uiStore";
 
-export function SimulatorStreamSwitch() {
-  const woundId = useUiStore((s) => s.selectedWoundId);
+export function SimulatorStreamSwitch({ woundId }: { woundId: number }) {
   const deviceUid = useTelemetryStore((s) => {
     const session = s.sessions.find((item) => item.woundId === woundId && item.status === "ACTIVE");
     return s.devices.find((d) => d.id === session?.deviceId)?.deviceUid;
@@ -20,7 +18,7 @@ export function SimulatorStreamSwitch() {
   const change = async (enabled: boolean) => {
     setFailedWound(null);
     try {
-      await toggle(enabled);
+      await toggle(enabled, woundId);
     } catch {
       setFailedWound(woundId);
     }
