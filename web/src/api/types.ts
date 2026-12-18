@@ -70,6 +70,12 @@ export interface PatientRecord {
   notes: string;
 }
 
+export const CHARGING_LABELS: Record<ChargingState, string> = {
+  CHARGING: "充电中",
+  FULL: "已充满",
+  DISCHARGING: "放电中",
+};
+
 export interface DeviceRecord {
   id: number;
   deviceUid: string;
@@ -218,7 +224,7 @@ export interface WoundRecord {
   woundSite: string;
   initialAreaCm2: number;
   currentStage: WoundStage;
-  nextDressingDueAt: string;
+  nextDressingDueAt: string | null;
   status: "ACTIVE" | "HEALED";
   onsetDate: string;
   notes: string;
@@ -388,7 +394,7 @@ export interface HexFrameLogEntry {
   crcValid: boolean;
   dedupStatus: "ACCEPTED" | "DUPLICATE_DROPPED" | "CRC_REJECTED_422";
   qualityStatus: QualityStatus;
-  latencyMs: number;
+  latencyMs?: number;
   summary: string;
 }
 

@@ -1,4 +1,5 @@
 import { useState } from "react";
+import { SimulatorStreamSwitch } from "./SimulatorStreamSwitch";
 import {
   AlertTriangle,
   CheckCircle2,
@@ -55,8 +56,6 @@ const SCENARIO_CARDS: Array<{
 
 export function HardwareSimulatorView() {
   const selectedWoundId = useUiStore((s) => s.selectedWoundId);
-  const autoStreamEnabled = useTelemetryStore((s) => s.autoStreamEnabled);
-  const setAutoStreamEnabled = useTelemetryStore((s) => s.setAutoStreamEnabled);
   const injectScenario = useTelemetryStore((s) => s.injectScenario);
   const injectSimulatedReading = useTelemetryStore((s) => s.injectSimulatedReading);
   const hexLogs = useTelemetryStore((s) => s.hexLogs);
@@ -72,13 +71,23 @@ export function HardwareSimulatorView() {
   const [faultCrcFail, setFaultCrcFail] = useState(false);
   const [feedback, setFeedback] = useState<{ ok: boolean; text: string } | null>(null);
 
-  const triggerScenario = (sc: SimulatorScenario) => {
-    const res = injectScenario(selectedWoundId, sc);
-    setFeedback({ ok: res.accepted, text: res.reason });
+  const [injecting, setInjecting] = useState(false);
+  const inject = async (send: () => ReturnType<typeof injectSimulatedReading>) => {
+    if (injecting) return;
+    setInjecting(true);
+    setFeedback(null);
+    try {
+      const result = await send();
+      setFeedback({ ok: result.accepted, text: result.reason });
+    } catch {
+      setFeedback({ ok: false, text: "仿真数据提交失败，请检查设备、输入和网络连接后重试。" });
+    } finally {
+      setInjecting(false);
+    }
   };
 
-  const triggerManualInject = () => {
-    const res = injectSimulatedReading({
+  const triggerManualInject = () =>
+    inject(() => injectSimulatedReading({
       woundId: selectedWoundId,
       ph,
       ros,
@@ -93,9 +102,7 @@ export function HardwareSimulatorView() {
         : faultSuspect
           ? "电极高阻待核验"
           : "手动微调注入",
-    });
-    setFeedback({ ok: res.accepted, text: res.reason });
-  };
+    }));
 
   return (
     <div className="space-y-4">
@@ -105,7 +112,7 @@ export function HardwareSimulatorView() {
           <div className="flex items-center gap-2">
             <Zap className="w-4 h-4 text-brand" />
             <h3 className="text-sm font-semibold text-ink-primary">
-              四大答辩一键临床场景注入（全链路联动数字孪生 / 曲线 / LACS / 告警）
+              临床场景仿真
             </h3>
           </div>
           <DataProvenanceBadge kind="SIMULATED" />
@@ -116,7 +123,8 @@ export function HardwareSimulatorView() {
             <button
               key={card.key}
               type="button"
-              onClick={() => triggerScenario(card.key)}
+              disabled={injecting}
+              onClick={() => void inject(() => injectScenario(selectedWoundId, card.key))}
               className={cn(
                 "text-left rounded-2xl border p-3.5 transition-all space-y-1.5",
                 card.tone,
@@ -139,11 +147,7 @@ export function HardwareSimulatorView() {
         <div className="lg:col-span-5 rounded-2xl bg-surface border border-hairline shadow-clinical p-4 space-y-3.5">
           <div className="flex items-center justify-between">
             <h3 className="text-sm font-semibold text-ink-primary">五维手动微调与故障注入</h3>
-            <Switch
-              checked={autoStreamEnabled}
-              onCheckedChange={setAutoStreamEnabled}
-              label="3s 自动流式推送"
-            />
+            <SimulatorStreamSwitch />
           </div>
 
           <div className="space-y-2.5 text-xs">
@@ -220,6 +224,7 @@ export function HardwareSimulatorView() {
 
           {feedback ? (
             <div
+              role={feedback.ok ? "status" : "alert"}
               className={cn(
                 "rounded-xl px-3 py-2 text-xs font-medium flex items-center gap-2 border",
                 feedback.ok
@@ -236,7 +241,7 @@ export function HardwareSimulatorView() {
             </div>
           ) : null}
 
-          <Button size="md" className="w-full" onClick={triggerManualInject}>
+          <Button size="md" className="w-full" disabled={injecting} onClick={triggerManualInject}>
             <Play className="w-4 h-4" />
             <span>封装 20B 十六进制帧并注入流水线</span>
           </Button>
@@ -247,7 +252,7 @@ export function HardwareSimulatorView() {
           <div className="flex items-center justify-between gap-2 pb-2.5 border-b border-emerald-500/20">
             <div className="flex items-center gap-2 text-xs font-mono font-semibold text-emerald-300">
               <Terminal className="w-4 h-4" />
-              <span>HexFrameTerminal · 20B 0xAA55 CRC16-MODBUS 实时透传流</span>
+              <span>实时遥测数据帧</span>
             </div>
             <span className="text-[10px] font-mono text-emerald-400/80 tabular-nums">
               最近 {hexLogs.length} 帧
@@ -267,7 +272,7 @@ export function HardwareSimulatorView() {
               >
                 <div className="flex flex-wrap items-center justify-between gap-2 text-[10px]">
                   <span className="text-emerald-400 tabular-nums">
-                    [{formatShortTime(log.timestamp)}] {log.deviceUid} · seq #{log.seqNo}
+                    [{formatShortTime(log.timestamp)}] {log.deviceUid} · 序号 {log.seqNo}
                   </span>
                   <div className="flex items-center gap-1.5">
                     <span
@@ -278,12 +283,12 @@ export function HardwareSimulatorView() {
                           : "bg-red-500/30 text-red-200",
                       )}
                     >
-                      {log.crcValid ? "CRC16 OK" : "CRC16 FAIL · 422"}
+                      {log.crcValid ? "校验通过" : "校验失败"}
                     </span>
                     <span className="px-1.5 py-0.2 rounded bg-teal-500/15 text-teal-200">
-                      {log.dedupStatus}
+                      {log.dedupStatus === "ACCEPTED" ? "已接收" : "已拦截"}
                     </span>
-                    <span className="text-emerald-400/70 tabular-nums">{log.latencyMs}ms</span>
+                    {log.latencyMs != null && <span className="text-emerald-400/70 tabular-nums">{log.latencyMs}ms</span>}
                   </div>
                 </div>
                 <div className="text-emerald-200 tracking-wider break-all">

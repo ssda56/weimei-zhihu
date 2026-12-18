@@ -448,7 +448,7 @@ function PatientWoundView({
                   <span>医护换药安排</span>
                 </div>
                 <div className="text-sm font-bold text-brand tabular-nums">
-                  {formatFullDateTime(wound.nextDressingDueAt)}
+                  {wound.nextDressingDueAt ? formatFullDateTime(wound.nextDressingDueAt) : "暂无安排"}
                 </div>
                 <div className="text-[10px] text-ink-secondary">
                   临床医嘱复诊（与贴片 72h 上限独立）
@@ -669,14 +669,14 @@ function PatientWoundView({
         <div>
           <h1 className="text-xl font-bold text-ink-primary tracking-tight flex items-center gap-2">
             <Smartphone className="w-5 h-5 text-brand" />
-            <span>患者移动端双端联动预览 (390×844)</span>
+            <span>患者移动端预览</span>
           </h1>
           <p className="text-xs text-ink-secondary mt-0.5">
-            患者居家端模拟视图 · 触发一键求助后可在右上角医护分诊队列实时确认回执
+            此处提交的求助会发送至医护分诊队列。
           </p>
         </div>
         <Button size="sm" variant="secondary" onClick={() => setAlertSheetOpen(true)}>
-          打开医护分诊抽屉演示联动
+          打开医护分诊队列
         </Button>
       </div>
 

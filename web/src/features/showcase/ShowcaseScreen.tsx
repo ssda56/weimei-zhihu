@@ -22,6 +22,7 @@ import { USE_MOCK_DATA } from "@/api/service";
 import { MODEL_VERSION } from "@/api/mockData";
 import { useWoundAiStream } from "@/features/ai/useWoundAiStream";
 import {
+  CHARGING_LABELS,
   VERIFICATION_META,
   type AiPipelineStep,
   type AiChartSpec,
@@ -360,16 +361,16 @@ function WoundShowcase({
           data: [
             { value: 26.2, itemStyle: { color: "#94A3B8", borderRadius: [6, 6, 0, 0] } },
             {
-              value: latestKinetics?.lacsReleaseRatePct ?? 58,
+              value: latestKinetics?.lacsReleaseRatePct ?? "-",
               itemStyle: { color: "#4F46E5", borderRadius: [6, 6, 0, 0] },
             },
             { value: 86.3, itemStyle: { color: "#0EA5A4", borderRadius: [6, 6, 0, 0] } },
             {
-              value: latestKinetics?.zfmsPodActivity ?? 65,
+              value: latestKinetics?.zfmsPodActivity ?? "-",
               itemStyle: { color: "#D97706", borderRadius: [6, 6, 0, 0] },
             },
             {
-              value: latestKinetics?.zfmsSodActivity ?? 55,
+              value: latestKinetics?.zfmsSodActivity ?? "-",
               itemStyle: { color: "#10B981", borderRadius: [6, 6, 0, 0] },
             },
           ],
@@ -548,7 +549,7 @@ function WoundShowcase({
                 <BatteryCharging className="w-3 h-3 text-teal-clinical" />
                 MAX17048 {device?.batteryPct ?? "--"}% ({device?.batteryMv ?? "--"}mV)
               </span>
-              <span className="font-mono text-[10px]">{device?.chargingState}</span>
+              <span className="font-mono text-[10px]">{device ? CHARGING_LABELS[device.chargingState] : "--"}</span>
             </div>
           </div>
         </section>
@@ -606,7 +607,7 @@ function WoundShowcase({
               {latestValid?.rawRosDpvNa ?? "--"}nA) → 20B Hex+CRC16 → Kalman 滤波
             </span>
             <span className="px-1.5 py-0.2 rounded bg-brand-soft text-brand font-semibold shrink-0">
-              CRC OK
+              {latestValid?.rawHexFrame ? "已接收数据帧" : "暂无数据帧"}
             </span>
           </div>
         </SpotlightCard>
@@ -848,7 +849,7 @@ function WoundShowcase({
               </div>
               <div className="col-span-5 rounded-xl bg-[#071A16] border border-emerald-500/25 p-2.5 font-mono text-[10px] text-emerald-200 overflow-y-auto space-y-1.5">
                 <div className="text-emerald-400 font-bold">
-                  LIVE 20B 0xAA55 CRC16-MODBUS HEX STREAM
+                  实时遥测数据帧
                 </div>
                 {hexLogs.slice(0, 6).map((log) => (
                   <div
@@ -857,7 +858,7 @@ function WoundShowcase({
                   >
                     <div className="flex justify-between text-emerald-400/90 tabular-nums">
                       <span>{log.deviceUid} #{log.seqNo}</span>
-                      <span>{log.crcValid ? "CRC OK" : "422 FAIL"}</span>
+                      <span>{log.crcValid ? "校验通过" : "校验失败"}</span>
                     </div>
                     <div className="truncate text-emerald-200">{log.hexFrame}</div>
                   </div>

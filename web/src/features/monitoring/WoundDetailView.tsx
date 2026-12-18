@@ -17,6 +17,7 @@ import {
 import {
   type WoundRecord,
   CARE_EVENT_LABELS,
+  CHARGING_LABELS,
   EXUDATE_LEVEL_LABELS,
   VERIFICATION_META,
   WOUND_STAGE_LABELS,
@@ -724,7 +725,7 @@ function WoundDetail({ wound }: { wound: WoundRecord }) {
                 </div>
                 <div className="flex justify-between">
                   <span className="text-ink-secondary">TP4056 充电状态</span>
-                  <span className="font-mono">{device ? { CHARGING: "充电中", FULL: "已充满", DISCHARGING: "放电中" }[device.chargingState] : "--"}</span>
+                  <span className="font-mono">{device ? CHARGING_LABELS[device.chargingState] : "--"}</span>
                 </div>
               </div>
 
@@ -984,7 +985,7 @@ function WoundDetail({ wound }: { wound: WoundRecord }) {
                 </tr>
               </thead>
               <tbody className="divide-y divide-hairline">
-                {[...allReadings]
+                {allReadings.filter((r) => r.sessionId === viewedSession?.id)
                   .reverse()
                   .slice(0, 12)
                   .map((r) => (

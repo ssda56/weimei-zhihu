@@ -9,9 +9,8 @@ import {
   ShieldAlert,
 } from "lucide-react";
 import type { PatientRecord } from "@/api/types";
-import { Button, Switch } from "@/components/ui/Primitives";
+import { Button } from "@/components/ui/Primitives";
 import { formatFullDateTime } from "@/lib/formatters";
-import { useAuthStore } from "@/stores/authStore";
 import { useTelemetryStore } from "@/stores/telemetryStore";
 import { cn } from "@/lib/utils";
 
@@ -39,15 +38,12 @@ export function PatientSosFlow({
   woundId: number;
   patient: PatientRecord | undefined;
 }) {
-  const user = useAuthStore((s) => s.user);
   const alerts = useTelemetryStore((s) => s.alerts);
   const submitPatientSos = useTelemetryStore((s) => s.submitPatientSos);
-  const acknowledgeAlert = useTelemetryStore((s) => s.acknowledgeAlert);
 
   const [phase, setPhase] = useState<SosPhase>("IDLE");
-  const [selectedTags, setSelectedTags] = useState<string[]>(["创面明显跳痛"]);
+  const [selectedTags, setSelectedTags] = useState<string[]>([]);
   const [note, setNote] = useState("");
-  const [simulateFailure, setSimulateFailure] = useState(false);
   const [activeAlertId, setActiveAlertId] = useState<number | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [elapsedSec, setElapsedSec] = useState(0);
@@ -84,7 +80,7 @@ export function PatientSosFlow({
     );
   };
 
-  const handleSubmit = async (retryForceSuccess = false) => {
+  const handleSubmit = async () => {
     setPhase("SUBMITTING");
     setErrorMsg(null);
     setElapsedSec(0);
@@ -93,14 +89,11 @@ export function PatientSosFlow({
         woundId,
         symptomTags: selectedTags,
         note,
-        simulateFailure: retryForceSuccess ? false : simulateFailure,
       });
       setActiveAlertId(created.id);
       setPhase("SUBMITTED");
-    } catch (err) {
-      setErrorMsg(
-        err instanceof Error ? err.message : "网络异常，SOS 提交失败。",
-      );
+    } catch {
+      setErrorMsg("未能确认求助已送达，请检查网络后重试或直接联系医护。");
       setPhase("FAILED");
     }
   };
@@ -108,6 +101,7 @@ export function PatientSosFlow({
   const resetFlow = () => {
     setPhase("IDLE");
     setActiveAlertId(null);
+    setSelectedTags([]);
     setErrorMsg(null);
     setElapsedSec(0);
     setNote("");
@@ -177,14 +171,6 @@ export function PatientSosFlow({
             className="w-full px-3 py-1.5 rounded-xl bg-white border border-red-200 text-xs focus:outline-none focus:border-red-500"
           />
 
-          <div className="flex items-center justify-between bg-white/80 rounded-xl px-2.5 py-1.5 border border-red-100">
-            <Switch
-              checked={simulateFailure}
-              onCheckedChange={setSimulateFailure}
-              label="演示弱网发送失败分支"
-            />
-          </div>
-
           <div className="flex gap-2">
             <Button
               size="sm"
@@ -198,7 +184,7 @@ export function PatientSosFlow({
               size="sm"
               variant="danger"
               className="flex-1"
-              onClick={() => void handleSubmit(false)}
+              onClick={() => void handleSubmit()}
             >
               确认发送 SOS
             </Button>
@@ -233,26 +219,7 @@ export function PatientSosFlow({
             </div>
             <div>症状标签：{selectedTags.join("、") || "紧急呼叫"}</div>
           </div>
-          <div className="flex items-center justify-between gap-2 pt-1 border-t border-amber-200/80">
-            <span className="text-[10px] text-amber-800">
-              医护在分诊队列点击「确认」后此处立即变绿
-            </span>
-            {user?.role === "DOCTOR" && activeAlertId ? (
-              <button
-                type="button"
-                onClick={() =>
-                  acknowledgeAlert(
-                    activeAlertId,
-                    user.userId,
-                    user.fullName,
-                  )
-                }
-                className="px-2 py-1 rounded-lg bg-emerald-600 text-white text-[10px] font-semibold hover:bg-emerald-700 shrink-0"
-              >
-                演示医护立即确认
-              </button>
-            ) : null}
-          </div>
+          <p className="text-[10px] text-amber-800">医护确认后将在此显示回执。</p>
         </div>
       ) : null}
 
@@ -276,7 +243,7 @@ export function PatientSosFlow({
             <div>
               确认医护：
               <span className="font-semibold">
-                {liveAlert?.acknowledgedByName ?? "林舒言 副主任医师"}
+                {liveAlert?.acknowledgedByName ?? "未提供"}
               </span>
             </div>
             <div>
@@ -284,11 +251,11 @@ export function PatientSosFlow({
               <span className="font-mono">
                 {liveAlert?.acknowledgedAt
                   ? formatFullDateTime(liveAlert.acknowledgedAt)
-                  : formatFullDateTime(new Date().toISOString())}
+                  : "未提供"}
               </span>
             </div>
             <p className="text-emerald-800">
-              值班医护已收到您的症状反馈，即将通过电话与您联系，请保持手机畅通并静卧观察。
+              请保持手机畅通，以便医护联系。
             </p>
           </div>
         </div>
@@ -301,7 +268,7 @@ export function PatientSosFlow({
             <ShieldAlert className="w-4 h-4 text-red-600 shrink-0 mt-0.5" />
             <div>
               <div className="text-xs font-bold text-red-900">SOS 发送失败</div>
-              <p className="text-[11px] text-red-800 mt-0.5">{errorMsg}</p>
+              <p role="alert" className="text-[11px] text-red-800 mt-0.5">{errorMsg}</p>
             </div>
           </div>
 
@@ -310,13 +277,13 @@ export function PatientSosFlow({
             <div className="tabular-nums">
               • 科室 24h 值班电话：
               <span className="font-semibold">
-                {patient?.departmentPhone ?? "021-64041990 转 312"}
+                {patient?.departmentPhone || "未登记"}
               </span>
             </div>
             <div className="tabular-nums">
               • 紧急联系人：
               <span className="font-semibold">
-                {patient?.emergencyContact ?? "家属联系电话"}
+                {patient?.emergencyContact || "未登记"}
               </span>
             </div>
             <div className="text-red-700 font-semibold">
@@ -329,7 +296,7 @@ export function PatientSosFlow({
               size="sm"
               variant="danger"
               className="flex-1"
-              onClick={() => void handleSubmit(true)}
+              onClick={() => void handleSubmit()}
             >
               <RefreshCw className="w-3.5 h-3.5" />
               <span>一键重试发送</span>

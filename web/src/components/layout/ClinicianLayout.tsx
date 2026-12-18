@@ -19,7 +19,8 @@ import {
 } from "lucide-react";
 import { USE_MOCK_DATA } from "@/api/service";
 import { PatchLogoMark } from "@/components/brand/BrandMotifs";
-import { Sheet, Switch } from "@/components/ui/Primitives";
+import { SimulatorStreamSwitch } from "@/features/digital-twin/SimulatorStreamSwitch";
+import { Sheet } from "@/components/ui/Primitives";
 import { LiveTriageQueue } from "@/features/alerts/LiveTriageQueue";
 import { useAuthStore } from "@/stores/authStore";
 import { useTelemetryStore } from "@/stores/telemetryStore";
@@ -38,7 +39,6 @@ export function ClinicianLayout() {
   const alerts = useTelemetryStore((s) => s.alerts);
   const wsConnected = useTelemetryStore((s) => s.wsConnected);
   const autoStreamEnabled = useTelemetryStore((s) => s.autoStreamEnabled);
-  const setAutoStreamEnabled = useTelemetryStore((s) => s.setAutoStreamEnabled);
   const tickLiveTelemetry = useTelemetryStore((s) => s.tickLiveTelemetry);
 
   const selectedWoundId = useUiStore((s) => s.selectedWoundId);
@@ -339,11 +339,7 @@ export function ClinicianLayout() {
               />
               <span>{wsConnected ? "遥测在线" : "遥测已断开"}</span>
               <span className="text-hairline">|</span>
-              <Switch
-                checked={autoStreamEnabled}
-                onCheckedChange={setAutoStreamEnabled}
-                label="3s 实时流"
-              />
+              <SimulatorStreamSwitch />
             </div>
 
             <button

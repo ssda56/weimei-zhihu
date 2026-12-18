@@ -1,9 +1,8 @@
+import { useState } from "react";
 import { AlertTriangle, BellRing, CheckCircle2, PhoneCall, ShieldCheck } from "lucide-react";
 import { useNavigate } from "react-router-dom";
-import type { AlertRecord } from "@/api/types";
 import { Button } from "@/components/ui/Primitives";
 import { formatFullDateTime, formatRelativeMinutes } from "@/lib/formatters";
-import { useAuthStore } from "@/stores/authStore";
 import { useTelemetryStore } from "@/stores/telemetryStore";
 import { cn } from "@/lib/utils";
 
@@ -14,7 +13,8 @@ interface LiveTriageQueueProps {
 
 export function LiveTriageQueue({ compact = false, onNavigate }: LiveTriageQueueProps) {
   const navigate = useNavigate();
-  const user = useAuthStore((s) => s.user);
+  const [error, setError] = useState("");
+  const pending = useTelemetryStore((s) => s.pendingAlerts);
   const alerts = useTelemetryStore((s) => s.alerts);
   const acknowledgeAlert = useTelemetryStore((s) => s.acknowledgeAlert);
   const resolveAlert = useTelemetryStore((s) => s.resolveAlert);
@@ -22,12 +22,17 @@ export function LiveTriageQueue({ compact = false, onNavigate }: LiveTriageQueue
   const openAndAck = alerts.filter((a) => a.status !== "RESOLVED");
   const resolved = alerts.filter((a) => a.status === "RESOLVED").slice(0, 4);
 
-  const handleAck = (alert: AlertRecord) => {
-    acknowledgeAlert(
-      alert.id,
-      user?.userId ?? 1,
-      user?.fullName ?? "林舒言 副主任医师",
-    );
+  const handleAction = async (id: number, action: "ack" | "resolve") => {
+    if (pending[id]) return;
+    setError("");
+    try {
+      if (action === "ack") await acknowledgeAlert(id);
+      else await resolveAlert(id);
+    } catch {
+      setError(action === "ack"
+        ? "告警确认失败，请检查网络连接后重试。"
+        : "告警解除失败，请检查网络连接后重试。");
+    }
   };
 
   return (
@@ -42,6 +47,10 @@ export function LiveTriageQueue({ compact = false, onNavigate }: LiveTriageQueue
         </span>
       </div>
 
+      {error && (
+        <p role="alert" className="rounded-xl bg-red-50 text-red-800 p-3 text-xs">{error}</p>
+      )}
+
       {openAndAck.length === 0 ? (
         <div className="rounded-xl bg-subtle/60 border border-hairline p-5 text-center space-y-1.5">
           <ShieldCheck className="w-7 h-7 text-brand mx-auto" />
@@ -53,6 +62,7 @@ export function LiveTriageQueue({ compact = false, onNavigate }: LiveTriageQueue
       ) : (
         <div className="space-y-2.5">
           {openAndAck.map((alert) => {
+            const busy = pending[alert.id];
             const isSos = alert.alertType === "SOS";
             const isCritical = alert.severity === "CRITICAL";
             const isAck = alert.status === "ACKNOWLEDGED";
@@ -118,11 +128,11 @@ export function LiveTriageQueue({ compact = false, onNavigate }: LiveTriageQueue
                   ) : null}
                 </div>
 
-                {isAck && alert.acknowledgedByName ? (
+                {isAck ? (
                   <div className="rounded-lg bg-emerald-50 border border-emerald-200 px-2.5 py-1.5 text-[11px] text-emerald-800 flex items-center justify-between gap-2">
                     <span className="inline-flex items-center gap-1 font-medium">
                       <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600" />
-                      已确认 · {alert.acknowledgedByName}
+                      已确认{alert.acknowledgedByName && " · " + alert.acknowledgedByName}
                     </span>
                     <span className="tabular-nums text-[10px] opacity-80">
                       {alert.acknowledgedAt ? formatFullDateTime(alert.acknowledgedAt) : ""}
@@ -135,19 +145,21 @@ export function LiveTriageQueue({ compact = false, onNavigate }: LiveTriageQueue
                     <Button
                       size="xs"
                       variant={isSos ? "danger" : "primary"}
-                      onClick={() => handleAck(alert)}
+                      disabled={!!busy}
+                      onClick={() => void handleAction(alert.id, "ack")}
                       className="flex-1"
                     >
-                      确认接警
+                      {busy === "ACKNOWLEDGED" ? "正在确认…" : "确认接警"}
                     </Button>
                   ) : null}
                   <Button
                     size="xs"
                     variant="outline"
-                    onClick={() => resolveAlert(alert.id)}
+                    disabled={!!busy}
+                    onClick={() => void handleAction(alert.id, "resolve")}
                     className="flex-1"
                   >
-                    解除告警
+                    {busy === "RESOLVED" ? "正在解除…" : "解除告警"}
                   </Button>
                 </div>
               </div>

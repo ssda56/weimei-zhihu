@@ -243,9 +243,10 @@ export async function injectSimulatorApi(payload: {
       inject_bad_crc: Boolean(payload.injectBadCrc),
     }),
   });
-  const mapped = raw.reading ? mapReading(raw.reading as Record<string, unknown>) : undefined;
+  const reading = raw.reading as Record<string, unknown> | undefined;
+  const mapped = reading ? mapReading({ ...reading, kinetics: raw.kinetics ?? reading.kinetics }) : undefined;
   return {
-    accepted: Boolean(raw.accepted),
+    accepted: raw.accepted === true,
     deduplicated: Boolean(raw.deduplicated),
     rawHexFrame: String(raw.raw_hex_frame ?? ""),
     seqNo: Number(raw.seq_no ?? 0),
@@ -258,15 +259,18 @@ export async function injectSimulatorApi(payload: {
 
 export async function toggleSimulatorStreamApi(
   action: "start" | "stop",
-  woundId?: number,
-  scenario: SimulatorScenario = "NORMAL_HEALING",
-): Promise<void> {
-  const token = currentToken();
-  await apiFetch("/simulator/stream", {
+  woundId: number,
+  deviceUid: string,
+): Promise<string[]> {
+  const result = await apiFetch<{ active_devices: string[] }>("/simulator/stream", {
     method: "POST",
-    token,
-    body: JSON.stringify({ action, wound_id: woundId, scenario, interval_seconds: 3.0 }),
+    token: currentToken(),
+    body: JSON.stringify({ action, wound_id: woundId, device_uid: deviceUid, interval_seconds: 3.0 }),
   });
+  if (!Array.isArray(result.active_devices) || result.active_devices.includes(deviceUid) !== (action === "start")) {
+    throw new Error("设备推送状态未确认");
+  }
+  return result.active_devices;
 }
 
 export async function updateAlertStatusApi(
