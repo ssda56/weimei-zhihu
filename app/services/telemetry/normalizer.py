@@ -210,15 +210,20 @@ class TelemetryNormalizer:
         calibrated = calibrate_frame(frame)
         overall_quality, metric_quality, flags = evaluate_quality(frame, calibrated)
 
-        # Only feed non-INVALID metric values into the session's Kalman filter to prevent poisoning.
+        # Whole-frame INVALID readings must never initialize or update any Kalman state;
+        # preserve calibrated raw values across all 6 metrics while keeping per-metric quality tags.
         filtered: dict[str, float] = {}
-        for key, spec in METRIC_REGISTRY.items():
-            raw_phys = calibrated[key]
-            if metric_quality[key] == QualityStatus.INVALID:
-                filtered[key] = round(raw_phys, spec.precision)
-            else:
-                smoothed = self.kalman_bank.filter_value(session_id, key, raw_phys)
-                filtered[key] = round(smoothed, spec.precision)
+        if overall_quality == QualityStatus.INVALID:
+            for key, spec in METRIC_REGISTRY.items():
+                filtered[key] = round(calibrated[key], spec.precision)
+        else:
+            for key, spec in METRIC_REGISTRY.items():
+                raw_phys = calibrated[key]
+                if metric_quality[key] == QualityStatus.INVALID:
+                    filtered[key] = round(raw_phys, spec.precision)
+                else:
+                    smoothed = self.kalman_bank.filter_value(session_id, key, raw_phys)
+                    filtered[key] = round(smoothed, spec.precision)
 
         recorded_at = frame.captured_at or envelope.captured_at or envelope.received_at
 
