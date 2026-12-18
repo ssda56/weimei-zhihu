@@ -329,12 +329,13 @@ async def _synthesize_draft_via_llm(
     }
 
     system_prompt = (
-        "You are the Verify-Before-Emit clinical wound decision synthesizer for Weimei Zhihu. "
-        "Output ONLY valid JSON matching StructuredClinicalDraft: "
+        "You are the clinical wound decision synthesizer for Weimei Zhihu. "
+        "Keep thinking very brief. Output ONLY compact valid JSON matching: "
         '{"claims": [{"statement": str, "claim_type": '
         '"OBSERVATION"|"TREND"|"FORECAST"|"CARE_ADVICE", '
         '"metric_refs": [{"metric_key": str, "value": float, "unit": str, '
         '"time_window": str}], "citation_ids": [int]}], "summary_md": str}. '
+        "Include 2-4 concise claims and concise Chinese Markdown in summary_md. "
         "Rules: (1) Use exact numbers & units from GroundTruth; "
         "(2) Only cite existing citation_ids; "
         "(3) Never make definitive diagnoses, prescription dosing orders, "
@@ -371,14 +372,22 @@ async def _synthesize_draft_via_llm(
                 json=payload,
             )
             resp.raise_for_status()
-            raw_content = resp.json()["choices"][0]["message"]["content"]
+            raw_content = resp.json()["choices"][0]["message"].get("content") or ""
             cleaned = re.sub(
                 r"^```(?:json)?|```$", "", raw_content.strip(), flags=re.MULTILINE
             ).strip()
+            start_idx = cleaned.find("{")
+            end_idx = cleaned.rfind("}")
+            if start_idx != -1 and end_idx > start_idx:
+                cleaned = cleaned[start_idx : end_idx + 1]
             draft = StructuredClinicalDraft.model_validate(json.loads(cleaned))
             return draft, settings.ai_model
     except Exception as exc:
-        logger.warning("ai_draft_llm_fallback_local", error=str(exc))
+        logger.warning(
+            "ai_draft_llm_fallback_local",
+            exc_type=type(exc).__name__,
+            error=str(exc),
+        )
         return _build_local_clinical_draft(question, gt), "local-deterministic-v1"
 
 
