@@ -1,20 +1,22 @@
 """ORM entities for 微酶智护 (`weimei_db` — 16 canonical clinical, IoT, AI & RAG tables)."""
 
 from datetime import datetime
+from typing import Any
 
 from sqlalchemy import (
     Boolean,
+    CheckConstraint,
     DateTime,
     Float,
     ForeignKey,
     Index,
     Integer,
+    SmallInteger,
     String,
     Text,
     UniqueConstraint,
-    text,
 )
-from sqlalchemy.orm import Mapped, mapped_column, relationship
+from sqlalchemy.orm import Mapped, mapped_column, relationship, validates
 
 from app.models.base import AutoBigInt, Base, now_mysql_naive
 
@@ -199,6 +201,12 @@ class Patch(Base):
     expires_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
 
 
+def _default_active_flag(context: Any) -> int | None:
+    """Compute `active_flag` (1 for ACTIVE, None otherwise) from INSERT parameters."""
+    params = context.get_current_parameters()
+    return 1 if params.get("status", "ACTIVE") == "ACTIVE" else None
+
+
 class MonitoringSession(Base):
     """Ternary association binding a Wound + reusable Device + disposable Patch."""
 
@@ -206,17 +214,12 @@ class MonitoringSession(Base):
     __table_args__ = (
         Index("idx_session_wound_status", "wound_id", "status"),
         Index("idx_session_device_status", "device_id", "status"),
-        Index(
-            "uq_active_session_wound",
-            "wound_id",
-            unique=True,
-            sqlite_where=text("status = 'ACTIVE'"),
-        ),
-        Index(
-            "uq_active_session_device",
-            "device_id",
-            unique=True,
-            sqlite_where=text("status = 'ACTIVE'"),
+        UniqueConstraint("wound_id", "active_flag", name="uq_active_session_wound"),
+        UniqueConstraint("device_id", "active_flag", name="uq_active_session_device"),
+        CheckConstraint(
+            "(status = 'ACTIVE' AND active_flag = 1) "
+            "OR (status <> 'ACTIVE' AND active_flag IS NULL)",
+            name="ck_session_active_flag",
         ),
     )
 
@@ -233,6 +236,9 @@ class MonitoringSession(Base):
     status: Mapped[str] = mapped_column(
         String(16), nullable=False, default="ACTIVE"
     )  # ACTIVE | CLOSED
+    active_flag: Mapped[int | None] = mapped_column(
+        SmallInteger, nullable=True, default=_default_active_flag
+    )  # 1 while ACTIVE, NULL when CLOSED (portable single-ACTIVE unique constraint)
     started_at: Mapped[datetime] = mapped_column(
         DateTime, nullable=False, default=now_mysql_naive
     )
@@ -241,6 +247,12 @@ class MonitoringSession(Base):
         String(32), nullable=True
     )  # PATCH_CHANGE | HEALED | DEVICE_SWAP
     cumulative_lacs_release_pct: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
+
+    @validates("status")
+    def _sync_active_flag(self, _key: str, value: str) -> str:
+        """Keep `active_flag` synchronized with `status` for DB unique constraints."""
+        self.active_flag = 1 if value == "ACTIVE" else None
+        return value
 
     wound: Mapped["Wound"] = relationship(back_populates="monitoring_sessions")
     device: Mapped["Device"] = relationship()
