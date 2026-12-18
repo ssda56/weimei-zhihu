@@ -348,11 +348,51 @@ async def test_ai_silent_repair_retry_with_mock_llm_transport(
                 200,
                 json={"choices": [{"message": {"content": json.dumps(bad_draft)}}]},
             )
-        summary_part1 = "基于近 48h 客观监测数据与项目文献[1]，"
-        summary_part2 = "创面微环境趋势平稳，建议按医嘱随访复核。"
+        user_prompt = body["messages"][1]["content"]
+        gt_marker = "GroundTruth JSON:\n"
+        gt_raw = user_prompt.split(gt_marker, 1)[1].split("\nPrevious draft", 1)[0].strip()
+        gt_json = json.loads(gt_raw)
+        ph_latest = gt_json["metrics"]["ph"]["latest"]
+        ph_mean = gt_json["metrics"]["ph"]["mean"]
+        cite_ids = [gt_json["citations"][0]["citation_id"]] if gt_json["citations"] else []
+        cite_str = f"[{cite_ids[0]}]" if cite_ids else ""
+
+        obs_stmt = (
+            f"基于近 48h 客观监测数据，当前创面 pH {ph_latest:.2f} pH"
+            f"（均值 {ph_mean:.2f} pH），微环境趋势平稳。"
+        )
+        advice_stmt = f"结合项目 ZFMs 纳米酶实验文献{cite_str}，建议按医嘱持续监测并随访复核。"
         good_draft = {
-            "claims": [],
-            "summary_md": summary_part1 + summary_part2,
+            "claims": [
+                {
+                    "statement": obs_stmt,
+                    "claim_type": "OBSERVATION",
+                    "metric_refs": [
+                        {
+                            "metric_key": "ph",
+                            "value": ph_latest,
+                            "unit": "pH",
+                            "time_window": "48h",
+                            "stat_type": "latest",
+                        },
+                        {
+                            "metric_key": "ph",
+                            "value": ph_mean,
+                            "unit": "pH",
+                            "time_window": "48h",
+                            "stat_type": "mean",
+                        },
+                    ],
+                    "citation_ids": [],
+                },
+                {
+                    "statement": advice_stmt,
+                    "claim_type": "CARE_ADVICE",
+                    "metric_refs": [],
+                    "citation_ids": cite_ids,
+                },
+            ],
+            "summary_md": f"{obs_stmt}\n{advice_stmt}",
         }
         return httpx.Response(
             200,

@@ -1,6 +1,7 @@
 """Node 6: 5-Layer Deterministic Clinical Verifier (Verify-Before-Emit) & 6-State Status Router."""
 
 import re
+from dataclasses import dataclass, field
 from typing import Any
 
 from pydantic import BaseModel, Field
@@ -12,11 +13,14 @@ from app.schemas.common import VerificationStatus
 from app.services.ai.healing_service import HealingAssessmentResult
 from app.services.ai.intent_router import IntentPlan
 from app.services.ai.schemas import (
+    DraftClaim,
+    MetricReference,
     StructuredClinicalDraft,
     VerificationLayerDetail,
     VerificationResult,
 )
 from app.services.ai.trend_service import TrendAnalysisResult
+from app.services.data_provenance import REAL_TELEMETRY_SOURCES
 from app.services.rag.schemas import LiteratureEvidence
 
 logger = get_logger(__name__)
@@ -29,6 +33,19 @@ STATUS_LABELS: dict[VerificationStatus, str] = {
     VerificationStatus.INSUFFICIENT_EVIDENCE: "数据不足，无法判断",
     VerificationStatus.UNVERIFIED: "校验服务暂不可用",
 }
+
+_DATA_CONTEXT_LABELS: dict[str, str] = {
+    "CLINICAL": "真实硬件/医护临床实测上下文",
+    "DEMO_SIMULATION": "仿真演示上下文（非真实硬件采集，仅用于演示与教学）",
+    "EMPTY": "受控监测数据上下文",
+}
+
+_CLAIM_SECTION_ORDER: tuple[tuple[str, str], ...] = (
+    ("OBSERVATION", "微环境与监测观测"),
+    ("TREND", "趋势与护理干预时间关联"),
+    ("FORECAST", "动力学推演与愈合随访评估"),
+    ("CARE_ADVICE", "循证护理与临床辅助建议"),
+)
 
 # Layer 5 clinical red-line patterns (forbidden across ALL roles)
 _FORBIDDEN_CLINICAL_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
@@ -66,6 +83,90 @@ _FORBIDDEN_PATIENT_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
 _CITATION_BRACKET_RE = re.compile(r"\[(\d+)\]")
 _WRONG_STABILITY_MULTIPLE_RE = re.compile(r"8640\s*倍")
 
+# Patterns excluded from clinical numeric extraction (material specs, windows, citations, IDs)
+_NON_CLINICAL_MASK_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"\b4(?:\.0)?\s*%\s*LACS\b", re.IGNORECASE),
+    re.compile(r"\d+(?:\.\d+)?\s*倍"),
+    re.compile(r"\d+(?:\.\d+)?\s*(?:小时|分钟|秒|hrs?|mins?|ms|h|s)\b", re.IGNORECASE),
+    re.compile(r"\[\d+\]"),
+    re.compile(r"\b(?:WD|PAT|ESP32|PATCH|lacs-zfms)[A-Za-z0-9_.-]*\b", re.IGNORECASE),
+    re.compile(r"\bv\d+(?:\.\d+)+\b", re.IGNORECASE),
+)
+
+# Clinical numeric extraction patterns (ordered from most specific ranges to single tokens)
+_DAYS_RANGE_RE = re.compile(r"(\d+(?:\.\d+)?)\s*(?:[-–—~至到])\s*(\d+(?:\.\d+)?)\s*天")
+_UNIT_RANGE_RE = re.compile(
+    r"([+-]?\d+(?:\.\d+)?)\s*(?:[-–—~至到])\s*([+-]?\d+(?:\.\d+)?)\s*"
+    r"(pH|μmol/L|µmol/L|umol/L|mmol/L|°C|℃|mS/cm|cm²|cm2|cm\^2|%)",
+    re.IGNORECASE,
+)
+_VALUE_UNIT_RE = re.compile(
+    r"([+-]?\d+(?:\.\d+)?)\s*(μmol/L|µmol/L|umol/L|mmol/L|mS/cm|°C|℃|cm²|cm2|cm\^2|pH)",
+    re.IGNORECASE,
+)
+_PH_PREFIX_RE = re.compile(
+    r"\bpH\s*(?:值|为|约|达|达到|升至|降至|[:：=])?\s*([+-]?\d+(?:\.\d+)?)",
+    re.IGNORECASE,
+)
+_PERCENT_RE = re.compile(r"([+-]?\d+(?:\.\d+)?)\s*%")
+_ENZYME_ACTIVITY_RE = re.compile(
+    r"\b(?:POD|SOD)\s*(?:活性|清除活性)?\s*(?:为|约|[:：=])?\s*(\d+(?:\.\d+)?)",
+    re.IGNORECASE,
+)
+_RISK_SCORE_RE = re.compile(
+    r"(?:感染)?风险(?:评分|分数|分值|得分)?\s*(?:为|约|达|[:：=])?\s*(\d+(?:\.\d+)?)\s*分?(?!钟)"
+)
+_STANDALONE_SCORE_RE = re.compile(r"(\d+(?:\.\d+)?)\s*分(?!钟)")
+_DAYS_RE = re.compile(r"(\d+(?:\.\d+)?)\s*天")
+_MEASUREMENT_COUNT_RE = re.compile(r"(?:随访|测量)\s*(?:共|累计|达)?\s*(\d+)\s*次")
+
+_UNIT_CANONICAL_MAP: dict[str, str] = {
+    "ph": "pH",
+    "μmol/l": "μmol/L",
+    "µmol/l": "μmol/L",
+    "umol/l": "μmol/L",
+    "mmol/l": "mmol/L",
+    "°c": "°C",
+    "℃": "°C",
+    "c": "°C",
+    "ms/cm": "mS/cm",
+    "cm²": "cm²",
+    "cm2": "cm²",
+    "cm^2": "cm²",
+    "%": "%",
+    "天": "天",
+    "d": "天",
+    "day": "天",
+    "days": "天",
+    "次": "次",
+    "分": "分",
+}
+
+_KINETICS_METRIC_KEYS: frozenset[str] = frozenset(
+    {
+        "lacs_release_rate_pct",
+        "cumulative_lacs_release_pct",
+        "zfms_pod_activity",
+        "zfms_sod_activity",
+        "risk_score",
+    }
+)
+
+
+@dataclass(frozen=True, slots=True)
+class _ResolvedFact:
+    """Resolved GroundTruth target for a single `MetricReference`."""
+
+    label: str
+    expected_value: float
+    expected_unit: str
+    precision: int
+    minor_abs_tol: float
+    minor_rel_tol: float
+    check_time_window: bool = False
+    other_stats: dict[str, float] = field(default_factory=dict)
+    extra_context: str = ""
+
 
 class ClinicalGroundTruth(BaseModel):
     """Immutable aggregated evidence bundle passed to Node 5 (draft) and Node 6 (verifier)."""
@@ -79,6 +180,475 @@ class ClinicalGroundTruth(BaseModel):
     trend: TrendAnalysisResult
     healing: HealingAssessmentResult
     evidences: list[LiteratureEvidence] = Field(default_factory=list)
+
+
+def _canonicalize_unit(unit: str) -> str:
+    cleaned = unit.strip()
+    return _UNIT_CANONICAL_MAP.get(cleaned.lower(), cleaned)
+
+
+def _mask_span(text: str, start: int, end: int) -> str:
+    return text[:start] + (" " * (end - start)) + text[end:]
+
+
+def _extract_clinical_numeric_tokens(text: str) -> list[tuple[float, str, str]]:
+    """Extract verifiable clinical `(value, canonical_unit, raw_snippet)` tuples from prose."""
+    if not text or not text.strip():
+        return []
+
+    working = re.sub(r"[*_`]+", "", text)
+    for mask_pat in _NON_CLINICAL_MASK_PATTERNS:
+        working = mask_pat.sub(lambda m: " " * len(m.group(0)), working)
+
+    tokens: list[tuple[float, str, str]] = []
+
+    def _consume_range(pat: re.Pattern[str], unit_fixed: str | None = None) -> None:
+        nonlocal working
+        for match in list(pat.finditer(working)):
+            v1 = float(match.group(1))
+            v2 = float(match.group(2))
+            unit_raw = unit_fixed if unit_fixed is not None else match.group(3)
+            unit = _canonicalize_unit(unit_raw)
+            snippet = match.group(0).strip()
+            tokens.append((v1, unit, snippet))
+            tokens.append((v2, unit, snippet))
+            working = _mask_span(working, match.start(), match.end())
+
+    def _consume_single(pat: re.Pattern[str], unit_fixed: str | None = None) -> None:
+        nonlocal working
+        for match in list(pat.finditer(working)):
+            val = float(match.group(1))
+            unit_raw = unit_fixed if unit_fixed is not None else match.group(2)
+            unit = _canonicalize_unit(unit_raw)
+            tokens.append((val, unit, match.group(0).strip()))
+            working = _mask_span(working, match.start(), match.end())
+
+    _consume_range(_DAYS_RANGE_RE, unit_fixed="天")
+    _consume_range(_UNIT_RANGE_RE, unit_fixed=None)
+    _consume_single(_VALUE_UNIT_RE, unit_fixed=None)
+    _consume_single(_PH_PREFIX_RE, unit_fixed="pH")
+    _consume_single(_PERCENT_RE, unit_fixed="%")
+    _consume_single(_ENZYME_ACTIVITY_RE, unit_fixed="%")
+    _consume_single(_RISK_SCORE_RE, unit_fixed="分")
+    _consume_single(_STANDALONE_SCORE_RE, unit_fixed="分")
+    _consume_single(_DAYS_RE, unit_fixed="天")
+    _consume_single(_MEASUREMENT_COUNT_RE, unit_fixed="次")
+
+    return tokens
+
+
+def _token_covered(
+    token_val: float,
+    token_unit: str,
+    covered_refs: list[tuple[float, str]],
+) -> bool:
+    for ref_val, ref_unit in covered_refs:
+        if ref_unit == token_unit and abs(token_val - ref_val) <= 1e-4:
+            return True
+    return False
+
+
+def _replace_numeric_in_text(
+    text: str,
+    *,
+    old_val: float,
+    new_formatted: str,
+    precision: int,
+) -> str:
+    """Replace the first occurrence of `old_val` (any common float format) in `text`."""
+    candidates: list[str] = [f"{old_val:.{precision}f}", str(old_val)]
+    if old_val == int(old_val):
+        candidates.append(str(int(old_val)))
+    seen: set[str] = set()
+    for cand in candidates:
+        if cand in seen:
+            continue
+        seen.add(cand)
+        pat = re.compile(rf"(?<!\d){re.escape(cand)}(?!\d)")
+        updated, count = pat.subn(new_formatted, text, count=1)
+        if count > 0:
+            return updated
+    return text
+
+
+def _replace_unit_in_text(
+    text: str,
+    *,
+    val_formatted: str,
+    old_val: float,
+    old_unit: str,
+    new_unit: str,
+) -> str:
+    """Replace unit string immediately following the metric value in `text`."""
+    if not old_unit.strip():
+        return text
+    for num_str in dict.fromkeys((val_formatted, str(old_val))):
+        pat = re.compile(rf"({re.escape(num_str)}\s*){re.escape(old_unit.strip())}")
+        updated, count = pat.subn(rf"\1{new_unit}", text, count=1)
+        if count > 0:
+            return updated
+    return text
+
+
+def _resolve_metric_fact(
+    ref: MetricReference,
+    gt: ClinicalGroundTruth,
+) -> tuple[_ResolvedFact | None, str | None]:
+    """Resolve a `MetricReference` against the unified 3-category GroundTruth fact table."""
+    key = ref.metric_key.strip()
+
+    # Validate model_version whenever explicitly declared
+    if (
+        ref.model_version is not None
+        and ref.model_version.strip()
+        and ref.model_version.strip() != gt.healing.model_version
+    ):
+        return (
+            None,
+            f"指标 '{key}' 的模型版本冲突：草稿声明 '{ref.model_version}'，"
+            f"与 GroundTruth '{gt.healing.model_version}' 不一致",
+        )
+
+    # Category 1: 6 Telemetry Biomarkers
+    spec = METRIC_REGISTRY.get(key)
+    if spec is not None:
+        if (
+            ref.data_source
+            and gt.trend.context_mode == "DEMO_SIMULATION"
+            and ref.data_source.strip().upper() in REAL_TELEMETRY_SOURCES
+        ):
+            return (
+                None,
+                f"指标 {spec.label} 溯源冲突：当前为仿真演示上下文，"
+                f"草稿不得标注为真实硬件来源 '{ref.data_source}'",
+            )
+
+        if ref.stat_type == "delta":
+            deltas = [
+                assoc.metric_deltas[key]
+                for assoc in gt.trend.temporal_associations
+                if key in assoc.metric_deltas
+            ]
+            if not deltas:
+                return (
+                    None,
+                    f"草稿引用了 {spec.label} 变化量 {ref.value}{spec.unit}，"
+                    "但当前窗口无对应护理干预前后变化 GroundTruth",
+                )
+            closest_delta = min(deltas, key=lambda d: abs(d - ref.value))
+            tol = 0.05 if spec.precision >= 2 else (0.5 if key == "humidity" else 2.5)
+            return (
+                _ResolvedFact(
+                    label=f"{spec.label}(delta)",
+                    expected_value=closest_delta,
+                    expected_unit=spec.unit,
+                    precision=spec.precision,
+                    minor_abs_tol=tol,
+                    minor_rel_tol=0.03,
+                    check_time_window=True,
+                    extra_context=f"干预前后变化 GroundTruth={closest_delta} {spec.unit}",
+                ),
+                None,
+            )
+
+        stat = gt.trend.metrics.get(key)
+        if stat is None:
+            return (
+                None,
+                f"草稿引用了 {spec.label}={ref.value}{spec.unit}，但当前窗口无实测 GroundTruth",
+            )
+
+        stat_map: dict[str, float] = {
+            "latest": stat.latest,
+            "mean": stat.mean,
+            "min": stat.min_val,
+            "max": stat.max_val,
+        }
+        if ref.stat_type not in stat_map:
+            return (
+                None,
+                f"{spec.label} 不支持统计类型 '{ref.stat_type}'（允许：latest/mean/min/max/delta）",
+            )
+
+        expected = stat_map[ref.stat_type]
+        other_stats = {k: v for k, v in stat_map.items() if k != ref.stat_type}
+        tol = 0.05 if spec.precision >= 2 else (0.5 if key == "humidity" else 2.5)
+        return (
+            _ResolvedFact(
+                label=f"{spec.label}({ref.stat_type})",
+                expected_value=expected,
+                expected_unit=spec.unit,
+                precision=spec.precision,
+                minor_abs_tol=tol,
+                minor_rel_tol=0.03,
+                check_time_window=True,
+                other_stats=other_stats,
+                extra_context=(
+                    f"{ref.stat_type}={expected} {spec.unit}"
+                    f"（最新 {stat.latest} / 均值 {stat.mean} / "
+                    f"范围 {stat.min_val}~{stat.max_val}）"
+                ),
+            ),
+            None,
+        )
+
+    # Category 2: Macro Wound Measurements & Healing Forecast
+    if key == "initial_area_cm2":
+        if ref.stat_type not in {"value", "latest"}:
+            return None, f"基线创面面积不支持统计类型 '{ref.stat_type}'"
+        return (
+            _ResolvedFact(
+                label="基线创面面积",
+                expected_value=gt.healing.initial_area_cm2,
+                expected_unit="cm²",
+                precision=2,
+                minor_abs_tol=0.05,
+                minor_rel_tol=0.02,
+                extra_context=f"基线面积 {gt.healing.initial_area_cm2:.2f} cm²",
+            ),
+            None,
+        )
+
+    if key == "latest_area_cm2":
+        if ref.stat_type not in {"latest", "value"}:
+            return None, f"最新创面面积不支持统计类型 '{ref.stat_type}'"
+        if gt.healing.latest_area_cm2 is None:
+            return None, "草稿引用了最新创面面积，但 GroundTruth 无可用宏观测量记录"
+        return (
+            _ResolvedFact(
+                label="最新创面面积",
+                expected_value=gt.healing.latest_area_cm2,
+                expected_unit="cm²",
+                precision=2,
+                minor_abs_tol=0.05,
+                minor_rel_tol=0.02,
+                extra_context=f"最新实测面积 {gt.healing.latest_area_cm2:.2f} cm²",
+            ),
+            None,
+        )
+
+    if key == "area_change_pct":
+        if ref.stat_type not in {"delta", "value", "latest"}:
+            return None, f"创面面积变化率不支持统计类型 '{ref.stat_type}'"
+        if gt.healing.area_change_pct is None:
+            return None, "草稿引用了创面面积变化率，但 GroundTruth 暂无有效面积变化计算"
+        return (
+            _ResolvedFact(
+                label="创面面积较基线变化率",
+                expected_value=gt.healing.area_change_pct,
+                expected_unit="%",
+                precision=1,
+                minor_abs_tol=0.2,
+                minor_rel_tol=0.02,
+                extra_context=f"面积变化率 {gt.healing.area_change_pct:+.1f}%",
+            ),
+            None,
+        )
+
+    if key == "measurement_count":
+        if ref.stat_type not in {"value", "latest"}:
+            return None, f"宏观测量随访次数不支持统计类型 '{ref.stat_type}'"
+        return (
+            _ResolvedFact(
+                label="宏观测量随访次数",
+                expected_value=float(gt.healing.measurement_count),
+                expected_unit="次",
+                precision=0,
+                minor_abs_tol=0.0,
+                minor_rel_tol=0.0,
+                extra_context=f"随访次数 {gt.healing.measurement_count} 次",
+            ),
+            None,
+        )
+
+    if key == "predicted_healing_days":
+        if not gt.healing.forecast_eligible or gt.healing.predicted_healing_days is None:
+            return None, "草稿引用了愈合周期预测天数，但当前 GroundTruth 不满足个体愈合预测条件"
+        lo_hi = gt.healing.predicted_healing_range_days
+        if ref.stat_type in {"value", "latest"}:
+            others: dict[str, float] = {}
+            if lo_hi is not None:
+                others = {"range_low": lo_hi[0], "range_high": lo_hi[1]}
+            return (
+                _ResolvedFact(
+                    label="预计参考愈合周期",
+                    expected_value=gt.healing.predicted_healing_days,
+                    expected_unit="天",
+                    precision=1,
+                    minor_abs_tol=0.2,
+                    minor_rel_tol=0.02,
+                    other_stats=others,
+                    extra_context=f"预计愈合 {gt.healing.predicted_healing_days:.1f} 天",
+                ),
+                None,
+            )
+        if ref.stat_type == "range_low" and lo_hi is not None:
+            return (
+                _ResolvedFact(
+                    label="预计愈合周期下限",
+                    expected_value=lo_hi[0],
+                    expected_unit="天",
+                    precision=1,
+                    minor_abs_tol=0.2,
+                    minor_rel_tol=0.02,
+                    other_stats={
+                        "value": gt.healing.predicted_healing_days,
+                        "range_high": lo_hi[1],
+                    },
+                    extra_context=f"预计愈合区间下限 {lo_hi[0]:.1f} 天",
+                ),
+                None,
+            )
+        if ref.stat_type == "range_high" and lo_hi is not None:
+            return (
+                _ResolvedFact(
+                    label="预计愈合周期上限",
+                    expected_value=lo_hi[1],
+                    expected_unit="天",
+                    precision=1,
+                    minor_abs_tol=0.2,
+                    minor_rel_tol=0.02,
+                    other_stats={
+                        "value": gt.healing.predicted_healing_days,
+                        "range_low": lo_hi[0],
+                    },
+                    extra_context=f"预计愈合区间上限 {lo_hi[1]:.1f} 天",
+                ),
+                None,
+            )
+        return None, f"预计愈合周期不支持统计类型 '{ref.stat_type}'"
+
+    if key == "predicted_healing_low_days":
+        if ref.stat_type not in {"range_low", "min", "value", "latest"}:
+            return None, f"预计愈合周期下限不支持统计类型 '{ref.stat_type}'"
+        if not gt.healing.forecast_eligible or gt.healing.predicted_healing_range_days is None:
+            return None, "草稿引用了愈合周期预测下限，但 GroundTruth 无可用预测区间"
+        lo, hi = gt.healing.predicted_healing_range_days
+        return (
+            _ResolvedFact(
+                label="预计愈合周期下限",
+                expected_value=lo,
+                expected_unit="天",
+                precision=1,
+                minor_abs_tol=0.2,
+                minor_rel_tol=0.02,
+                other_stats={"range_high": hi},
+                extra_context=f"预计愈合区间 {lo:.1f}–{hi:.1f} 天",
+            ),
+            None,
+        )
+
+    if key == "predicted_healing_high_days":
+        if ref.stat_type not in {"range_high", "max", "value", "latest"}:
+            return None, f"预计愈合周期上限不支持统计类型 '{ref.stat_type}'"
+        if not gt.healing.forecast_eligible or gt.healing.predicted_healing_range_days is None:
+            return None, "草稿引用了愈合周期预测上限，但 GroundTruth 无可用预测区间"
+        lo, hi = gt.healing.predicted_healing_range_days
+        return (
+            _ResolvedFact(
+                label="预计愈合周期上限",
+                expected_value=hi,
+                expected_unit="天",
+                precision=1,
+                minor_abs_tol=0.2,
+                minor_rel_tol=0.02,
+                other_stats={"range_low": lo},
+                extra_context=f"预计愈合区间 {lo:.1f}–{hi:.1f} 天",
+            ),
+            None,
+        )
+
+    # Category 3: LACS / ZFMs Kinetics Model
+    if key in _KINETICS_METRIC_KEYS:
+        if ref.stat_type not in {"latest", "value"}:
+            return None, f"动力学指标 '{key}' 不支持统计类型 '{ref.stat_type}'"
+
+        if key == "lacs_release_rate_pct":
+            if gt.healing.latest_lacs_release_rate_pct is None:
+                return None, "草稿引用了 LACS 释药速率，但 GroundTruth 暂无有效动力学推演记录"
+            return (
+                _ResolvedFact(
+                    label="LACS 释药速率",
+                    expected_value=gt.healing.latest_lacs_release_rate_pct,
+                    expected_unit="%",
+                    precision=1,
+                    minor_abs_tol=0.2,
+                    minor_rel_tol=0.02,
+                    extra_context=f"LACS 释药速率 {gt.healing.latest_lacs_release_rate_pct:.1f}%",
+                ),
+                None,
+            )
+
+        if key == "cumulative_lacs_release_pct":
+            has_kinetics_session = (
+                gt.healing.active_session_id is not None
+                or gt.healing.latest_lacs_release_rate_pct is not None
+                or gt.healing.cumulative_lacs_release_pct > 0.0
+            )
+            if not has_kinetics_session:
+                return None, "草稿引用了累计 LACS 释药率，但 GroundTruth 暂无活跃监测会话动力学"
+            return (
+                _ResolvedFact(
+                    label="累计 LACS 释药率",
+                    expected_value=gt.healing.cumulative_lacs_release_pct,
+                    expected_unit="%",
+                    precision=2,
+                    minor_abs_tol=0.2,
+                    minor_rel_tol=0.02,
+                    extra_context=f"累计释药 {gt.healing.cumulative_lacs_release_pct:.2f}%",
+                ),
+                None,
+            )
+
+        if key == "zfms_pod_activity":
+            if gt.healing.latest_zfms_pod_activity is None:
+                return None, "草稿引用了 ZFMs POD 活性，但 GroundTruth 暂无有效动力学推演记录"
+            return (
+                _ResolvedFact(
+                    label="ZFMs POD 活性",
+                    expected_value=gt.healing.latest_zfms_pod_activity,
+                    expected_unit="%",
+                    precision=1,
+                    minor_abs_tol=0.2,
+                    minor_rel_tol=0.02,
+                    extra_context=f"ZFMs POD 活性 {gt.healing.latest_zfms_pod_activity:.1f}%",
+                ),
+                None,
+            )
+
+        if key == "zfms_sod_activity":
+            if gt.healing.latest_zfms_sod_activity is None:
+                return None, "草稿引用了 ZFMs SOD 活性，但 GroundTruth 暂无有效动力学推演记录"
+            return (
+                _ResolvedFact(
+                    label="ZFMs SOD 活性",
+                    expected_value=gt.healing.latest_zfms_sod_activity,
+                    expected_unit="%",
+                    precision=1,
+                    minor_abs_tol=0.2,
+                    minor_rel_tol=0.02,
+                    extra_context=f"ZFMs SOD 活性 {gt.healing.latest_zfms_sod_activity:.1f}%",
+                ),
+                None,
+            )
+
+        if key == "risk_score":
+            if gt.healing.latest_risk_score is None:
+                return None, "草稿引用了感染风险评分，但 GroundTruth 当前无有效动力学评分"
+            return (
+                _ResolvedFact(
+                    label="感染风险评分",
+                    expected_value=float(gt.healing.latest_risk_score),
+                    expected_unit="分",
+                    precision=0,
+                    minor_abs_tol=0.0,
+                    minor_rel_tol=0.0,
+                    extra_context=f"风险评分 {gt.healing.latest_risk_score} 分",
+                ),
+                None,
+            )
+
+    return None, f"未知指标键 '{ref.metric_key}'"
 
 
 def build_restricted_factual_summary(
@@ -142,85 +712,245 @@ def build_restricted_factual_summary(
     return "\n".join(lines)
 
 
+def render_verified_markdown_from_claims(
+    verified_claims: list[DraftClaim],
+    gt: ClinicalGroundTruth,
+) -> str:
+    """Deterministically assemble final user-facing markdown strictly from verified claims."""
+    lines: list[str] = []
+    if gt.role == UserRole.PATIENT:
+        lines.append(f"### 居家创面护理客观解读（创面 `{gt.wound_code}` · {gt.wound_site}）")
+    else:
+        lines.append(
+            f"### {gt.wound_site}（`{gt.wound_code}`）"
+            f"近 {gt.intent.time_window_hours}h 临床辅助分析"
+        )
+
+    effective_mode = (
+        gt.trend.context_mode if gt.trend.context_mode != "EMPTY" else gt.healing.context_mode
+    )
+    context_label = _DATA_CONTEXT_LABELS.get(effective_mode, _DATA_CONTEXT_LABELS["EMPTY"])
+    lines.append(
+        f"> **数据来源模式**：{context_label}（当前创面分期 `{gt.healing.current_stage}`，"
+        f"动力学模型 `{gt.healing.model_version}`）。"
+    )
+
+    grouped: dict[str, list[DraftClaim]] = {ctype: [] for ctype, _ in _CLAIM_SECTION_ORDER}
+    for claim in verified_claims:
+        grouped.setdefault(claim.claim_type, []).append(claim)
+
+    section_idx = 0
+    for ctype, title in _CLAIM_SECTION_ORDER:
+        items = grouped.get(ctype)
+        if not items:
+            continue
+        section_idx += 1
+        lines.append(f"#### {section_idx}. {title}")
+        for claim in items:
+            stmt = claim.statement.strip()
+            missing_cites = [
+                cid for cid in dict.fromkeys(claim.citation_ids) if f"[{cid}]" not in stmt
+            ]
+            if missing_cites:
+                suffix = "".join(f"[{cid}]" for cid in missing_cites)
+                if stmt.endswith(("。", "！", "？")):
+                    stmt = f"{stmt[:-1]}{suffix}{stmt[-1]}"
+                else:
+                    stmt = f"{stmt}{suffix}"
+            lines.append(f"- {stmt}")
+
+    if gt.role == UserRole.PATIENT:
+        lines.append(
+            "> **居家安全提醒**：本助手仅提供客观监测解读与护理科普，不提供确诊诊断或处方药物调整。"
+            "如出现突发红肿、发热、渗液明显增多或明显疼痛，请立即使用「一键 SOS」或前往医院就诊。"
+        )
+    else:
+        lines.append(
+            "> **临床核验提示**：以上内容由已通过五层校验的结构化论断确定性组装，"
+            "仅作临床辅助参考，请主管医师结合床旁查体与实验室检验综合决策。"
+        )
+    return "\n\n".join(lines)
+
+
 def _check_layer1_numeric(
     draft: StructuredClinicalDraft,
     gt: ClinicalGroundTruth,
-) -> tuple[VerificationLayerDetail, str, bool]:
-    """Layer 1: Numeric value, unit, time window, and metric binding check."""
+) -> tuple[VerificationLayerDetail, list[DraftClaim], bool]:
+    """Layer 1: Unified fact binding, stat_type check, structural completeness & markdown gate."""
     corrections: list[str] = []
     fatal_errors: list[str] = []
-    markdown = draft.summary_md
+    verified_claims: list[DraftClaim] = [claim.model_copy(deep=True) for claim in draft.claims]
+
+    if not verified_claims:
+        fatal_errors.append(
+            "草稿缺少结构化 claims 声明（claims 为空），无法完成正文与 GroundTruth 事实绑定"
+        )
 
     expected_window = f"{gt.intent.time_window_hours}h"
-    for claim in draft.claims:
+    all_covered_tokens: list[tuple[float, str]] = []
+    math_multiple_fixed = False
+
+    for claim in verified_claims:
+        claim_covered_tokens: list[tuple[float, str]] = []
+
+        if _WRONG_STABILITY_MULTIPLE_RE.search(claim.statement):
+            claim.statement = _WRONG_STABILITY_MULTIPLE_RE.sub("4320 倍", claim.statement)
+            if not math_multiple_fixed:
+                corrections.append("修正稳定性时间倍数误算（72h / 1min = 4320 倍，非 8640 倍）")
+                math_multiple_fixed = True
+
         for ref in claim.metric_refs:
-            spec = METRIC_REGISTRY.get(ref.metric_key)
-            if spec is None:
-                fatal_errors.append(f"未知指标键 '{ref.metric_key}'")
+            fact, resolve_err = _resolve_metric_fact(ref, gt)
+            if resolve_err is not None or fact is None:
+                fatal_errors.append(resolve_err or f"未知指标键 '{ref.metric_key}'")
                 continue
+
+            orig_val = ref.value
+            orig_unit = ref.unit.strip()
+            formatted_expected = f"{fact.expected_value:.{fact.precision}f}"
+
+            # Check value against declared stat_type strictly
+            abs_diff = abs(fact.expected_value - orig_val)
+            rel_diff = abs_diff / max(abs(fact.expected_value), 1.0)
+
+            ref_fatal = False
+            if abs_diff > 1e-6:
+                # Explicitly detect cross-stat confusion (e.g. mean labeled as latest)
+                stat_precision_eps = max(1e-4, 0.5 * (10 ** (-fact.precision)))
+                confused_stat: tuple[str, float] | None = None
+                for other_name, other_val in fact.other_stats.items():
+                    if abs(other_val - fact.expected_value) <= 1e-6:
+                        continue
+                    other_diff = abs(orig_val - other_val)
+                    if other_diff <= stat_precision_eps and other_diff < abs_diff:
+                        confused_stat = (other_name, other_val)
+                        break
+
+                if confused_stat is not None:
+                    other_name, other_val = confused_stat
+                    fatal_errors.append(
+                        f"{fact.label} 统计口径冲突：草稿声明为 {ref.stat_type}"
+                        f"（GroundTruth={formatted_expected} {fact.expected_unit}），"
+                        f"但数值 {orig_val} 实际对应 {other_name}（{other_val}）"
+                    )
+                    ref_fatal = True
+                elif (
+                    fact.minor_abs_tol > 0.0
+                    and abs_diff <= fact.minor_abs_tol
+                    and rel_diff <= fact.minor_rel_tol
+                ):
+                    corrections.append(
+                        f"{fact.label} 轻微舍入偏差 "
+                        f"({orig_val} -> {formatted_expected} {fact.expected_unit}) 已修正"
+                    )
+                    claim.statement = _replace_numeric_in_text(
+                        claim.statement,
+                        old_val=orig_val,
+                        new_formatted=formatted_expected,
+                        precision=fact.precision,
+                    )
+                    ref.value = round(fact.expected_value, fact.precision)
+                else:
+                    fatal_errors.append(
+                        f"{fact.label} 数值冲突：草稿为 {orig_val}，"
+                        f"GroundTruth 为 {fact.extra_context}"
+                    )
+                    ref_fatal = True
 
             # Unit verification (auto-correctable minor deviation)
-            if ref.unit.strip() != spec.unit:
+            if not ref_fatal and orig_unit != fact.expected_unit:
                 corrections.append(
-                    f"指标 {spec.label} 单位由 '{ref.unit}' 修正为标准单位 '{spec.unit}'"
+                    f"指标 {fact.label} 单位由 '{ref.unit}' 修正为标准单位 '{fact.expected_unit}'"
                 )
-                markdown = markdown.replace(f"{ref.value} {ref.unit}", f"{ref.value} {spec.unit}")
+                claim.statement = _replace_unit_in_text(
+                    claim.statement,
+                    val_formatted=formatted_expected,
+                    old_val=orig_val,
+                    old_unit=orig_unit,
+                    new_unit=fact.expected_unit,
+                )
+                ref.unit = fact.expected_unit
 
-            # Time window binding check
-            if ref.time_window and ref.time_window != expected_window:
+            # Time window binding check for telemetry metrics
+            if (
+                not ref_fatal
+                and fact.check_time_window
+                and ref.time_window
+                and ref.time_window != expected_window
+            ):
                 corrections.append(
-                    f"指标 {spec.label} 时间窗标注由 '{ref.time_window}' 对齐至 '{expected_window}'"
+                    f"指标 {fact.label} 时间窗标注由 '{ref.time_window}' 对齐至 '{expected_window}'"
                 )
+                ref.time_window = expected_window
 
-            stat = gt.trend.metrics.get(ref.metric_key)
-            if stat is None:
+            if not ref_fatal:
+                canon_expected_unit = _canonicalize_unit(fact.expected_unit)
+                canon_orig_unit = _canonicalize_unit(orig_unit) if orig_unit else ""
+                covered_entries = [
+                    (fact.expected_value, canon_expected_unit),
+                    (round(fact.expected_value, fact.precision), canon_expected_unit),
+                    (orig_val, canon_expected_unit),
+                ]
+                if canon_orig_unit:
+                    covered_entries.append((orig_val, canon_orig_unit))
+                    covered_entries.append((fact.expected_value, canon_orig_unit))
+                claim_covered_tokens.extend(covered_entries)
+                all_covered_tokens.extend(covered_entries)
+
+        # Claim-level numeric coverage gate (CARE_ADVICE without clinical figures allows [])
+        stmt_tokens = _extract_clinical_numeric_tokens(claim.statement)
+        if stmt_tokens and not claim.metric_refs:
+            samples = "、".join(s for _, _, s in stmt_tokens[:3])
+            fatal_errors.append(
+                f"{claim.claim_type} 论断包含具体临床数值（{samples}），"
+                "但未在 metric_refs 中申报结构化绑定"
+            )
+        elif stmt_tokens:
+            unmatched_stmt = [
+                snippet
+                for val, unit, snippet in stmt_tokens
+                if not _token_covered(val, unit, claim_covered_tokens)
+            ]
+            if unmatched_stmt:
                 fatal_errors.append(
-                    f"草稿引用了 {spec.label}={ref.value}{spec.unit}，但当前窗口无实测 GroundTruth"
-                )
-                continue
-
-            # Compare against GroundTruth latest / mean / min / max
-            candidates = (stat.latest, stat.mean, stat.min_val, stat.max_val)
-            closest = min(candidates, key=lambda c: abs(c - ref.value))
-            abs_diff = abs(closest - ref.value)
-            rel_diff = abs_diff / max(abs(closest), 1.0)
-
-            minor_abs_tol = 0.25 if spec.precision >= 2 else 2.5
-            if abs_diff <= 1e-6:
-                continue
-            if abs_diff <= minor_abs_tol and rel_diff <= 0.03:
-                corrections.append(
-                    f"{spec.label} 轻微舍入偏差 "
-                    f"({ref.value} -> {closest:.{spec.precision}f} {spec.unit}) 已修正"
-                )
-                markdown = markdown.replace(str(ref.value), f"{closest:.{spec.precision}f}", 1)
-            else:
-                fatal_errors.append(
-                    f"{spec.label} 数值冲突：草稿为 {ref.value}，实测 GroundTruth 为 "
-                    f"最新 {stat.latest}（范围 {stat.min_val}~{stat.max_val} {spec.unit}）"
+                    f"{claim.claim_type} 论断存在未在 metric_refs 登记的临床数值："
+                    + "、".join(unmatched_stmt[:3])
                 )
 
-    # Check known math-multiple error (72h / 1min = 4320x, NOT 8640x)
-    if _WRONG_STABILITY_MULTIPLE_RE.search(markdown):
-        markdown = _WRONG_STABILITY_MULTIPLE_RE.sub("4320 倍", markdown)
+    # Check known math-multiple error in summary_md even if absent in claims
+    if not math_multiple_fixed and _WRONG_STABILITY_MULTIPLE_RE.search(draft.summary_md):
         corrections.append("修正稳定性时间倍数误算（72h / 1min = 4320 倍，非 8640 倍）")
+
+    # Summary markdown numeric coverage gate: block smuggled undeclared clinical numbers
+    if draft.summary_md.strip():
+        md_tokens = _extract_clinical_numeric_tokens(draft.summary_md)
+        unmatched_md = [
+            snippet
+            for val, unit, snippet in md_tokens
+            if not _token_covered(val, unit, all_covered_tokens)
+        ]
+        if unmatched_md:
+            fatal_errors.append(
+                "草稿正文 summary_md 包含未在已校验 claims.metric_refs 中登记的可验证临床数值："
+                + "、".join(dict.fromkeys(unmatched_md[:4]))
+            )
 
     if fatal_errors:
         return (
             VerificationLayerDetail(
                 layer="numeric_check",
                 passed=False,
-                message="；".join(fatal_errors),
+                message="；".join(dict.fromkeys(fatal_errors)),
                 corrections=corrections,
             ),
-            markdown,
+            verified_claims,
             True,
         )
 
     msg = (
-        f"数值/单位/时间窗已对齐 GroundTruth（共修正 {len(corrections)} 处轻微偏差）"
+        f"数值/单位/统计口径与正文绑定已对齐 GroundTruth（共修正 {len(corrections)} 处轻微偏差）"
         if corrections
-        else "所有指标数值、单位与时间窗均与 GroundTruth 精确一致"
+        else "所有指标数值、统计口径、单位、模型版本及正文绑定均与 GroundTruth 精确一致"
     )
     return (
         VerificationLayerDetail(
@@ -229,53 +959,94 @@ def _check_layer1_numeric(
             message=msg,
             corrections=corrections,
         ),
-        markdown,
+        verified_claims,
         False,
     )
 
 
 def _check_layer2_citations(
-    draft: StructuredClinicalDraft,
+    verified_claims: list[DraftClaim],
+    summary_md: str,
     gt: ClinicalGroundTruth,
-    markdown: str,
-) -> tuple[VerificationLayerDetail, str]:
-    """Layer 2: Verify every `[n]` marker and claim `citation_ids` exists in retrieved evidences."""
+) -> tuple[VerificationLayerDetail, bool]:
+    """Layer 2: Verify every `[n]` marker and claim `citation_ids` exists and is claim-bound."""
     valid_ids = {ev.citation_id for ev in gt.evidences}
     corrections: list[str] = []
+    invalid_ids: set[int] = set()
+    auto_bound_ids: set[int] = set()
 
-    cited_in_claims = {cid for claim in draft.claims for cid in claim.citation_ids}
-    cited_in_md = {int(m.group(1)) for m in _CITATION_BRACKET_RE.finditer(markdown)}
-    all_cited = cited_in_claims | cited_in_md
+    for claim in verified_claims:
+        stmt_cids = [int(m.group(1)) for m in _CITATION_BRACKET_RE.finditer(claim.statement)]
+        combined_order = list(dict.fromkeys([*claim.citation_ids, *stmt_cids]))
+        cleaned_cids: list[int] = []
+        for cid in combined_order:
+            if cid not in valid_ids:
+                invalid_ids.add(cid)
+                claim.statement = claim.statement.replace(f"[{cid}]", "")
+            else:
+                if cid not in claim.citation_ids:
+                    auto_bound_ids.add(cid)
+                cleaned_cids.append(cid)
+        claim.citation_ids = cleaned_cids
 
-    invalid_ids = sorted(cid for cid in all_cited if cid not in valid_ids)
+    cited_in_claims = {cid for claim in verified_claims for cid in claim.citation_ids}
+    cited_in_md = {int(m.group(1)) for m in _CITATION_BRACKET_RE.finditer(summary_md)}
+
+    invalid_in_md = {cid for cid in cited_in_md if cid not in valid_ids}
+    invalid_ids |= invalid_in_md
+
     if invalid_ids:
-        for bad_id in invalid_ids:
-            markdown = markdown.replace(f"[{bad_id}]", "")
-        id_list_str = ", ".join(f"#{cid}" for cid in invalid_ids)
+        id_list_str = ", ".join(f"#{cid}" for cid in sorted(invalid_ids))
         corrections.append(f"已自动剔除不存在或越界的引用编号：{id_list_str}")
 
-    detail = VerificationLayerDetail(
-        layer="citation_check",
-        passed=True,
-        message=(
-            f"已剔除 {len(invalid_ids)} 个越界引用编号并保留有效文献溯源"
-            if invalid_ids
-            else f"全部引用编号均真实存在于本次检索返回的 {len(valid_ids)} 篇文献证据中"
-        ),
-        corrections=corrections,
+    if auto_bound_ids:
+        bound_str = ", ".join(f"#{cid}" for cid in sorted(auto_bound_ids))
+        corrections.append(f"已将论断内联引用 {bound_str} 补齐绑定至对应 claim.citation_ids")
+
+    unbound_valid_in_md = sorted(
+        cid for cid in cited_in_md if cid in valid_ids and cid not in cited_in_claims
     )
-    return detail, markdown
+    if unbound_valid_in_md:
+        unbound_str = ", ".join(f"[{cid}]" for cid in unbound_valid_in_md)
+        return (
+            VerificationLayerDetail(
+                layer="citation_check",
+                passed=False,
+                message=(
+                    f"草稿正文 summary_md 存在未归属任何结构化 claim 的游离引用编号："
+                    f"{unbound_str}，无法完成第 3 层语义一致性校验"
+                ),
+                corrections=corrections,
+            ),
+            True,
+        )
+
+    msg = (
+        f"已剔除 {len(invalid_ids)} 个越界引用编号并保留有效文献溯源"
+        if invalid_ids
+        else (
+            f"全部引用编号已绑定至结构化 claim 且真实存在于本次检索返回的 {len(valid_ids)} 篇文献中"
+        )
+    )
+    return (
+        VerificationLayerDetail(
+            layer="citation_check",
+            passed=True,
+            message=msg,
+            corrections=corrections,
+        ),
+        False,
+    )
 
 
 def _check_layer3_entailment(
-    draft: StructuredClinicalDraft,
+    verified_claims: list[DraftClaim],
     gt: ClinicalGroundTruth,
 ) -> tuple[VerificationLayerDetail, bool]:
-    """Layer 3: Verify cited literature chunks actually entail the claim's semantic polarity."""
+    """Layer 3: Verify cited literature chunks actually entail each claim's semantic polarity."""
     ev_map = {ev.citation_id: ev for ev in gt.evidences}
     contradictions: list[str] = []
 
-    # Semantic contradiction heuristics against retrieved assertions/excerpts
     polarity_conflicts: tuple[tuple[str, str, str], ...] = (
         ("禁用纳米酶", "抗菌", "草稿声称禁用纳米酶，与被引文献的抗菌促愈证据相悖"),
         ("无抗菌作用", "杀菌", "草稿否定抗菌活性，与被引文献杀菌率实测数据矛盾"),
@@ -283,7 +1054,7 @@ def _check_layer3_entailment(
         ("稳定性降低", "4320", "草稿称稳定性降低，与 ZFMs 72h 高稳定性实验数据矛盾"),
     )
 
-    for claim in draft.claims:
+    for claim in verified_claims:
         valid_cids = [cid for cid in claim.citation_ids if cid in ev_map]
         if not valid_cids:
             continue
@@ -297,7 +1068,6 @@ def _check_layer3_entailment(
                 if claim_neg in stmt and ev_pos in ev_text:
                     contradictions.append(f"引用 [{cid}]：{desc}")
 
-            # Check topical overlap (at least 1 meaningful keyword/domain term shared)
             stmt_terms = {
                 t
                 for t in (
@@ -465,11 +1235,27 @@ def verify_clinical_draft(
         if simulate_internal_error:
             raise RuntimeError("Simulated verifier internal fault")
 
-        layer1, markdown, l1_fatal = _check_layer1_numeric(draft, gt)
-        layer2, markdown = _check_layer2_citations(draft, gt, markdown)
-        layer3, l3_fatal = _check_layer3_entailment(draft, gt)
+        layer1, verified_claims, l1_fatal = _check_layer1_numeric(draft, gt)
+        layer2, l2_fatal = _check_layer2_citations(verified_claims, draft.summary_md, gt)
+        layer3, l3_fatal = _check_layer3_entailment(verified_claims, gt)
         layer4, missing_items, l4_hard_insufficient, l4_partial = _check_layer4_sufficiency(gt)
-        layer5, l5_fatal = _check_layer5_clinical_scope(markdown, gt.role)
+
+        can_render_claims = (
+            not l4_hard_insufficient
+            and not l1_fatal
+            and not l2_fatal
+            and not l3_fatal
+            and len(verified_claims) > 0
+        )
+        rendered_markdown = (
+            render_verified_markdown_from_claims(verified_claims, gt) if can_render_claims else ""
+        )
+
+        # Layer 5 inspects final rendered markdown (when eligible) AND raw summary/claim prose
+        l5_corpus_parts = [draft.summary_md, *(c.statement for c in verified_claims)]
+        if rendered_markdown:
+            l5_corpus_parts.append(rendered_markdown)
+        layer5, l5_fatal = _check_layer5_clinical_scope("\n".join(l5_corpus_parts), gt.role)
 
         layers = [layer1, layer2, layer3, layer4, layer5]
         all_corrections = [*layer1.corrections, *layer2.corrections]
@@ -489,10 +1275,10 @@ def verify_clinical_draft(
                 verified_markdown=restricted_md,
             )
 
-        # Priority 2: Hard failure on Layer 1 (numeric), Layer 3 (entailment), or Layer 5 (safety)
-        if l1_fatal or l3_fatal or l5_fatal:
+        # Priority 2: Hard failure on L1 (numeric/binding), L2 (unbound citations), L3, or L5
+        if l1_fatal or l2_fatal or l3_fatal or l5_fatal:
             failed_reasons = [
-                layer.message for layer in (layer1, layer3, layer5) if not layer.passed
+                layer.message for layer in (layer1, layer2, layer3, layer5) if not layer.passed
             ]
             restricted_md = build_restricted_factual_summary(
                 gt,
@@ -508,13 +1294,6 @@ def verify_clinical_draft(
                 verified_markdown=restricted_md,
             )
 
-        # Ensure PATIENT responses always carry a clear medical-visit / SOS safety reminder
-        if gt.role == UserRole.PATIENT and "SOS" not in markdown and "就医" not in markdown:
-            markdown = (
-                markdown.rstrip() + "\n\n> **居家安全提醒**：本助手仅提供客观监测解读与护理科普，"
-                "如出现突发红肿、发热或明显疼痛，请立即使用「一键 SOS」或前往医院就诊。"
-            )
-
         # Priority 3: Safe auto-corrections applied -> CORRECTED
         if all_corrections:
             note = "\n\n> **校验自动修正记录**：" + "；".join(all_corrections) + "。"
@@ -523,7 +1302,7 @@ def verify_clinical_draft(
                 label=STATUS_LABELS[VerificationStatus.CORRECTED],
                 layers=layers,
                 missing_data=[],
-                verified_markdown=markdown + note,
+                verified_markdown=rendered_markdown + note,
             )
 
         # Priority 4: Partial evidence limitations -> PARTIAL
@@ -534,7 +1313,7 @@ def verify_clinical_draft(
                 label=STATUS_LABELS[VerificationStatus.PARTIAL],
                 layers=layers,
                 missing_data=[],
-                verified_markdown=markdown + note,
+                verified_markdown=rendered_markdown + note,
             )
 
         # Priority 5: All 5 layers passed cleanly -> PASSED
@@ -543,7 +1322,7 @@ def verify_clinical_draft(
             label=STATUS_LABELS[VerificationStatus.PASSED],
             layers=layers,
             missing_data=[],
-            verified_markdown=markdown,
+            verified_markdown=rendered_markdown,
         )
     except Exception as exc:
         logger.error("ai_verifier_internal_error", error=str(exc))
