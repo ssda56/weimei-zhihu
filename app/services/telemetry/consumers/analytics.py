@@ -14,6 +14,11 @@ from app.models import (
     Wound,
     WoundMeasurement,
 )
+from app.services.data_provenance import (
+    REAL_MEASUREMENT_SOURCE,
+    REAL_TELEMETRY_SOURCES,
+    resolve_telemetry_context,
+)
 
 KINETICS_MODEL_VERSION = "lacs-zfms-v1.0"
 DEFAULT_MAX_INTEGRATION_GAP_HOURS = 4.0
@@ -59,16 +64,15 @@ async def resolve_wound_current_stage(
 ) -> str:
     """Resolve authoritative `wound.current_stage` from latest measurement vs ACTIVE kinetics.
 
-    Newer timestamp wins; when `latest_measurement.measured_at >= latest_kinetics.assessed_at`,
-    clinician macroscopic measurement (`stage_label`) takes precedence over model inference.
+    Follows strict provenance isolation:
+    - Real `CLINICIAN_ENTRY` measurements always take precedence over `SIMULATOR` measurements
+      (simulator measurements are considered only when neither `CLINICIAN_ENTRY` measurements nor
+      real hardware telemetry exist).
+    - Active session kinetics only consider real telemetry readings when any real telemetry exists
+      in the active session.
+    - Newer timestamp wins; when `latest_measurement.measured_at >= latest_kinetics.assessed_at`,
+      clinician macroscopic measurement (`stage_label`) takes precedence over model inference.
     """
-    latest_measurement = await session.scalar(
-        select(WoundMeasurement)
-        .where(WoundMeasurement.wound_id == wound.id)
-        .order_by(WoundMeasurement.measured_at.desc(), WoundMeasurement.id.desc())
-        .limit(1)
-    )
-
     active_session_id = await session.scalar(
         select(MonitoringSession.id)
         .where(
@@ -78,12 +82,46 @@ async def resolve_wound_current_stage(
         .limit(1)
     )
 
+    session_has_real_telemetry = False
     latest_kinetics: KineticsAssessment | None = None
     if active_session_id is not None:
-        latest_kinetics = await session.scalar(
+        real_reading_id = await session.scalar(
+            select(SensorReading.id)
+            .where(
+                SensorReading.session_id == active_session_id,
+                SensorReading.data_source.in_(REAL_TELEMETRY_SOURCES),
+            )
+            .limit(1)
+        )
+        session_has_real_telemetry = real_reading_id is not None
+
+        kin_stmt = (
             select(KineticsAssessment)
+            .join(SensorReading, KineticsAssessment.reading_id == SensorReading.id)
             .where(KineticsAssessment.session_id == active_session_id)
-            .order_by(KineticsAssessment.assessed_at.desc(), KineticsAssessment.id.desc())
+        )
+        if session_has_real_telemetry:
+            kin_stmt = kin_stmt.where(SensorReading.data_source.in_(REAL_TELEMETRY_SOURCES))
+        latest_kinetics = await session.scalar(
+            kin_stmt.order_by(
+                KineticsAssessment.assessed_at.desc(), KineticsAssessment.id.desc()
+            ).limit(1)
+        )
+
+    latest_measurement = await session.scalar(
+        select(WoundMeasurement)
+        .where(
+            WoundMeasurement.wound_id == wound.id,
+            WoundMeasurement.data_source == REAL_MEASUREMENT_SOURCE,
+        )
+        .order_by(WoundMeasurement.measured_at.desc(), WoundMeasurement.id.desc())
+        .limit(1)
+    )
+    if latest_measurement is None and not session_has_real_telemetry:
+        latest_measurement = await session.scalar(
+            select(WoundMeasurement)
+            .where(WoundMeasurement.wound_id == wound.id)
+            .order_by(WoundMeasurement.measured_at.desc(), WoundMeasurement.id.desc())
             .limit(1)
         )
 
@@ -237,15 +275,17 @@ async def run_kinetics_assessment(
     session.add(assessment)
     await session.flush()
 
-    # Recompute cumulative LACS release deterministically from all non-INVALID kinetics points
-    # in this session so in-order and out-of-order arrivals yield identical trapezoidal integrals.
+    # Recompute cumulative LACS release deterministically from non-INVALID kinetics points
+    # in this session, isolating real clinical sources from simulator injections when mixed.
     rows = (
         await session.execute(
             select(
                 KineticsAssessment.assessed_at,
                 KineticsAssessment.id,
                 KineticsAssessment.lacs_release_rate_pct,
+                SensorReading.data_source,
             )
+            .join(SensorReading, KineticsAssessment.reading_id == SensorReading.id)
             .where(
                 KineticsAssessment.session_id == monitoring_session.id,
                 KineticsAssessment.model_version == KINETICS_MODEL_VERSION,
@@ -253,8 +293,11 @@ async def run_kinetics_assessment(
             .order_by(KineticsAssessment.assessed_at.asc(), KineticsAssessment.id.asc())
         )
     ).all()
+    _ctx_mode, allowed_sources = resolve_telemetry_context(str(row[3]) for row in rows)
     points: list[tuple[datetime, int, float]] = [
-        (row[0], int(row[1]), float(row[2])) for row in rows
+        (row[0], int(row[1]), float(row[2]))
+        for row in rows
+        if str(row[3]).upper() in allowed_sources
     ]
     monitoring_session.cumulative_lacs_release_pct = integrate_cumulative_lacs_release(
         points,

@@ -35,6 +35,7 @@ from app.services.ai.verifier import (
     ClinicalGroundTruth,
     verify_clinical_draft,
 )
+from app.services.data_provenance import SourcePolicy
 from app.services.rag import retrieve_evidence
 from app.services.rag.schemas import LiteratureEvidence
 
@@ -397,6 +398,7 @@ async def _gather_three_way_evidence(
     wound: Wound,
     intent: IntentPlan,
     settings: Settings,
+    source_policy: SourcePolicy = "auto",
     transport: httpx.AsyncBaseTransport | None = None,
 ) -> tuple[TrendAnalysisResult, HealingAssessmentResult, list[LiteratureEvidence]]:
     """Run Trend, Healing, and RAG branches concurrently via `asyncio.gather()`."""
@@ -407,11 +409,16 @@ async def _gather_three_way_evidence(
                 s,
                 wound_id=wound.id,
                 time_window_hours=intent.time_window_hours,
+                source_policy=source_policy,
             )
 
     async def _branch_healing() -> HealingAssessmentResult:
         async with db.sessionmaker() as s:
-            return await analyze_wound_healing(s, wound_id=wound.id)
+            return await analyze_wound_healing(
+                s,
+                wound_id=wound.id,
+                source_policy=source_policy,
+            )
 
     async def _branch_rag() -> list[LiteratureEvidence]:
         async with db.sessionmaker() as s:
@@ -454,6 +461,7 @@ async def execute_verified_pipeline(
     current_user: TokenPayload,
     settings: Settings,
     explicit_hours: int | None = None,
+    source_policy: SourcePolicy = "auto",
     transport: httpx.AsyncBaseTransport | None = None,
     simulate_verifier_error: bool = False,
 ) -> PipelineExecutionBundle:
@@ -492,6 +500,7 @@ async def execute_verified_pipeline(
         wound=wound,
         intent=intent,
         settings=settings,
+        source_policy=source_policy,
         transport=transport,
     )
     _record_step("parallel_evidence", "done", max(1, int((time.perf_counter() - t1) * 1000)))
@@ -574,6 +583,7 @@ async def stream_verified_chat_sse(
     settings: Settings,
     ai_session_id: int | None = None,
     explicit_hours: int | None = None,
+    source_policy: SourcePolicy = "auto",
     transport: httpx.AsyncBaseTransport | None = None,
 ) -> AsyncIterator[str]:
     """Verify-Before-Emit SSE stream enforcing strict order:
@@ -620,6 +630,7 @@ async def stream_verified_chat_sse(
         wound=wound,
         intent=intent,
         settings=settings,
+        source_policy=source_policy,
         transport=transport,
     )
     yield _step_event(1, "done", max(1, int((time.perf_counter() - t1) * 1000)))

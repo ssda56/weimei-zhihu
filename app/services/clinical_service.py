@@ -41,6 +41,10 @@ from app.schemas.clinical import (
     WoundMeasurementResponse,
     WoundSummaryResponse,
 )
+from app.services.data_provenance import (
+    REAL_MEASUREMENT_SOURCE,
+    resolve_telemetry_context,
+)
 from app.services.telemetry.consumers.analytics import resolve_wound_current_stage
 
 logger = get_logger(__name__)
@@ -100,14 +104,30 @@ async def _build_wound_summary(session: AsyncSession, wound: Wound) -> WoundSumm
             cumulative_lacs_release_pct=round(active_sess.cumulative_lacs_release_pct, 2),
         )
 
-        latest_valid = await session.scalar(
-            select(SensorReading)
-            .where(
-                SensorReading.session_id == active_sess.id,
-                SensorReading.quality_status != "INVALID",
+        session_sources = list(
+            (
+                await session.scalars(
+                    select(SensorReading.data_source)
+                    .where(SensorReading.session_id == active_sess.id)
+                    .distinct()
+                )
+            ).all()
+        )
+        ctx_mode, allowed_sources = resolve_telemetry_context(session_sources)
+        enforce_real = ctx_mode == "CLINICAL"
+
+        latest_valid_stmt = select(SensorReading).where(
+            SensorReading.session_id == active_sess.id,
+            SensorReading.quality_status != "INVALID",
+        )
+        if enforce_real:
+            latest_valid_stmt = latest_valid_stmt.where(
+                SensorReading.data_source.in_(allowed_sources)
             )
-            .order_by(desc(SensorReading.recorded_at), desc(SensorReading.id))
-            .limit(1)
+        latest_valid = await session.scalar(
+            latest_valid_stmt.order_by(
+                desc(SensorReading.recorded_at), desc(SensorReading.id)
+            ).limit(1)
         )
         if latest_valid is not None:
             latest_reading_resp = LatestReadingSummary(
@@ -128,11 +148,17 @@ async def _build_wound_summary(session: AsyncSession, wound: Wound) -> WoundSumm
                 quality_flags=_parse_json_list(latest_valid.quality_flags_json),
             )
 
+        latest_kin_stmt = select(KineticsAssessment).where(
+            KineticsAssessment.session_id == active_sess.id
+        )
+        if enforce_real:
+            latest_kin_stmt = latest_kin_stmt.join(
+                SensorReading, KineticsAssessment.reading_id == SensorReading.id
+            ).where(SensorReading.data_source.in_(allowed_sources))
         latest_kin = await session.scalar(
-            select(KineticsAssessment)
-            .where(KineticsAssessment.session_id == active_sess.id)
-            .order_by(desc(KineticsAssessment.assessed_at), desc(KineticsAssessment.id))
-            .limit(1)
+            latest_kin_stmt.order_by(
+                desc(KineticsAssessment.assessed_at), desc(KineticsAssessment.id)
+            ).limit(1)
         )
         if latest_kin is not None:
             latest_kinetics_resp = LatestKineticsSummary(
@@ -148,22 +174,31 @@ async def _build_wound_summary(session: AsyncSession, wound: Wound) -> WoundSumm
                 assessed_at=latest_kin.assessed_at,
             )
 
-        open_count = await session.scalar(
-            select(func.count(Alert.id)).where(
-                Alert.session_id == active_sess.id,
-                Alert.status.in_(("OPEN", "ACKNOWLEDGED")),
-            )
+        open_alert_stmt = select(func.count(Alert.id)).where(
+            Alert.session_id == active_sess.id,
+            Alert.status.in_(("OPEN", "ACKNOWLEDGED")),
         )
+        if enforce_real:
+            open_alert_stmt = open_alert_stmt.outerjoin(
+                SensorReading, Alert.reading_id == SensorReading.id
+            ).where(
+                or_(
+                    Alert.reading_id.is_(None),
+                    SensorReading.data_source.in_(allowed_sources),
+                )
+            )
+        open_count = await session.scalar(open_alert_stmt)
         open_alert_count = int(open_count or 0)
 
         since_24h = now_mysql_naive() - timedelta(hours=24)
-        valid_count_24h = await session.scalar(
-            select(func.count(SensorReading.id)).where(
-                SensorReading.session_id == active_sess.id,
-                SensorReading.quality_status == "VALID",
-                SensorReading.recorded_at >= since_24h,
-            )
+        valid_24h_stmt = select(func.count(SensorReading.id)).where(
+            SensorReading.session_id == active_sess.id,
+            SensorReading.quality_status == "VALID",
+            SensorReading.recorded_at >= since_24h,
         )
+        if enforce_real:
+            valid_24h_stmt = valid_24h_stmt.where(SensorReading.data_source.in_(allowed_sources))
+        valid_count_24h = await session.scalar(valid_24h_stmt)
         today_coverage = min(
             100.0,
             round((int(valid_count_24h or 0) / EXPECTED_DAILY_READINGS) * 100.0, 1),
@@ -171,10 +206,20 @@ async def _build_wound_summary(session: AsyncSession, wound: Wound) -> WoundSumm
 
     latest_meas = await session.scalar(
         select(WoundMeasurement)
-        .where(WoundMeasurement.wound_id == wound.id)
+        .where(
+            WoundMeasurement.wound_id == wound.id,
+            WoundMeasurement.data_source == REAL_MEASUREMENT_SOURCE,
+        )
         .order_by(desc(WoundMeasurement.measured_at), desc(WoundMeasurement.id))
         .limit(1)
     )
+    if latest_meas is None:
+        latest_meas = await session.scalar(
+            select(WoundMeasurement)
+            .where(WoundMeasurement.wound_id == wound.id)
+            .order_by(desc(WoundMeasurement.measured_at), desc(WoundMeasurement.id))
+            .limit(1)
+        )
     latest_meas_resp: WoundMeasurementResponse | None = None
     if latest_meas is not None:
         recorder_name = ""

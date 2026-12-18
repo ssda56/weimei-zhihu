@@ -6,12 +6,23 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.logging import get_logger
 from app.core.security import TokenPayload, UserRole
-from app.models import Alert, CareEvent, MonitoringSession, Patient, Wound
+from app.models import Alert, CareEvent, MonitoringSession, Patient, SensorReading, Wound
 from app.models.base import now_mysql_naive
 from app.schemas.telemetry import AlertResponse, AlertUpdateRequest, SosCreateRequest
+from app.services.data_provenance import SIMULATOR_SOURCE
 from app.services.telemetry.consumers.broker import TelemetryBroker
 
 logger = get_logger(__name__)
+
+
+def _derive_alert_provenance(alert: Alert, reading_source: str | None) -> tuple[str, bool]:
+    """Derive `(data_source, is_simulated)` from linked reading or alert type."""
+    if reading_source:
+        normalized = reading_source.upper()
+        return normalized, normalized == SIMULATOR_SOURCE
+    if alert.alert_type == "SOS":
+        return "PATIENT_SOS", False
+    return SIMULATOR_SOURCE, True
 
 
 async def _serialize_alert(
@@ -31,6 +42,13 @@ async def _serialize_alert(
         if wound is not None
         else None
     )
+    reading_source: str | None = None
+    if alert.reading_id is not None:
+        reading_source = await session.scalar(
+            select(SensorReading.data_source).where(SensorReading.id == alert.reading_id)
+        )
+    data_source, is_simulated = _derive_alert_provenance(alert, reading_source)
+
     return AlertResponse(
         id=alert.id,
         wound_id=wound.id if wound else 0,
@@ -48,6 +66,8 @@ async def _serialize_alert(
         title=alert.title,
         recommendation=alert.recommendation,
         status=alert.status,
+        data_source=data_source,
+        is_simulated=is_simulated,
         acknowledged_by_user_id=alert.acknowledged_by_user_id,
         acknowledged_by_name=alert.acknowledged_by_name,
         acknowledged_at=alert.acknowledged_at,
@@ -140,10 +160,11 @@ async def list_alerts_for_user(
 ) -> list[AlertResponse]:
     """List alerts with strict RBAC filtering (PATIENT only sees own wounds)."""
     stmt = (
-        select(Alert, MonitoringSession, Wound, Patient)
+        select(Alert, MonitoringSession, Wound, Patient, SensorReading.data_source)
         .join(MonitoringSession, Alert.session_id == MonitoringSession.id)
         .join(Wound, MonitoringSession.wound_id == Wound.id)
         .join(Patient, Wound.patient_id == Patient.id)
+        .outerjoin(SensorReading, Alert.reading_id == SensorReading.id)
         .order_by(desc(Alert.created_at), desc(Alert.id))
     )
 
@@ -160,32 +181,37 @@ async def list_alerts_for_user(
         stmt = stmt.where(Alert.alert_type == alert_type.upper())
 
     rows = (await session.execute(stmt)).all()
-    return [
-        AlertResponse(
-            id=alert.id,
-            wound_id=wound.id,
-            patient_id=patient.id,
-            patient_name=patient.name,
-            patient_code=patient.patient_code,
-            wound_site=wound.wound_site,
-            session_id=alert.session_id,
-            reading_id=alert.reading_id,
-            alert_type=alert.alert_type,
-            severity=alert.severity,
-            metric_name=alert.metric_name,
-            metric_value=alert.metric_value,
-            threshold_desc=alert.threshold_desc,
-            title=alert.title,
-            recommendation=alert.recommendation,
-            status=alert.status,
-            acknowledged_by_user_id=alert.acknowledged_by_user_id,
-            acknowledged_by_name=alert.acknowledged_by_name,
-            acknowledged_at=alert.acknowledged_at,
-            created_at=alert.created_at,
-            resolved_at=alert.resolved_at,
+    results: list[AlertResponse] = []
+    for alert, _sess, wound, patient, reading_source in rows:
+        data_source, is_simulated = _derive_alert_provenance(alert, reading_source)
+        results.append(
+            AlertResponse(
+                id=alert.id,
+                wound_id=wound.id,
+                patient_id=patient.id,
+                patient_name=patient.name,
+                patient_code=patient.patient_code,
+                wound_site=wound.wound_site,
+                session_id=alert.session_id,
+                reading_id=alert.reading_id,
+                alert_type=alert.alert_type,
+                severity=alert.severity,
+                metric_name=alert.metric_name,
+                metric_value=alert.metric_value,
+                threshold_desc=alert.threshold_desc,
+                title=alert.title,
+                recommendation=alert.recommendation,
+                status=alert.status,
+                data_source=data_source,
+                is_simulated=is_simulated,
+                acknowledged_by_user_id=alert.acknowledged_by_user_id,
+                acknowledged_by_name=alert.acknowledged_by_name,
+                acknowledged_at=alert.acknowledged_at,
+                created_at=alert.created_at,
+                resolved_at=alert.resolved_at,
+            )
         )
-        for alert, _sess, wound, patient in rows
-    ]
+    return results
 
 
 async def update_alert_status(

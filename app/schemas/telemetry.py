@@ -16,6 +16,7 @@ def normalize_to_naive_utc(value: datetime | None) -> datetime | None:
         return value.astimezone(UTC).replace(tzinfo=None)
     return value
 
+
 SimulatorScenarioLiteral = Literal[
     "NORMAL_HEALING",
     "BACTERIAL_INFECTION",
@@ -166,6 +167,8 @@ class AlertResponse(BaseModel):
     title: str
     recommendation: str
     status: str
+    data_source: str = "SIMULATOR"
+    is_simulated: bool = False
     acknowledged_by_user_id: int | None = None
     acknowledged_by_name: str | None = None
     acknowledged_at: datetime | None = None
