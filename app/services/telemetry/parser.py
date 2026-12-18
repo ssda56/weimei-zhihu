@@ -2,8 +2,10 @@
 
 import math
 import struct
+from datetime import datetime
 from typing import Any, Literal
 
+from app.schemas.telemetry import normalize_to_naive_utc
 from app.services.telemetry.schemas import ParsedFrame, RawTelemetryEnvelope
 
 FRAME_HEADER = 0xAA55
@@ -269,6 +271,26 @@ def _parse_json_payload(device_uid: str, payload: dict[str, Any]) -> ParsedFrame
         charging_state=charging_state,
         mux_channel_health=mux_health,
     )
+    parsed_session_id: int | None = None
+    if payload.get("session_id") is not None:
+        try:
+            parsed_session_id = int(payload["session_id"])
+        except (TypeError, ValueError) as exc:
+            raise TelemetryParseError("'session_id' must be an integer") from exc
+
+    parsed_captured_at: datetime | None = None
+    raw_captured = payload.get("captured_at")
+    if isinstance(raw_captured, datetime):
+        parsed_captured_at = normalize_to_naive_utc(raw_captured)
+    elif isinstance(raw_captured, str) and raw_captured.strip():
+        try:
+            iso_str = raw_captured.strip()
+            if iso_str.endswith("Z"):
+                iso_str = iso_str[:-1] + "+00:00"
+            parsed_captured_at = normalize_to_naive_utc(datetime.fromisoformat(iso_str))
+        except ValueError as exc:
+            raise TelemetryParseError("'captured_at' must be a valid ISO-8601 datetime") from exc
+
     return ParsedFrame(
         device_uid=device_uid,
         seq_no=seq_no,
@@ -283,6 +305,8 @@ def _parse_json_payload(device_uid: str, payload: dict[str, Any]) -> ParsedFrame
         mux_channel_health=mux_health,
         raw_hex_frame=hex_frame,
         crc_verified=True,
+        session_id=parsed_session_id,
+        captured_at=parsed_captured_at,
     )
 
 
@@ -291,7 +315,23 @@ def parse_envelope(envelope: RawTelemetryEnvelope) -> ParsedFrame:
     if envelope.payload_format == "hex20":
         if not envelope.raw_hex:
             raise TelemetryParseError("payload_format='hex20' requires 'raw_hex'")
-        return parse_hex20_frame(envelope.device_uid, envelope.raw_hex)
+        frame = parse_hex20_frame(envelope.device_uid, envelope.raw_hex)
+        return frame.model_copy(
+            update={
+                "session_id": envelope.session_id,
+                "captured_at": envelope.captured_at,
+            }
+        )
     if envelope.raw_json is None:
         raise TelemetryParseError("payload_format='json' requires 'raw_json'")
-    return _parse_json_payload(envelope.device_uid, envelope.raw_json)
+    frame = _parse_json_payload(envelope.device_uid, envelope.raw_json)
+    return frame.model_copy(
+        update={
+            "session_id": envelope.session_id
+            if envelope.session_id is not None
+            else frame.session_id,
+            "captured_at": envelope.captured_at
+            if envelope.captured_at is not None
+            else frame.captured_at,
+        }
+    )

@@ -1,12 +1,18 @@
 """Unit tests for Auth (Argon2id + JWT), RBAC isolation, clinical CRUD & atomic patch swap."""
 
+import asyncio
+from pathlib import Path
+
+import pytest
 from httpx import ASGITransport, AsyncClient
-from sqlalchemy import select
+from sqlalchemy import func, select
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.ext.asyncio import create_async_engine
 
 from app.core.config import Settings
 from app.core.database import DatabaseManager
 from app.main import create_app
-from app.models import CareEvent, MonitoringSession, Patch
+from app.models import Base, CareEvent, MonitoringSession, Patch
 from app.services.seed_service import seed_demo_data_if_empty
 
 
@@ -185,3 +191,235 @@ async def test_atomic_patch_replacement_single_active_session(
         assert patch_event is not None
         assert patch_event.event_type == "PATCH_CHANGE"
         assert patch_event.session_id == created["id"]
+
+
+async def test_db_partial_unique_index_enforces_single_active_session(
+    test_settings: Settings,
+    db_manager: DatabaseManager,
+) -> None:
+    """SQLite partial unique indexes reject duplicate ACTIVE sessions per wound or per device."""
+    await seed_demo_data_if_empty(db_manager, test_settings)
+
+    async with db_manager.sessionmaker() as session:
+        active_sessions = list(
+            (
+                await session.scalars(
+                    select(MonitoringSession)
+                    .where(MonitoringSession.status == "ACTIVE")
+                    .order_by(MonitoringSession.id.asc())
+                )
+            ).all()
+        )
+        assert len(active_sessions) >= 2
+        s1_wound_id, s1_device_id = active_sessions[0].wound_id, active_sessions[0].device_id
+        s2_wound_id, s2_device_id = active_sessions[1].wound_id, active_sessions[1].device_id
+        unused = await session.scalar(select(Patch).where(Patch.status == "UNUSED").limit(1))
+        assert unused is not None
+        unused_id = unused.id
+
+        # Duplicate ACTIVE on same wound_id (different device_id) -> IntegrityError
+        session.add(
+            MonitoringSession(
+                wound_id=s1_wound_id,
+                device_id=s2_device_id,
+                patch_id=unused_id,
+                status="ACTIVE",
+            )
+        )
+        with pytest.raises(IntegrityError):
+            await session.flush()
+        await session.rollback()
+
+        # Duplicate ACTIVE on same device_id (different wound_id) -> IntegrityError
+        session.add(
+            MonitoringSession(
+                wound_id=s2_wound_id,
+                device_id=s1_device_id,
+                patch_id=unused_id,
+                status="ACTIVE",
+            )
+        )
+        with pytest.raises(IntegrityError):
+            await session.flush()
+        await session.rollback()
+
+        # Multiple CLOSED sessions on the same wound/device are allowed
+        closed_a = MonitoringSession(
+            wound_id=s1_wound_id,
+            device_id=s1_device_id,
+            patch_id=unused_id,
+            status="CLOSED",
+            end_reason="PATCH_CHANGE",
+        )
+        closed_b = MonitoringSession(
+            wound_id=s1_wound_id,
+            device_id=s1_device_id,
+            patch_id=unused_id,
+            status="CLOSED",
+            end_reason="PATCH_CHANGE",
+        )
+        session.add_all([closed_a, closed_b])
+        await session.commit()
+
+
+async def test_concurrent_patch_replacement_and_disposable_patch_claim(
+    tmp_path: Path,
+    test_settings: Settings,
+) -> None:
+    """Verify real multi-connection concurrency for same-wound swap and cross-wound patch race."""
+    db_file = tmp_path / "concurrency_test.db"
+    engine = create_async_engine(
+        f"sqlite+aiosqlite:///{db_file.as_posix()}",
+        connect_args={"timeout": 10},
+    )
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+
+    file_db = DatabaseManager(settings=test_settings, engine=engine)
+    try:
+        await seed_demo_data_if_empty(file_db, test_settings)
+        # Ensure we have at least 3 UNUSED patches for both concurrency scenarios
+        async with file_db.sessionmaker() as session:
+            extra_patches = [
+                Patch(
+                    patch_sn=f"WM-CONC-2026-{idx:03d}",
+                    batch_no="B2026-CONC",
+                    patch_model="CHRONIC",
+                    status="UNUSED",
+                )
+                for idx in range(1, 4)
+            ]
+            session.add_all(extra_patches)
+            await session.commit()
+
+        app = create_app(settings=test_settings, db=file_db)
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            doc_auth = await _login(client, "dr.lin", "WeimeiDoctor#2026")
+            doc_headers = {"Authorization": f"Bearer {doc_auth['access_token']}"}
+
+            patients = (await client.get("/api/v1/patients", headers=doc_headers)).json()
+            wound1 = patients[0]["wounds"][0]
+            wound2 = patients[1]["wounds"][0]
+            w1_sess = wound1["active_session"]
+            w2_sess = wound2["active_session"]
+            assert w1_sess is not None and w2_sess is not None
+
+            unused_patches = (
+                await client.get("/api/v1/patches?status=UNUSED", headers=doc_headers)
+            ).json()
+            assert len(unused_patches) >= 3
+            patch_a = unused_patches[0]["id"]
+            patch_b = unused_patches[1]["id"]
+            contested_patch = unused_patches[2]["id"]
+
+            # Scenario 1: Same wound concurrently replaces with two different UNUSED patches
+            resp_1a, resp_1b = await asyncio.gather(
+                client.post(
+                    "/api/v1/monitoring-sessions",
+                    headers=doc_headers,
+                    json={
+                        "wound_id": wound1["id"],
+                        "device_id": w1_sess["device_id"],
+                        "patch_id": patch_a,
+                        "end_reason": "PATCH_CHANGE",
+                        "detail": "并发换片 A",
+                    },
+                ),
+                client.post(
+                    "/api/v1/monitoring-sessions",
+                    headers=doc_headers,
+                    json={
+                        "wound_id": wound1["id"],
+                        "device_id": w1_sess["device_id"],
+                        "patch_id": patch_b,
+                        "end_reason": "PATCH_CHANGE",
+                        "detail": "并发换片 B",
+                    },
+                ),
+            )
+            statuses_s1 = sorted([resp_1a.status_code, resp_1b.status_code])
+            assert statuses_s1 in ([201, 201], [201, 409]), (resp_1a.text, resp_1b.text)
+
+            async with file_db.sessionmaker() as session:
+                active_w1 = list(
+                    (
+                        await session.scalars(
+                            select(MonitoringSession).where(
+                                MonitoringSession.wound_id == wound1["id"],
+                                MonitoringSession.status == "ACTIVE",
+                            )
+                        )
+                    ).all()
+                )
+                active_d1 = list(
+                    (
+                        await session.scalars(
+                            select(MonitoringSession).where(
+                                MonitoringSession.device_id == w1_sess["device_id"],
+                                MonitoringSession.status == "ACTIVE",
+                            )
+                        )
+                    ).all()
+                )
+                assert len(active_w1) == 1
+                assert len(active_d1) == 1
+                assert active_w1[0].id == active_d1[0].id
+
+            # Scenario 2: Two different wounds concurrently compete for the SAME UNUSED patch
+            resp_2a, resp_2b = await asyncio.gather(
+                client.post(
+                    "/api/v1/monitoring-sessions",
+                    headers=doc_headers,
+                    json={
+                        "wound_id": wound1["id"],
+                        "device_id": w1_sess["device_id"],
+                        "patch_id": contested_patch,
+                        "end_reason": "PATCH_CHANGE",
+                        "detail": "创面 1 争抢贴片",
+                    },
+                ),
+                client.post(
+                    "/api/v1/monitoring-sessions",
+                    headers=doc_headers,
+                    json={
+                        "wound_id": wound2["id"],
+                        "device_id": w2_sess["device_id"],
+                        "patch_id": contested_patch,
+                        "end_reason": "PATCH_CHANGE",
+                        "detail": "创面 2 争抢贴片",
+                    },
+                ),
+            )
+            statuses_s2 = sorted([resp_2a.status_code, resp_2b.status_code])
+            assert statuses_s2 == [201, 409], (resp_2a.text, resp_2b.text)
+
+            async with file_db.sessionmaker() as session:
+                bound_count = int(
+                    (
+                        await session.scalar(
+                            select(func.count(MonitoringSession.id)).where(
+                                MonitoringSession.patch_id == contested_patch
+                            )
+                        )
+                    )
+                    or 0
+                )
+                assert bound_count == 1
+                patch_row = await session.scalar(select(Patch).where(Patch.id == contested_patch))
+                assert patch_row is not None and patch_row.status == "IN_USE"
+                # Both wounds still have exactly 1 ACTIVE session each
+                for wid in (wound1["id"], wound2["id"]):
+                    cnt = int(
+                        (
+                            await session.scalar(
+                                select(func.count(MonitoringSession.id)).where(
+                                    MonitoringSession.wound_id == wid,
+                                    MonitoringSession.status == "ACTIVE",
+                                )
+                            )
+                        )
+                        or 0
+                    )
+                    assert cnt == 1
+    finally:
+        await file_db.close()

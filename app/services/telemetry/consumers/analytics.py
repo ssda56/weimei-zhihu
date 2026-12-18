@@ -112,6 +112,8 @@ async def run_kinetics_assessment(
     reading: SensorReading,
     monitoring_session: MonitoringSession,
     wound: Wound,
+    *,
+    update_wound_stage: bool = True,
 ) -> KineticsAssessment | None:
     """Infer versioned LACS/ZFMs kinetics for non-INVALID readings and update cumulative release."""
     if reading.quality_status == "INVALID":
@@ -145,7 +147,8 @@ async def run_kinetics_assessment(
         100.0,
         round(monitoring_session.cumulative_lacs_release_pct + increment, 2),
     )
-    wound.current_stage = assessment.wound_stage
+    if update_wound_stage:
+        wound.current_stage = assessment.wound_stage
 
     await session.flush()
     return assessment

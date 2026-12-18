@@ -13,8 +13,10 @@ async def persist_reading(
     normalized: NormalizedReading,
     device: Device,
     frame: ParsedFrame,
+    *,
+    update_device_state: bool = True,
 ) -> SensorReading:
-    """Immutably insert a new `SensorReading` row and refresh `t_device` telemetry status."""
+    """Immutably insert a new `SensorReading` row and optionally refresh live `t_device` state."""
     metric_quality_payload = {k: v.value for k, v in normalized.metric_quality.items()}
     reading = SensorReading(
         session_id=normalized.session_id,
@@ -39,13 +41,16 @@ async def persist_reading(
     )
     session.add(reading)
 
-    device.battery_pct = frame.battery_pct
-    device.battery_mv = frame.battery_mv
-    device.charging_state = frame.charging_state
-    if frame.mux_channel_health:
-        device.mux_channel_health_json = json.dumps(frame.mux_channel_health, ensure_ascii=False)
-    device.last_seen_at = normalized.recorded_at
-    device.is_online = True
+    if update_device_state:
+        device.battery_pct = frame.battery_pct
+        device.battery_mv = frame.battery_mv
+        device.charging_state = frame.charging_state
+        if frame.mux_channel_health:
+            device.mux_channel_health_json = json.dumps(
+                frame.mux_channel_health, ensure_ascii=False
+            )
+        device.last_seen_at = normalized.recorded_at
+        device.is_online = True
 
     await session.flush()
     return reading

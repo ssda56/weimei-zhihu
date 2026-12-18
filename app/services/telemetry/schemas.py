@@ -3,9 +3,10 @@
 from datetime import datetime
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 from app.schemas.common import DataSource, QualityStatus
+from app.schemas.telemetry import normalize_to_naive_utc
 
 
 class RawTelemetryEnvelope(BaseModel):
@@ -16,7 +17,21 @@ class RawTelemetryEnvelope(BaseModel):
     payload_format: Literal["hex20", "json"]
     raw_hex: str | None = None
     raw_json: dict[str, Any] | None = None
+    session_id: int | None = None
+    captured_at: datetime | None = None
     received_at: datetime
+
+    @field_validator("captured_at", mode="after")
+    @classmethod
+    def _normalize_captured_at(cls, value: datetime | None) -> datetime | None:
+        return normalize_to_naive_utc(value)
+
+    @field_validator("received_at", mode="after")
+    @classmethod
+    def _normalize_received_at(cls, value: datetime) -> datetime:
+        normalized = normalize_to_naive_utc(value)
+        assert normalized is not None
+        return normalized
 
 
 class ParsedFrame(BaseModel):
@@ -35,6 +50,13 @@ class ParsedFrame(BaseModel):
     mux_channel_health: dict[str, str] = Field(default_factory=dict)
     raw_hex_frame: str = ""
     crc_verified: bool = True
+    session_id: int | None = None
+    captured_at: datetime | None = None
+
+    @field_validator("captured_at", mode="after")
+    @classmethod
+    def _normalize_captured_at(cls, value: datetime | None) -> datetime | None:
+        return normalize_to_naive_utc(value)
 
 
 class NormalizedReading(BaseModel):
