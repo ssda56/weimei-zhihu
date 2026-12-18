@@ -215,6 +215,7 @@ export async function injectSimulatorApi(payload: {
   woundId: number;
   deviceUid?: string;
   scenario?: SimulatorScenario;
+  ideControl?: "conductivity" | "humidity";
   customMetrics?: Record<string, number>;
   injectSuspect?: boolean;
   injectInvalid?: boolean;
@@ -237,6 +238,7 @@ export async function injectSimulatorApi(payload: {
       wound_id: payload.woundId,
       device_uid: payload.deviceUid,
       scenario: payload.scenario ?? "NORMAL_HEALING",
+      ide_control: payload.ideControl,
       custom_metrics: payload.customMetrics,
       inject_suspect: Boolean(payload.injectSuspect),
       inject_invalid: Boolean(payload.injectInvalid),

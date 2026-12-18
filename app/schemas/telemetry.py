@@ -110,9 +110,17 @@ class SimulatorInjectRequest(BaseModel):
     wound_id: int | None = None
     scenario: SimulatorScenarioLiteral = "NORMAL_HEALING"
     custom_metrics: dict[str, float] | None = None
+    ide_control: Literal["conductivity", "humidity"] | None = None
     inject_suspect: bool = False
     inject_invalid: bool = False
     inject_bad_crc: bool = False
+
+    @field_validator("custom_metrics", mode="before")
+    @classmethod
+    def _numeric_metrics(cls, value: Any) -> Any:
+        if isinstance(value, dict) and any(type(v) not in (int, float) for v in value.values()):
+            raise ValueError("Custom metrics must be numeric")
+        return value
 
 
 class SimulatorStreamRequest(BaseModel):
