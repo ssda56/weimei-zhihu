@@ -10,6 +10,7 @@ import {
   createMeasurementApi,
   createMonitoringSessionApi,
   fetchBootstrapData,
+  fetchCareEventsApi,
   injectSimulatorApi,
   toggleSimulatorStreamApi,
   triggerSosApi,
@@ -178,12 +179,8 @@ interface TelemetryState {
       operatorRole: UserRole;
     },
   ) => Promise<void>;
-  replacePatchSession: (
-    woundId: number,
-    patchSn: string,
-    batchNo: string,
-    operatorName: string,
-  ) => void;
+  replacePatchSession: (woundId: number, patchId: number, detail?: string) => Promise<void>;
+  refreshPatchEvents: (woundId: number, sessionId: number) => Promise<void>;
   addAiReport: (woundId: number, report: AiReport) => void;
   addKnowledgeDoc: (doc: KnowledgeDocument) => void;
 }
@@ -219,8 +216,6 @@ let nextKineticsId = 19000;
 let nextAlertId = 1200;
 let nextCareEventId = 2000;
 let nextMeasurementId = 1500;
-let nextSessionId = 600;
-let nextPatchId = 500;
 
 let activeWs: WebSocket | null = null;
 let wsPingTimer: number | null = null;
@@ -894,84 +889,50 @@ export const useTelemetryStore = create<TelemetryState>((set, get) => ({
     }));
   },
 
-  replacePatchSession: (woundId, patchSn, batchNo, operatorName) => {
-    const state = get();
-    const nowIso = new Date().toISOString();
-    const oldSession = state.sessions.find(
-      (s) => s.woundId === woundId && s.status === "ACTIVE",
-    );
-    if (!USE_MOCK_DATA && oldSession) {
-      const unusedPatch = state.patches.find((p) => p.status === "UNUSED");
-      if (unusedPatch) {
-        void createMonitoringSessionApi({
-          woundId,
-          deviceId: oldSession.deviceId,
-          patchId: unusedPatch.id,
-          detail: `更换贴片 ${unusedPatch.patchSn}（批次 ${unusedPatch.batchNo}）`,
-        }).catch(() => {});
-      }
+  replacePatchSession: async (woundId, patchId, detail) => {
+    const { sessions, patches } = get();
+    const old = sessions.find((s) => s.woundId === woundId && s.status === "ACTIVE");
+    const patch = patches.find((p) => p.id === patchId && p.status === "UNUSED");
+    if (USE_MOCK_DATA || !old || !patch || old.patchId === patchId) {
+      throw new Error("请核对当前监测会话与贴片库存");
     }
 
-    nextPatchId += 1;
-    const newPatch: PatchRecord = {
-      id: nextPatchId,
-      patchSn,
-      batchNo,
-      patchModel: "CHRONIC",
-      lacsGraftingPct: 4.0,
-      zfmsLoadingUgMl: 150.0,
-      shelfLifeHours: 72,
-      status: "IN_USE",
-      manufacturedAt: nowIso.slice(0, 10),
-      expiresAt: "2027-06-18",
-    };
-
-    nextSessionId += 1;
-    const newSession: MonitoringSession = {
-      id: nextSessionId,
-      woundId,
-      deviceId: oldSession?.deviceId ?? 301,
-      patchId: newPatch.id,
-      status: "ACTIVE",
-      startedAt: nowIso,
-      endedAt: null,
-      endReason: null,
-      cumulativeLacsReleasePct: 0.0,
-    };
-
-    nextCareEventId += 1;
-    const changeEvent: CareEvent = {
-      id: nextCareEventId,
-      woundId,
-      sessionId: newSession.id,
-      operatorName,
-      operatorRole: "DOCTOR",
-      eventType: "PATCH_CHANGE",
-      title: `更换智能贴片 ${patchSn}（开启新会话 #${newSession.id}）`,
-      detail: `已原子关闭旧会话 #${oldSession?.id ?? "-"}，旧贴片置为 REPLACED，启用批次 ${batchNo} 新贴片。`,
-      occurredAt: nowIso,
-    };
-
-    set({
-      patches: [
-        ...state.patches.map((p) =>
-          p.id === oldSession?.patchId ? { ...p, status: "REPLACED" as const } : p,
-        ),
-        newPatch,
-      ],
-      sessions: [
-        ...state.sessions.map((s) =>
-          s.id === oldSession?.id
-            ? { ...s, status: "CLOSED" as const, endedAt: nowIso, endReason: "PATCH_CHANGE" as const }
-            : s,
-        ),
-        newSession,
-      ],
-      careEventsByWound: {
-        ...state.careEventsByWound,
-        [woundId]: [changeEvent, ...(state.careEventsByWound[woundId] ?? [])],
-      },
+    const session = await createMonitoringSessionApi({
+      woundId, deviceId: old.deviceId, patchId, detail,
     });
+    if (
+      !session.id || session.id === old.id || session.status !== "ACTIVE" ||
+      session.woundId !== woundId || session.deviceId !== old.deviceId ||
+      session.patchId !== patchId || session.patchSn !== patch.patchSn
+    ) throw new Error("返回的监测会话与所选贴片不一致");
+
+    // The POST has committed. A failed timeline refresh must never repeat the replacement.
+    set((state) => ({
+      sessions: [
+        ...state.sessions.map((s) => s.id === old.id
+          ? { ...s, status: "CLOSED" as const, endedAt: session.startedAt, endReason: "PATCH_CHANGE" as const }
+          : s),
+        session,
+      ],
+      patches: state.patches.map((p) => {
+        if (p.id === old.patchId) return { ...p, status: "REPLACED" as const };
+        if (p.id === patchId) return { ...p, status: "IN_USE" as const };
+        return p;
+      }),
+    }));
+    await get().refreshPatchEvents(woundId, session.id);
+  },
+
+  refreshPatchEvents: async (woundId, sessionId) => {
+    const events = await fetchCareEventsApi(woundId);
+    if (
+      events.some((event) => event.woundId !== woundId) ||
+      !events.some((event) => event.sessionId === sessionId && event.eventType === "PATCH_CHANGE")
+    ) throw new Error("尚未取得本次更换记录");
+    if (!get().sessions.some((s) => s.id === sessionId && s.status === "ACTIVE")) return;
+    set((state) => ({
+      careEventsByWound: { ...state.careEventsByWound, [woundId]: events },
+    }));
   },
 
   addAiReport: (woundId, report) => {

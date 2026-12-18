@@ -108,10 +108,9 @@ function WoundDetail({ wound }: { wound: WoundRecord }) {
     () => sessions.filter((s) => s.woundId === wound.id),
     [sessions, wound.id],
   );
-  const activeSession =
-    woundSessions.find((s) => s.status === "ACTIVE") ?? woundSessions[0];
+  const activeSession = woundSessions.find((s) => s.status === "ACTIVE");
   const [selectedSessionId, setSelectedSessionId] = useState<number>(
-    activeSession?.id ?? 501,
+    activeSession?.id ?? 0,
   );
 
   useEffect(() => {
@@ -429,10 +428,10 @@ function WoundDetail({ wound }: { wound: WoundRecord }) {
               <DataProvenanceBadge kind={provenance} />
             </div>
             <p className="text-xs text-ink-secondary mt-1">
-              创面部位：{wound.woundSite} · 活跃会话 #{activeSession?.id ?? "--"} · 主控板{" "}
+              创面部位：{wound.woundSite} · {activeSession ? "监测中" : "暂无监测会话"} · 主控板{" "}
               <span className="font-mono">{device?.deviceUid ?? "--"}</span> · 贴片{" "}
               <span className="font-mono">{patch?.patchSn ?? "--"}</span>（已佩戴{" "}
-              <span className="tabular-nums font-medium">{elapsedHours}h</span> / 参考上限 72h）
+              <span className="tabular-nums font-medium">{elapsedHours}h</span> / 参考上限 {patch?.shelfLifeHours ?? "--"}h）
             </p>
           </div>
         </div>
@@ -713,7 +712,7 @@ function WoundDetail({ wound }: { wound: WoundRecord }) {
                 <div className="flex justify-between">
                   <span className="text-ink-secondary">固件 / 通信</span>
                   <span className="font-mono">
-                    {device?.firmwareVersion} · {device?.commMode}
+                    {device?.firmwareVersion} · {device?.commMode === "BLE_5_0" ? "蓝牙" : device ? "无线网络" : "--"}
                   </span>
                 </div>
                 <div className="flex justify-between items-center">
@@ -725,7 +724,7 @@ function WoundDetail({ wound }: { wound: WoundRecord }) {
                 </div>
                 <div className="flex justify-between">
                   <span className="text-ink-secondary">TP4056 充电状态</span>
-                  <span className="font-mono">{device?.chargingState}</span>
+                  <span className="font-mono">{device ? { CHARGING: "充电中", FULL: "已充满", DISCHARGING: "放电中" }[device.chargingState] : "--"}</span>
                 </div>
               </div>
 
@@ -733,12 +732,12 @@ function WoundDetail({ wound }: { wound: WoundRecord }) {
                 <div className="font-semibold text-ink-primary">一次性智能贴片</div>
                 <div className="flex justify-between">
                   <span className="text-ink-secondary">序列号 / 批次</span>
-                  <span className="font-mono">{patch?.batchNo}</span>
+                  <span className="font-mono">{patch?.patchSn ?? "--"} / {patch?.batchNo ?? "--"}</span>
                 </div>
                 <div className="flex justify-between">
                   <span className="text-ink-secondary">已佩戴 / 参考上限</span>
                   <span className="font-semibold tabular-nums">
-                    {elapsedHours}h / {patch?.shelfLifeHours ?? 72}h
+                    {elapsedHours}h / {patch?.shelfLifeHours ?? "--"}h
                   </span>
                 </div>
                 <div className="w-full h-2 rounded-full bg-surface overflow-hidden border border-hairline">
@@ -961,7 +960,7 @@ function WoundDetail({ wound }: { wound: WoundRecord }) {
               >
                 {woundSessions.map((s) => (
                   <option key={s.id} value={s.id}>
-                    会话 #{s.id} ({s.status === "ACTIVE" ? "进行中" : "已结束 · 历史"})
+                    {patches.find((p) => p.id === s.patchId)?.patchSn ?? "贴片编号未登记"}（{s.status === "ACTIVE" ? "进行中" : "已结束"}）
                   </option>
                 ))}
               </select>

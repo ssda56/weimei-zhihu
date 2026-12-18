@@ -111,28 +111,36 @@ export function mapDevice(raw: RawObj): DeviceRecord {
 }
 
 export function mapPatch(raw: RawObj): PatchRecord {
+  if (
+    !Number.isInteger(raw.id) || !asStr(raw.patch_sn).trim() || !asStr(raw.batch_no).trim() ||
+    !["UNUSED", "IN_USE", "REPLACED", "EXPIRED"].includes(asStr(raw.status)) ||
+    !Number.isFinite(raw.lacs_grafting_pct) || !Number.isFinite(raw.zfms_loading_ug_ml) ||
+    !Number.isFinite(raw.shelf_life_hours)
+  ) throw new Error("贴片库存资料不完整");
   return {
     id: asNum(raw.id),
     patchSn: asStr(raw.patch_sn),
     batchNo: asStr(raw.batch_no),
-    patchModel:
-      (asStr(raw.patch_model, "CHRONIC") as PatchRecord["patchModel"]) || "CHRONIC",
-    lacsGraftingPct: asNum(raw.lacs_grafting_pct, 4.0),
-    zfmsLoadingUgMl: asNum(raw.zfms_loading_ug_ml, 150),
-    shelfLifeHours: asNum(raw.shelf_life_hours, 72),
-    status: (asStr(raw.status, "UNUSED") as PatchRecord["status"]) || "UNUSED",
-    manufacturedAt: asIso(raw.manufactured_at),
-    expiresAt: asOptIso(raw.expires_at) ?? "2027-06-30",
+    patchModel: asStr(raw.patch_model) as PatchRecord["patchModel"],
+    lacsGraftingPct: Number(raw.lacs_grafting_pct),
+    zfmsLoadingUgMl: Number(raw.zfms_loading_ug_ml),
+    shelfLifeHours: Number(raw.shelf_life_hours),
+    status: raw.status as PatchRecord["status"],
+    manufacturedAt: asStr(raw.manufactured_at),
+    expiresAt: asOptIso(raw.expires_at),
   };
 }
 
 export function mapSession(raw: RawObj): MonitoringSession {
+  if ((raw.status !== "ACTIVE" && raw.status !== "CLOSED") || !raw.started_at) {
+    throw new Error("无法核实监测会话状态");
+  }
   return {
     id: asNum(raw.id),
     woundId: asNum(raw.wound_id),
     deviceId: asNum(raw.device_id),
     patchId: asNum(raw.patch_id),
-    status: asStr(raw.status, "ACTIVE") === "CLOSED" ? "CLOSED" : "ACTIVE",
+    status: raw.status,
     startedAt: asIso(raw.started_at),
     endedAt: asOptIso(raw.ended_at),
     endReason: raw.end_reason ? (asStr(raw.end_reason) as MonitoringSession["endReason"]) : null,

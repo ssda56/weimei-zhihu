@@ -331,12 +331,19 @@ export async function createCareEventApi(
   return mapCareEvent(raw);
 }
 
+export async function fetchCareEventsApi(woundId: number): Promise<CareEvent[]> {
+  const rows = await apiFetch<Record<string, unknown>[]>(`/wounds/${woundId}/care-events`, {
+    token: currentToken(),
+  });
+  return rows.map(mapCareEvent);
+}
+
 export async function createMonitoringSessionApi(payload: {
   woundId: number;
   deviceId: number;
   patchId: number;
-  detail: string;
-}): Promise<MonitoringSession> {
+  detail?: string;
+}): Promise<MonitoringSession & { patchSn: string }> {
   const raw = await apiFetch<Record<string, unknown>>("/monitoring-sessions", {
     method: "POST",
     token: currentToken(),
@@ -348,7 +355,7 @@ export async function createMonitoringSessionApi(payload: {
       detail: payload.detail,
     }),
   });
-  return mapSession(raw);
+  return { ...mapSession(raw), patchSn: String(raw.patch_sn ?? "") };
 }
 
 export async function generateAiReportApi(woundId: number): Promise<AiReport> {

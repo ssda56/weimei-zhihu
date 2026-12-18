@@ -100,7 +100,7 @@ export interface PatchRecord {
   shelfLifeHours: number;
   status: "UNUSED" | "IN_USE" | "REPLACED" | "EXPIRED";
   manufacturedAt: string;
-  expiresAt: string;
+  expiresAt: string | null;
 }
 
 export interface MonitoringSession {
