@@ -117,6 +117,21 @@ class TelemetryPipeline:
         self.normalizer = normalizer or TelemetryNormalizer(DeviceKalmanBank())
         self.broker = broker or TelemetryBroker()
         self._session_locks: dict[int, _SessionLockEntry] = {}
+        self._pending_resets: set[int] = set()
+
+    def reset_closed_sessions(self, closed_session_ids: list[int]) -> None:
+        """Clear Kalman filter states for closed monitoring sessions safely.
+
+        If a closed session currently has an in-flight ingest holding its per-session lock,
+        defer the reset until the lock is released so concurrent consistency is preserved.
+        """
+        for sid in closed_session_ids:
+            entry = self._session_locks.get(sid)
+            if entry is not None and entry.waiters > 0:
+                self._pending_resets.add(sid)
+            else:
+                self._pending_resets.discard(sid)
+                self.normalizer.kalman_bank.reset_session(sid)
 
     @asynccontextmanager
     async def _acquire_session_lock(self, session_id: int) -> AsyncIterator[None]:
@@ -136,6 +151,9 @@ class TelemetryPipeline:
             entry.waiters -= 1
             if entry.waiters == 0 and self._session_locks.get(session_id) is entry:
                 del self._session_locks[session_id]
+                if session_id in self._pending_resets:
+                    self._pending_resets.discard(session_id)
+                    self.normalizer.kalman_bank.reset_session(session_id)
 
     @staticmethod
     def _duplicate_response(
