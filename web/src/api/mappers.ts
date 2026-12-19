@@ -295,16 +295,28 @@ export function mapKnowledgeDoc(raw: RawObj): KnowledgeDocument {
   return {
     id: asNum(raw.id),
     fileSha256: asStr(raw.file_sha256),
+    isDeleted: raw.is_deleted === true,
+    deletedAt: asStr(raw.deleted_at) || null,
+    deletedByName: asStr(raw.deleted_by_name),
+    vectorCleanupPending: raw.vector_cleanup_pending === true,
+    vectorStatus: asStr(raw.vector_status),
+    sourceOrigin: asStr(raw.source_origin),
+    externalId: asStr(raw.external_id) || null,
+    pmid: asStr(raw.pmid) || null,
+    pmcid: asStr(raw.pmcid) || null,
+    doiNormalized: asStr(raw.doi_normalized) || null,
+    contentScope: asStr(raw.content_scope),
+    importBatchId: asStr(raw.import_batch_id) || null,
     title: asStr(raw.title),
     sourceType:
-      (asStr(raw.source_type, "GUIDELINE") as KnowledgeDocument["sourceType"]) || "GUIDELINE",
+      asStr(raw.source_type) as KnowledgeDocument["sourceType"],
     evidenceLevel:
-      (asStr(raw.evidence_level, "LEVEL_2") as KnowledgeDocument["evidenceLevel"]) || "LEVEL_2",
+      asStr(raw.evidence_level) as KnowledgeDocument["evidenceLevel"],
     woundTags: Array.isArray(raw.wound_tags) ? raw.wound_tags.map(String) : [],
     year: asNum(raw.year, 2025),
     doiOrRef: asStr(raw.doi_or_ref),
     chunkCount: asNum(raw.chunk_count, 0),
-    status: (asStr(raw.status, "INDEXED") as KnowledgeDocument["status"]) || "INDEXED",
+    status: asStr(raw.status) as KnowledgeDocument["status"],
     createdAt: asIso(raw.created_at),
   };
 }
@@ -312,13 +324,15 @@ export function mapKnowledgeDoc(raw: RawObj): KnowledgeDocument {
 export function mapEvidenceToCitation(raw: RawObj): LiteratureCitation {
   const excerpt = asStr(raw.excerpt);
   return {
+    sourceRemoved: raw.source_removed === true,
+    sourceStatusLabel: asStr(raw.source_status_label) || null,
     id: asNum(raw.citation_id, asNum(raw.id, 1)),
     docId: asNum(raw.doc_id),
     title: asStr(raw.title),
     sourceType:
-      (asStr(raw.source_type, "GUIDELINE") as LiteratureCitation["sourceType"]) || "GUIDELINE",
+      asStr(raw.source_type) as LiteratureCitation["sourceType"],
     evidenceLevel:
-      (asStr(raw.evidence_level, "LEVEL_2") as LiteratureCitation["evidenceLevel"]) || "LEVEL_2",
+      asStr(raw.evidence_level) as LiteratureCitation["evidenceLevel"],
     year: asNum(raw.year, 2025),
     doiOrRef: asStr(raw.doi_or_ref),
     sectionTitle: asStr(raw.section_title),
@@ -338,9 +352,9 @@ export function mapEvidenceToRagHit(raw: RawObj): RagSearchHit {
     docId: asNum(raw.doc_id),
     docTitle: asStr(raw.title),
     sourceType:
-      (asStr(raw.source_type, "GUIDELINE") as KnowledgeDocument["sourceType"]) || "GUIDELINE",
+      asStr(raw.source_type) as KnowledgeDocument["sourceType"],
     evidenceLevel:
-      (asStr(raw.evidence_level, "LEVEL_2") as KnowledgeDocument["evidenceLevel"]) || "LEVEL_2",
+      asStr(raw.evidence_level) as KnowledgeDocument["evidenceLevel"],
     sectionTitle: asStr(raw.section_title),
     pageRef: asStr(raw.page_ref, "p.1"),
     childSnippet: asStr(raw.excerpt),

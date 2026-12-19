@@ -30,6 +30,8 @@ import {
   downsamplePreserveExtrema,
   EChartCard,
 } from "@/components/shared/EChartCard";
+import type { LiteratureCitation } from "@/api/types";
+import { CitationDrawer } from "@/features/ai/CitationDrawer";
 import { SafeMarkdown } from "@/components/shared/SafeMarkdown";
 import { Button, SegmentedTabs } from "@/components/ui/Primitives";
 import {
@@ -137,6 +139,7 @@ function WoundDetail({ wound }: { wound: WoundRecord }) {
   const [smoothCurve, setSmoothCurve] = useState(false); // Default smooth: false per rule #5
   const [railTab, setRailTab] = useState<RailTab>("model");
   const [bottomTab, setBottomTab] = useState<BottomTab>("measurements");
+  const [citation, setCitation] = useState<LiteratureCitation | null>(null);
   const [expandedReportId, setExpandedReportId] = useState<number | null>(
     latestAiReport?.id ?? null,
   );
@@ -395,6 +398,7 @@ function WoundDetail({ wound }: { wound: WoundRecord }) {
 
   return (
     <div className="space-y-4">
+      <CitationDrawer citation={citation} onClose={() => setCitation(null)} />
       {/* Top Clinical Header Bar (MD+ style) */}
       <section className="rounded-2xl bg-surface border border-hairline shadow-clinical p-4 flex flex-wrap items-center justify-between gap-4">
         <div className="flex items-start gap-3 min-w-0">
@@ -894,6 +898,7 @@ function WoundDetail({ wound }: { wound: WoundRecord }) {
                     <SafeMarkdown
                       content={latestAiReport.summaryMd}
                       citations={latestAiReport.citations}
+                      onCitationClick={setCitation}
                     />
                   </div>
                 ) : (
@@ -1209,7 +1214,18 @@ function WoundDetail({ wound }: { wound: WoundRecord }) {
                       <SafeMarkdown
                         content={rep.summaryMd}
                         citations={rep.citations}
+                        onCitationClick={setCitation}
                       />
+                      {rep.citations.filter(c => c.sourceRemoved).map(c => (
+                        <button
+                          key={c.id}
+                          type="button"
+                          className="block text-left rounded-lg bg-amber-50 text-amber-800 px-2 py-1 text-xs"
+                          onClick={() => setCitation(c)}
+                        >
+                          [{c.id}] {c.title} · 已移出
+                        </button>
+                      ))}
                       <div className="grid grid-cols-1 sm:grid-cols-5 gap-2">
                         {rep.verification.layers.map((layer) => (
                           <div

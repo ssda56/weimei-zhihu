@@ -38,6 +38,11 @@ export function CitationDrawer({
         <div className="space-y-4 text-xs">
           <div className="rounded-2xl bg-subtle/70 border border-hairline p-4 space-y-2">
             <div className="flex items-center gap-2 flex-wrap">
+              {citation.sourceRemoved && (
+                <span className="rounded-full bg-amber-50 text-amber-800 border border-amber-200 px-2 py-0.5">
+                  {citation.sourceStatusLabel || "原文献已移出知识库"}
+                </span>
+              )}
               <span className="px-2 py-0.5 rounded-full bg-blue-50 text-blue-700 border border-blue-200 font-semibold text-[10px]">
                 {EVIDENCE_LEVEL_LABELS[citation.evidenceLevel] ?? "证据等级未标注"}
               </span>
@@ -48,6 +53,11 @@ export function CitationDrawer({
                 {citation.year} · {citation.doiOrRef}
               </span>
             </div>
+            {citation.sourceRemoved && (
+              <p className="text-ink-secondary leading-relaxed">
+                当前展示为生成历史报告时归档的文献摘录快照，原文已从当前知识库移出，历史结论与校验记录保持不变。
+              </p>
+            )}
             <h4 className="text-sm font-bold text-ink-primary leading-snug">
               {citation.title}
             </h4>

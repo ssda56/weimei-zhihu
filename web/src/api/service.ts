@@ -17,7 +17,7 @@ import {
   mapSession,
   mapVerification,
 } from "@/api/mappers";
-import { buildAiDemoPayload, INITIAL_KNOWLEDGE_DOCS, MOCK_RAG_SEARCH_HITS } from "@/api/mockData";
+import { buildAiDemoPayload, MOCK_RAG_SEARCH_HITS } from "@/api/mockData";
 import type {
   AiChartSpec,
   AiPipelineStep,
@@ -28,6 +28,10 @@ import type {
   DeviceRecord,
   KineticsAssessment,
   KnowledgeDocument,
+  KnowledgeDocumentPage,
+  DocumentLifecycleResult,
+  BatchDeleteResult,
+  UploadKnowledgeResult,
   LiteratureCitation,
   MonitoringSession,
   PatchRecord,
@@ -139,17 +143,15 @@ export interface BootstrapBundle {
   careEventsByWound: Record<number, CareEvent[]>;
   aiReportsByWound: Record<number, AiReport[]>;
   alerts: AlertRecord[];
-  knowledgeDocs: KnowledgeDocument[];
 }
 
 export async function fetchBootstrapData(
   token: string,
   role: UserRole,
 ): Promise<BootstrapBundle> {
-  const [rawPatients, rawAlerts, rawDocs, rawDevices, rawPatches] = await Promise.all([
+  const [rawPatients, rawAlerts, rawDevices, rawPatches] = await Promise.all([
     apiFetch<Record<string, unknown>[]>("/patients", { token }),
     apiFetch<Record<string, unknown>[]>("/alerts", { token }),
-    apiFetch<Record<string, unknown>[]>("/rag/documents", { token }),
     role === "DOCTOR"
       ? apiFetch<Record<string, unknown>[]>("/devices", { token })
       : Promise.resolve([]),
@@ -162,7 +164,6 @@ export async function fetchBootstrapData(
   const devices = rawDevices.map(mapDevice);
   const patches = rawPatches.map(mapPatch);
   const alerts = rawAlerts.map(mapAlert);
-  const knowledgeDocs = rawDocs.map(mapKnowledgeDoc);
 
   const readingsByWound: Record<number, SensorReading[]> = {};
   const kineticsByWound: Record<number, KineticsAssessment[]> = {};
@@ -207,7 +208,6 @@ export async function fetchBootstrapData(
     careEventsByWound,
     aiReportsByWound,
     alerts,
-    knowledgeDocs,
   };
 }
 
@@ -409,73 +409,97 @@ export async function uploadKnowledgeDocApi(
   fileOrName: File | string,
   sourceType: KnowledgeDocument["sourceType"],
   evidenceLevel: KnowledgeDocument["evidenceLevel"],
-  existingDocs: KnowledgeDocument[],
-): Promise<{ duplicate: boolean; doc: KnowledgeDocument }> {
-  if (!USE_MOCK_DATA) {
-    const form = new FormData();
-    const file =
-      fileOrName instanceof File
-        ? fileOrName
-        : new File(
-            [
-              `# ${fileOrName.replace(/\.(pdf|md|docx)$/i, "")}\n` +
-                "慢性难愈合创面纳米酶敷料微环境监测与临床转化专家共识核心要点。\n",
-            ],
-            fileOrName.endsWith(".md") ? fileOrName : `${fileOrName}.md`,
-            { type: "text/markdown" },
-          );
-    form.append("file", file);
-    form.append("title", file.name.replace(/\.(pdf|md|docx)$/i, ""));
-    form.append("source_type", sourceType);
-    form.append("evidence_level", evidenceLevel);
-    form.append("year", "2026");
+): Promise<UploadKnowledgeResult> {
+  const form = new FormData();
+  const file =
+    fileOrName instanceof File
+      ? fileOrName
+      : new File(
+          [
+            `# ${fileOrName.replace(/\.(pdf|md|docx)$/i, "")}\n` +
+              "慢性难愈合创面纳米酶敷料微环境监测与临床转化专家共识核心要点。\n",
+          ],
+          fileOrName.endsWith(".md") ? fileOrName : `${fileOrName}.md`,
+          { type: "text/markdown" },
+        );
+  form.append("file", file);
+  form.append("title", file.name.replace(/\.(pdf|md|docx)$/i, ""));
+  form.append("source_type", sourceType);
+  form.append("evidence_level", evidenceLevel);
+  form.append("year", "2026");
 
-    const raw = await apiFetch<Record<string, unknown>>("/rag/documents", {
-      method: "POST",
-      token: currentToken(),
-      body: form,
-    });
-    const duplicate = Boolean(raw.deduplicated);
-    const docsRaw = await apiFetch<Record<string, unknown>[]>("/rag/documents", {
-      token: currentToken(),
-    });
-    const found = docsRaw.map(mapKnowledgeDoc).find((d) => d.id === Number(raw.doc_id));
-    return {
-      duplicate,
-      doc: found ?? {
-        id: Number(raw.doc_id),
-        fileSha256: String(raw.file_sha256 ?? ""),
-        title: String(raw.title ?? file.name),
-        sourceType,
-        evidenceLevel,
-        woundTags: [],
-        year: 2026,
-        doiOrRef: "",
-        chunkCount: Number(raw.parent_chunks ?? 0) + Number(raw.child_chunks ?? 0),
-        status: "INDEXED",
-        createdAt: new Date().toISOString(),
-      },
-    };
+  const raw = await apiFetch<Record<string, unknown>>("/rag/documents", {
+    method: "POST",
+    token: currentToken(),
+    body: form,
+  });
+  if (!Number.isInteger(raw.doc_id) || typeof raw.title !== "string") {
+    throw new Error("无法确认上传结果，请刷新文献列表核对。");
   }
-
-  const fileName = fileOrName instanceof File ? fileOrName.name : fileOrName;
-  const dup = existingDocs.find((d) => d.title === fileName);
-  if (dup) return { duplicate: true, doc: dup };
   return {
-    duplicate: false,
-    doc: {
-      id: Math.max(...existingDocs.map((d) => d.id), ...INITIAL_KNOWLEDGE_DOCS.map((d) => d.id)) + 1,
-      fileSha256: "local-demo-sha256",
-      title: fileName.replace(/\.(pdf|md|docx)$/i, ""),
-      sourceType,
-      evidenceLevel,
-      woundTags: ["新增语料"],
-      year: 2026,
-      doiOrRef: "UPLOAD-2026",
-      chunkCount: 8,
-      status: "INDEXED",
-      createdAt: new Date().toISOString(),
-    },
+    docId: Number(raw.doc_id),
+    title: raw.title,
+    duplicate: raw.deduplicated === true,
+    inTrash: raw.in_trash === true,
+    upgraded: raw.upgraded === true,
+    matchedBy: String(raw.matched_by ?? ""),
+    contentScope: String(raw.content_scope ?? ""),
+    message: String(raw.message ?? ""),
+    status: String(raw.status ?? ""),
+    chunkCount: Number(raw.parent_chunks) + Number(raw.child_chunks),
+  };
+}
+
+export async function fetchKnowledgeDocumentsPageApi({
+  page, pageSize, q, trash,
+}: { page: number; pageSize: number; q: string; trash: boolean }): Promise<KnowledgeDocumentPage> {
+  const params = new URLSearchParams({ page: String(page), page_size: String(pageSize), q });
+  const raw = await apiFetch<{
+    items: Record<string, unknown>[];
+    total: number; page: number; page_size: number; active_count: number; trash_count: number;
+  }>(`/rag/documents${trash ? "/trash" : ""}?${params}`, { token: currentToken() });
+  return {
+    items: raw.items.map(mapKnowledgeDoc), total: raw.total, page: raw.page,
+    pageSize: raw.page_size, activeCount: raw.active_count, trashCount: raw.trash_count,
+  };
+}
+
+async function changeDocument(docId: number, suffix: "" | "/restore" | "/permanent"): Promise<DocumentLifecycleResult> {
+  const raw = await apiFetch<{
+    doc_id: number; is_deleted: boolean; deleted_at: string | null; deleted_by_name: string;
+    deleted_by_user_id: number | null; vector_cleanup_pending: boolean; message: string;
+  }>(`/rag/documents/${docId}${suffix}`, {
+    token: currentToken(), method: suffix === "/restore" ? "POST" : "DELETE",
+  });
+  if (raw.doc_id !== docId || raw.is_deleted !== (suffix !== "/restore")) {
+    throw new Error("无法确认文献状态，请刷新列表核对。");
+  }
+  return {
+    docId, isDeleted: raw.is_deleted, deletedAt: raw.deleted_at, deletedByName: raw.deleted_by_name,
+    deletedByUserId: raw.deleted_by_user_id, vectorCleanupPending: raw.vector_cleanup_pending,
+    message: raw.message,
+  };
+}
+
+export const softDeleteKnowledgeDocApi = (id: number) => changeDocument(id, "");
+export const restoreKnowledgeDocApi = (id: number) => changeDocument(id, "/restore");
+export const permanentDeleteKnowledgeDocApi = (id: number) => changeDocument(id, "/permanent");
+
+export async function batchSoftDeleteKnowledgeDocsApi(docIds: number[]): Promise<BatchDeleteResult> {
+  const raw = await apiFetch<{
+    deleted_ids: number[]; already_deleted_ids: number[];
+    failed: { doc_id: number; reason: string }[]; vector_cleanup_pending_ids: number[];
+  }>("/rag/documents/batch-delete", {
+    token: currentToken(), method: "POST", body: JSON.stringify({ doc_ids: docIds }),
+  });
+  const reported = [...raw.deleted_ids, ...raw.already_deleted_ids, ...raw.failed.map(f => f.doc_id)];
+  if (reported.length !== docIds.length || !docIds.every(id => reported.includes(id))) {
+    throw new Error("批量处理结果不完整，请刷新列表核对。");
+  }
+  return {
+    deletedIds: raw.deleted_ids, alreadyDeletedIds: raw.already_deleted_ids,
+    failed: raw.failed.map(f => ({ docId: f.doc_id, reason: f.reason })),
+    vectorCleanupPendingIds: raw.vector_cleanup_pending_ids,
   };
 }
 

@@ -260,6 +260,8 @@ export interface VerificationResult {
 }
 
 export interface LiteratureCitation {
+  sourceRemoved?: boolean;
+  sourceStatusLabel?: string | null;
   id: number;
   docId: number;
   title: string;
@@ -362,7 +364,75 @@ export interface AiReport {
   createdAt: string;
 }
 
+export const DOC_STATUS_LABELS: Record<string, string> = {
+  INDEXING: "索引中", INDEXED: "已索引", FAILED: "索引失败",
+};
+export const VECTOR_STATUS_LABELS: Record<string, string> = {
+  NOT_CONFIGURED: "未启用语义检索",
+  INDEXED: "语义索引就绪",
+  FAILED: "语义索引失败",
+  PENDING: "等待语义索引",
+  INDEXING: "语义索引中",
+};
+export const SOURCE_ORIGIN_LABELS: Record<string, string> = {
+  LOCAL_UPLOAD: "本地上传", SEED_BUILTIN: "预置文献", PUBMED_API: "外部文献",
+};
+export const CONTENT_SCOPE_LABELS: Record<string, string> = {
+  FULL_TEXT: "全文", ABSTRACT_ONLY: "仅摘要",
+};
+
+export interface KnowledgeDocumentPage {
+  items: KnowledgeDocument[];
+  page: number;
+  pageSize: number;
+  total: number;
+  activeCount: number;
+  trashCount: number;
+}
+
+export interface DocumentLifecycleResult {
+  docId: number;
+  isDeleted: boolean;
+  deletedAt: string | null;
+  deletedByName: string;
+  deletedByUserId: number | null;
+  vectorCleanupPending: boolean;
+  message: string;
+}
+
+export interface BatchDeleteResult {
+  deletedIds: number[];
+  alreadyDeletedIds: number[];
+  failed: { docId: number; reason: string }[];
+  vectorCleanupPendingIds: number[];
+}
+
+export interface UploadKnowledgeResult {
+  docId: number;
+  title: string;
+  duplicate: boolean;
+  inTrash: boolean;
+  upgraded: boolean;
+  matchedBy: string;
+  contentScope: string;
+  message: string;
+  chunkCount: number;
+  status: string;
+}
+
 export interface KnowledgeDocument {
+  isDeleted?: boolean;
+  deletedAt?: string | null;
+  deletedByName?: string;
+  vectorCleanupPending?: boolean;
+  vectorStatus?: string;
+  sourceOrigin?: string;
+  externalId?: string | null;
+  pmid?: string | null;
+  pmcid?: string | null;
+  doiNormalized?: string | null;
+  contentScope?: string;
+  importBatchId?: string | null;
   id: number;
   fileSha256: string;
   title: string;

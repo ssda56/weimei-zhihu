@@ -229,7 +229,21 @@ function WoundAiWorkspace({ wound, patientName }: { wound: WoundRecord; patientN
       </div>
 
       {activeTab === "rag" ? (
-        <RagKnowledgeTab />
+        <RagKnowledgeTab onSourceChange={(ids, removed) => {
+          const update = (cite: LiteratureCitation) => ids.includes(cite.docId)
+            ? { ...cite, sourceRemoved: removed, sourceStatusLabel: null }
+            : cite;
+          setMessages(prev => prev.map(msg => msg.citations
+            ? { ...msg, citations: msg.citations.map(update) }
+            : msg));
+          useTelemetryStore.setState(({ aiReportsByWound }) => ({
+            aiReportsByWound: Object.fromEntries(Object.entries(aiReportsByWound).map(
+              ([id, reports]) => [id, reports.map(report => ({
+                ...report, citations: report.citations.map(update),
+              }))],
+            )),
+          }));
+        }} />
       ) : (
         <div className="grid grid-cols-1 xl:grid-cols-12 gap-5 items-start">
           {/* Left 4 Cols: Clinical Context */}
@@ -338,6 +352,7 @@ function WoundAiWorkspace({ wound, patientName }: { wound: WoundRecord; patientN
                               <div className="flex items-center justify-between gap-1">
                                 <span className="px-1.5 py-0.2 rounded-full bg-blue-50 text-blue-700 border border-blue-200 text-[10px] font-bold">
                                   [{cite.id}]
+                                  {cite.sourceRemoved && <span className="ml-1 text-amber-800">已移出</span>}
                                 </span>
                                 <span className="text-[10px] font-mono text-ink-secondary">
                                   {EVIDENCE_LEVEL_LABELS[cite.evidenceLevel] ?? "证据等级未标注"} · {cite.year}
