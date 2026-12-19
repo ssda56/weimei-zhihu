@@ -3,13 +3,27 @@
 from app.services.rag.ingestion import (
     DocumentMetadata,
     ingest_document,
+    normalize_doi,
     reindex_document_vectors,
     reindex_missing_vectors,
+)
+from app.services.rag.lifecycle import (
+    batch_soft_delete_documents,
+    cleanup_pending_vectors,
+    permanent_delete_document,
+    restore_document,
+    soft_delete_document,
 )
 from app.services.rag.retriever import retrieve_evidence
 from app.services.rag.schemas import IngestResult, LiteratureEvidence
 
 __all__ = [
+    "normalize_doi",
+    "soft_delete_document",
+    "batch_soft_delete_documents",
+    "restore_document",
+    "permanent_delete_document",
+    "cleanup_pending_vectors",
     "DocumentMetadata",
     "IngestResult",
     "LiteratureEvidence",

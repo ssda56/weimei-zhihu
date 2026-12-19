@@ -13,7 +13,7 @@
 | :--- | :--- | :--- |
 | **前端应用 (`web/`)** | **React 19 + Vite + TypeScript + Tailwind CSS + ECharts 5 + Lucide** | 满足比赛级高颜值医疗 UI、微动效、AI 编排进度实时可视化与对话内嵌交互式图表；生产环境 `vite build` 输出静态产物由 FastAPI 统一托管，部署零负担 |
 | **后端服务 (`app/`)** | **Python 3.12 + `uv` + FastAPI + Uvicorn + Pydantic v2 + `structlog`** | 异步高并发，原生支持 `asyncio.gather()` 三路并行 AI 编排、SSE 流式输出与 WebSocket 实时推送 |
-| **数据持久层** | **SQLAlchemy 2.0 Async + `asyncmy` + Alembic (`0001`–`0007`)** | 主用云端 **MySQL 8.4 LTS**（严格隔离至 `weimei_db`）；`.env` 保留 `DB_BACKEND=sqlite` 一键离线兜底开关，防止答辩现场断网；SQLite 运行与 `pytest` 内存测试均按连接强制启用 `PRAGMA foreign_keys=ON` |
+| **数据持久层** | **SQLAlchemy 2.0 Async + `asyncmy` + Alembic (`0001`–`0008`)** | 主用云端 **MySQL 8.4 LTS**（严格隔离至 `weimei_db`）；`.env` 保留 `DB_BACKEND=sqlite` 一键离线兜底开关，防止答辩现场断网；SQLite 运行与 `pytest` 内存测试均按连接强制启用 `PRAGMA foreign_keys=ON` |
 | **认证与权限** | **Argon2id (`argon2-cffi`) + JWT (`pyjwt`) + 严格 RBAC** | `DOCTOR`（医护端）与 `PATIENT`（患者端）服务端强权限隔离；所有监测数据查询与 AI 链路强制携带授权上下文 |
 | **实时通信** | **FastAPI WebSocket (`TelemetryBroker`) + SSE (`text/event-stream`)** | WebSocket 负责 ESP32-S3 五维遥测、阈值告警与患者 SOS 毫秒推送；SSE 负责 AI 管线各节点状态、流式文本、校验结果与图表规范推送 |
 | **AI 接入层** | **OpenAI 兼容 HTTP 客户端 (`httpx`) + 本地确定性临床降级引擎** | 无缝对接 DeepSeek / 阿里百炼 Qwen / OpenAI 等任意模型；无 `AI_API_KEY` 或上游超时自动降级本地推理，确保演示 100% 可用 |
@@ -89,7 +89,7 @@ flowchart TD
 
 ---
 
-## 3. 数据库 Schema 设计 (`weimei_db` — 16 张核心表)
+## 3. 数据库 Schema 设计 (`weimei_db` — 17 张核心表)
 
 采用「患者 → 创面 → 监测会话（三元绑定：创面 + 主控板 + 一次性贴片）」的临床级领域模型，新增独立医学知识库表，严格践行**「原始实测不可变 + 模型推演可版本化重算 + 全链路数据溯源与质控 + 文献证据可溯源」**四大医疗数据规范。
 
@@ -113,6 +113,8 @@ erDiagram
     t_monitoring_session ||--o{ t_alert : "generates"
     t_monitoring_session ||--o{ t_care_event : "annotates"
     t_ai_session ||--o{ t_ai_message : "contains"
+    t_user |o--o{ t_knowledge_audit_log : "operates"
+    t_user |o--o{ t_knowledge_doc : "moves to trash"
     t_knowledge_doc ||--o{ t_knowledge_chunk : "splits"
 ```
 
@@ -135,6 +137,7 @@ erDiagram
 | **告警** | `t_alert` | 阈值告警与患者 SOS 事件 | `id`, `session_id` (FK `t_monitoring_session.id`), `reading_id` (FK `t_sensor_reading.id`, NULLABLE), `alert_type` (`THRESHOLD`/`SOS`/`DEVICE_QUALITY`), `severity` (`INFO`/`WARNING`/`CRITICAL`), `metric_name`, `metric_value` (`VARCHAR(64)`，SOS 紧凑摘要截断保护), `threshold_desc`, `title`, `recommendation`, `status` (`OPEN`/`ACKNOWLEDGED`/`RESOLVED`，`RESOLVED` 终态单调迁移), **`acknowledged_by_user_id`** (FK `t_user.id`), **`acknowledged_by_name`**, **`acknowledged_at`**, `created_at`, `resolved_at`；联合索引 `(session_id, status)` |
 | **AI** | `t_ai_report` | 结构化 AI 诊断与愈合预测报告 | `id`, `wound_id` (FK), `session_id` (FK `t_monitoring_session.id`, NULLABLE), `wound_stage`, `infection_risk_score` (**NULLABLE**，迁移 `0003`，无动力学依据时为 `NULL` 不兜底 `15`), `predicted_healing_days`, `traditional_healing_days`, `lacs_release_advice`, `summary_md`, `charts_json`, `verification_json`, `citations_json`, `model_used`, `created_at`；联合索引 `(wound_id, created_at)` |
 | **AI** | `t_ai_session` & `t_ai_message` | AI 临床助手会话与多轮消息 | `t_ai_session`: `id`, `user_id` (FK), `wound_id` (FK, NULLABLE), `title`, `created_at`, `updated_at`<br>`t_ai_message`: `id`, `ai_session_id` (FK `t_ai_session.id`), `role` (`user`/`assistant`), `content`, `verification_status` (`VerificationStatus`), `pipeline_trace_json`, `charts_json`, `verification_json`, `citations_json`, `model_used`, `created_at`；联合索引 `(ai_session_id, created_at)` |
+| **文献审计** | `t_knowledge_audit_log` | 生命周期操作与旧向量清理 | `doc_id`（无外键），`operator_user_id`（SET NULL），`action`，`pending_vector_chunk_ids_json`，`vector_cleaned_at`，`created_at` |
 | **知识库 (RAG)** | `t_knowledge_doc` & `t_knowledge_chunk` | **独立医学文献与纳米酶实验知识库** | `t_knowledge_doc`: `id`, `file_sha256` (UNIQUE 去重，迁移 `0005` 清理 6 张表冗余单列唯一索引), `title`, `source_type` (`GUIDELINE`/`SCI_PAPER`/`PROJECT_EXP`/`SOP`), `evidence_level` (`LEVEL_1A`/`LEVEL_2`/`PRECLINICAL`), `wound_tags_json`, `year`, `doi_or_ref`, `status` (`INDEXING`/`INDEXED`/`FAILED`), `content_version`, `updated_at`, `assertions_version`, `vector_status` (`NOT_CONFIGURED`/`INDEXED`/`FAILED`), `vector_error` (`VARCHAR(512)`), `vector_indexed_at`, `created_at`<br>`t_knowledge_chunk`: `id`, `doc_id` (FK), `parent_chunk_id` (NULLABLE), `chunk_role` (`PARENT`/`CHILD`), `section_title`, `page_ref`, `content`, `supported_assertions_json`, `token_count`, `updated_at`；联合索引 `(doc_id, chunk_role)` |
 
 **关键业务不变量**：
@@ -160,7 +163,7 @@ app/
 │   └── logging.py                  # structlog 结构化日志
 ├── models/
 │   ├── base.py                     # DeclarativeBase + AutoBigInt + to_mysql_naive / now_mysql_naive (UTC+08:00)
-│   └── entities.py                 # 16 张 ORM 表定义 (与 Alembic 0001..0007 迁移严格一致)
+│   └── entities.py                 # 17 张 ORM 表定义 (与 Alembic 0001..0008 迁移严格一致)
 ├── schemas/                        # Pydantic v2 请求/响应契约 (auth, telemetry, wound, rag, ai)
 ├── api/
 │   ├── deps.py                     # get_current_user, require_doctor, authorize_wound_access
@@ -235,13 +238,17 @@ class VerificationStatus(StrEnum):
 
 ### 4.2.1 独立医学 RAG 模块设计 (`app/services/rag/`)
 
+迁移 `0008_rag_doc_lifecycle` 将 is_deleted、deleted_at、deleted_by_user_id、deleted_by_name、vector_cleanup_pending 与索引状态分离。仅检索在库且 INDEXED 的文献。API 与 AI 分支使用独立检索会话，在 MySQL 上以 READ COMMITTED 开启检索事务，确保重排后的分块复查可见期间已提交的删除及升级。回收站保留分块，无自动清空。永久删除级联清理分块，空间由存储引擎复用。SQLite 文献及分块 ID 单调分配，避免历史引用和向量补偿误指。历史报告和消息只在响应中标记来源移除。
+第 17 张表 `t_knowledge_audit_log` 保存操作人、文献快照和待清理向量 ID，doc_id 无外键。离线导入依次匹配 SHA-256、pmid、(source_origin, external_id)、pmcid 和 doi_normalized。pmid 与 external_id 允许 NULL。source_origin 支持 LOCAL_UPLOAD、SEED_BUILTIN、PUBMED_API、EXTERNAL_IMPORT，import_batch_id 标记批次。content_scope 支持 METADATA_ONLY、ABSTRACT_ONLY、FULL_TEXT。仅在库摘要可原位升级全文。未接入 PubMed 网络服务。
+
+
 - **对外统一契约**：仅暴露 `ingest_document(file, metadata)`、`retrieve_evidence(query, wound_type, top_k)` 与缺失向量修复接口 `reindex_missing_vectors()`，与 `ai/orchestrator.py`、`ai/verifier.py` 彻底解耦，后续可零改造拆分为独立微服务。
 - **医学分句、轻量级版本探针与零误召回**：
   - 分句与断言提取严格保护医学小数、百分比、数值区间与单位（如 `86.3%`、`22.2 mmol/L`、`pH 6.5–7.0`），应用启动时按 assertions_version 分批修复过期断言。
   - `t_knowledge_doc` 维护 `content_version`（ORM `before_flush` 自动递增）与 `updated_at`；每次检索以单条 SQL 聚合文献版本和 CHILD 索引元数据。SQLite 触发器维护文献版本，MySQL 以分块 DATETIME(6) 自动更新时间捕获带外修改。按文献差集分批同步本地 SQLite FTS5 索引（RAG_BM25_INDEX_PATH，WAL），由 jieba 分词并对有限候选做医学加权。索引含完整论文，按源库权限保护并为每个源库配置独立路径。
   - BM25 无正分命中直接返回空列表（绝不返回 0.05 兜底候选再归一化成虚假高分），并使用单调绝对相关性映射。
 - **双模式检索（在线混合 + 离线降级 + 向量自愈）**：
-  - **Hybrid 模式**：Qdrant 向量检索与 `jieba` 中文医学 BM25 各取最多 40 个候选，取 **ID 并集进行 RRF 倒数排名融合**（对 Dense 独有候选批量回表核验有效 `CHILD` + `INDEXED` 状态，丢弃过期/删除条目；BM25 无命中时不阻断有效 Dense 结果）→ 可选 `gte-rerank` 精排最多 16 个候选，执行相关性拒答阈值 (`RERANK_REFUSAL_THRESHOLD`) → 扩展至 `PARENT` 分块提供完整上下文。
+  - **Hybrid 模式**：Qdrant 向量检索与 `jieba` 中文医学 BM25 各取最多 40 个候选，取 **ID 并集进行 RRF 倒数排名融合**（融合前批量回表核验两个通道的有效 `CHILD` + `INDEXED` 状态，丢弃过期/删除条目；BM25 无命中时不阻断有效 Dense 结果）→ 可选 `gte-rerank` 精排最多 16 个候选，执行相关性拒答阈值 (`RERANK_REFUSAL_THRESHOLD`) → 扩展至 `PARENT` 分块提供完整上下文。
   - **独立向量状态与幂等修复**：`t_knowledge_doc` 独立记录 `vector_status`（`NOT_CONFIGURED` / `PENDING` / `INDEXED` / `FAILED`）、`vector_error` 与 `vector_indexed_at`；Embedding/Qdrant 写入失败时 BM25 始终保持可用，重复上传相同 SHA-256 文献或调用 `POST /api/v1/rag/vectors/reindex` 可幂等补建缺失向量。
   - **部署与资源隔离**：进程内复用 Qdrant 客户端。单进程可用嵌入式目录，多进程请统一配置独立服务 `QDRANT_URL` 和可选密钥 `QDRANT_API_KEY`。新建服务端集合时 `QDRANT_ON_DISK` 与 `QDRANT_QUANTIZATION_ENABLED` 默认开启。解析、FTS5 与同步向量操作共用 `RAG_MAX_WORKER_THREADS`（默认 2）线程池。单文件上限 `RAG_MAX_UPLOAD_BYTES`（默认 20 MiB）。
   - **分批与恢复**：`EMBEDDING_BATCH_SIZE`、`EMBEDDING_MAX_BATCH_CHARS`、`EMBEDDING_MAX_CONCURRENCY`、`EMBEDDING_MAX_RETRIES` 默认分别为 32、24000、2、3。每批按 CHILD ID 写入，网络等待前释放导入事务。普通补建跳过已有点，切换模型或刷新已有点须使用 force。每进程最多接纳 8 个未完成任务，同时运行 2 个，队列满时返回 429。任务队列与最近 500 个完成记录仅在本进程内，重启后按文献状态及已有向量恢复进度，未完成任务需重新提交。
@@ -332,6 +339,12 @@ class VerificationStatus(StrEnum):
 | **告警** | `GET /api/v1/alerts` | 授权用户 | 查询活跃/历史告警列表 |
 | | `PATCH /api/v1/alerts/{id}` | `DOCTOR` | 确认 (`ACKNOWLEDGED`) 或解除 (`RESOLVED`) 告警 |
 | **知识库 (RAG)** | `GET /api/v1/rag/documents` | 登录用户 | 查看医学文献与实验报告知识库列表及文本/向量双维度索引状态 (`status` / `vector_status`) |
+| | `GET /api/v1/rag/documents/trash` | DOCTOR | 回收站分页。两个列表支持 q、source_origin、content_scope、import_batch_id、page、page_size，在库列表省略 page 返回数组 |
+| | `DELETE /api/v1/rag/documents/{doc_id}` | DOCTOR | 移入回收站 |
+| | `POST /api/v1/rag/documents/batch-delete` | DOCTOR | 每批最多 200 篇 |
+| | `POST /api/v1/rag/documents/{doc_id}/restore` | DOCTOR | 恢复并补建向量 |
+| | `DELETE /api/v1/rag/documents/{doc_id}/permanent` | DOCTOR | 仅回收站可永久删除，否则 409 |
+| | `POST /api/v1/rag/vectors/cleanup` | DOCTOR | 重试向量清理 |
 | | `POST /api/v1/rag/documents` | `DOCTOR` | 上传 PDF/MD/DOCX 文献 -> `sha256` 去重（支持缺失向量自动修复）-> Parent-Child 分块与混合索引入库。默认同步返回 201，表单或查询参数 `async_mode=true` 返回 202，文件超限返回 413 |
 | | `GET /api/v1/rag/jobs/{job_id}` | `DOCTOR` | 上传或向量修复指定 async_mode=true 时返回 202 和 job_id，可按 ID 查询阶段及脱敏进度 |
 | | `GET /api/v1/rag/documents/{doc_id}/progress` | `DOCTOR` | 查询文本与向量索引状态和分块进度 |
@@ -431,7 +444,7 @@ web/src/
 - **安全与 RBAC**：所有涉及 `patient_id` / `wound_id` 的路由与 AI 管线分支必须通过 `authorize_wound_access()` 校验，禁止患者越权查询其他患者数据或调用医护仿真/向量重建接口；密码强制 Argon2id，密钥严禁硬编码。
 - **AI 防幻觉、来源隔离与韧性**：LLM 调用必须设超时与异常捕获；无 `AI_API_KEY` 或网络中断时必须无感降级本地引擎；所有输出必须经过 `verifier.py` 五层校验并强制完成正文与结构化事实绑定；无动力学依据时 `infection_risk_score` 保持 `NULL`；SSE 异常分支必须发送 `error` 终止事件并清理异步任务，绝不输出未校验正文或伪装 `done`。
 - **硬件协议、时间契约与遥测一致性**：CRC-16/MODBUS 校验失败或 JSON 缺字段/类型错误统一返回 HTTP 422（禁止缺失值虚构填充）；全链路时间统一 `UTC+08:00` Naive（超前 >5s 拒绝，统计窗口上界 `<= now`）；离线补传按 `session_id` + `captured_at` 归属核验且 fail-closed，乱序帧不覆盖最新设备/分期状态；Kalman 滤波状态按 `(session_id, metric_key)` 隔离、整帧 `INVALID` 零污染、DB `commit` 后发布候选态；LACS 累计释药按时间归一化积分（断采封顶 4h）且与换贴片保持一致的 `FOR UPDATE` 锁顺序。
-- **数据库约束与双环境验证**：Alembic 迁移链 `0001`–`0007` 严格与 ORM 一致，无冗余单列唯一索引；SQLite 测试与离线运行强制开启 `PRAGMA foreign_keys=ON`；明确区分 SQLite 可验证约束与 MySQL 8.4 专属特性（strict mode 长度截断、跨连接 InnoDB 行锁）。
+- **数据库约束与双环境验证**：Alembic 迁移链 `0001`–`0008` 严格与 ORM 一致，无冗余单列唯一索引；SQLite 测试与离线运行强制开启 `PRAGMA foreign_keys=ON`；明确区分 SQLite 可验证约束与 MySQL 8.4 专属特性（strict mode 长度截断、跨连接 InnoDB 行锁）。
 - **前端临床上下文与写入安全**：创面上下文由 URL 强绑定（`WoundRoute`，刷新禁止静默回退至首个病例）；AI 对话/流式请求按 `woundId` 独立隔离；后端拉取失败严格 fail-closed（禁止自动回退内置 Mock 假数据）；测量/护理/换片/告警/仿真等所有临床写入须经服务端确认后更新状态并显式反馈失败，且合法零值（`0 cm² / 0 mm / 0%`）不得被默认值覆盖。
 - **前后端契约一致**：TypeScript 接口与后端 Pydantic Schema 严格一一对应，`tsc --noEmit`、`ruff check`、`mypy --config-file pyproject.toml app`、`pytest` 全绿。
 
@@ -439,7 +452,7 @@ web/src/
 1. **单服务统一托管（生产云端与比赛演示）**：
    - 前端执行 `npm run build` 生成 `web/dist/`；
    - FastAPI 挂载 `/assets` 并对非 `/api` 路由回退返回 `web/dist/index.html`（SPA History 路由支持）；
-   - 云端执行 `uv run alembic upgrade head` 同步 `weimei_db` 最新迁移（当前 head：`0007_rag_index_scalability`）→ 由 `systemd` 托管 `uvicorn app.main:app --host 127.0.0.1 --port 8003`；
+   - 云端执行 `uv run alembic upgrade head` 同步 `weimei_db` 最新迁移（当前 head：`0008_rag_doc_lifecycle`）→ 由 `systemd` 托管 `uvicorn app.main:app --host 127.0.0.1 --port 8003`；
    - 宿主机 **Caddy**（`/etc/caddy/Caddyfile`）统一提供 HTTPS 反向代理，并对 `/api/v1/ai/chat/stream` 排除 gzip/zstd 压缩并设置 `flush_interval -1`（或等效 Nginx `proxy_buffering off;`）保障 SSE 与 WebSocket 零缓冲。
 2. **比赛答辩断网容灾**：
    - 若现场 WiFi 无法连接云端 MySQL 或外网 LLM，仅需将 `.env` 中 `DB_BACKEND=sqlite` 并清空 `AI_API_KEY`，10 秒内即可以完整本地模式无损演示全部功能。

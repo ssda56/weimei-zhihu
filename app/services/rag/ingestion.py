@@ -5,20 +5,22 @@ import hashlib
 import io
 import json
 import re
+from contextlib import AsyncExitStack
 from dataclasses import dataclass
 from functools import lru_cache
 from typing import Any
-from weakref import WeakValueDictionary
 
 import httpx
-from sqlalchemy import func, insert, select, update
+from sqlalchemy import and_, delete, func, insert, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import Settings, get_settings
 from app.core.logging import get_logger
+from app.core.security import TokenPayload
 from app.models import KnowledgeChunk, KnowledgeDoc
 from app.models.base import now_mysql_naive
 from app.services.rag.bm25_index import get_bm25_index
+from app.services.rag.operations import _lock, audit, cancel, child_ids, clean_audit, vector_task
 from app.services.rag.schemas import IngestResult, RagProgress, VectorReindexResult
 from app.services.rag.vector_store import get_vector_store
 from app.services.rag.workers import run_blocking
@@ -37,6 +39,11 @@ _LIST_PREFIX_RE = re.compile(r"^\s*(?:[-*•]+\s+|\d+[.)]\s+|\d+、\s*|\(\d+\)\s
 _CLOSING_PUNCT_CHARS = frozenset({'"', "'", "”", "’", "）", ")", "]", "】", "》"})
 
 
+def normalize_doi(raw: str | None) -> str | None:
+    value = re.sub(r"^(?:https?://(?:dx\.)?doi\.org/|doi:\s*)", "", (raw or "").strip().lower())
+    return value if len(value) <= 128 and re.fullmatch(r"10\.[0-9]{4,9}/\S+", value) else None
+
+
 @dataclass(slots=True)
 class DocumentMetadata:
     """Metadata attached to an ingested medical guideline, paper, or project experiment doc."""
@@ -47,6 +54,19 @@ class DocumentMetadata:
     wound_tags: list[str] | None = None
     year: int = 2025
     doi_or_ref: str = ""
+    source_origin: str = "LOCAL_UPLOAD"
+    external_id: str | None = None
+    pmid: str | None = None
+    pmcid: str | None = None
+    doi_normalized: str | None = None
+    content_scope: str = "FULL_TEXT"
+    import_batch_id: str | None = None
+
+    def __post_init__(self) -> None:
+        self.doi_normalized = normalize_doi(self.doi_normalized or self.doi_or_ref)
+        self.pmid = (self.pmid or "").strip() or None
+        self.pmcid = (self.pmcid or "").strip().upper() or None
+        self.external_id = (self.external_id or "").strip() or None
 
 
 def extract_text_from_bytes(filename: str, content_bytes: bytes) -> str:
@@ -362,14 +382,6 @@ async def document_progress(
     return result
 
 
-# Hold a lock only while the corresponding digest or document is in flight.
-_inflight: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
-
-
-def _lock(key: str) -> asyncio.Lock:
-    return _inflight.setdefault(key, asyncio.Lock())
-
-
 @lru_cache(maxsize=8)
 def _repair_slots(loop: asyncio.AbstractEventLoop) -> asyncio.Semaphore:
     return asyncio.Semaphore(2)
@@ -385,9 +397,14 @@ async def reindex_document_vectors(
     progress: RagProgress | None = None,
 ) -> str:
     """Return the connection before waiting on Qdrant or the embedding provider."""
-    async with _lock(f"doc:{doc_id}"), _repair_slots(asyncio.get_running_loop()):
-        doc = await session.get(KnowledgeDoc, doc_id, populate_existing=True)
-        if doc is None or doc.status != "INDEXED":
+    async with vector_task(doc_id) as token, _repair_slots(asyncio.get_running_loop()):
+        if token.is_set():
+            return "SKIPPED"
+        doc = await session.get(KnowledgeDoc, doc_id, populate_existing=True, with_for_update=True)
+        if doc is None or doc.is_deleted:
+            await session.commit()
+            return "SKIPPED"
+        if doc.status != "INDEXED":
             raise ValueError("Document is not indexed")
         if not settings.rag_hybrid_enabled or (not force and doc.vector_status == "INDEXED"):
             await session.commit()
@@ -402,6 +419,7 @@ async def reindex_document_vectors(
         doc.vector_error = ""
         doc.vector_indexed_at = None
         await session.commit()
+        digest = doc.file_sha256
         job = progress or RagProgress()
         job.doc_id = doc_id
         job.status = "INDEXED"
@@ -417,11 +435,27 @@ async def reindex_document_vectors(
         try:
             store = get_vector_store(settings)
             if not await store.upsert_chunks(
-                records, force=force, transport=transport, progress=checkpoint
+                records,
+                force=force,
+                transport=transport,
+                progress=checkpoint,
+                cancelled=token.is_set,
             ):
                 error = store.last_error or "向量生成失败"
         except Exception as exc:
             error = f"向量索引异常（{type(exc).__name__}）"
+        current = await session.scalar(
+            select(KnowledgeDoc)
+            .where(KnowledgeDoc.id == doc_id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+        if token.is_set() or current is None or current.is_deleted or current.file_sha256 != digest:
+            await session.commit()
+            await get_vector_store(settings).delete_document_vectors(
+                doc_id, [cid for cid, _, _ in records]
+            )
+            return "SKIPPED"
         doc.vector_status = "FAILED" if error else "INDEXED"
         doc.vector_error = f"{job.processed_chunks}/{len(records)} {error}"[:500] if error else ""
         doc.vector_indexed_at = None if error else now_mysql_naive()
@@ -440,7 +474,9 @@ async def reindex_missing_vectors(
     transport: httpx.AsyncBaseTransport | None = None,
     progress: RagProgress | None = None,
 ) -> VectorReindexResult:
-    stmt = select(KnowledgeDoc.id).where(KnowledgeDoc.status == "INDEXED")
+    stmt = select(KnowledgeDoc.id).where(
+        KnowledgeDoc.status == "INDEXED", KnowledgeDoc.is_deleted.is_(False)
+    )
     if doc_id is not None:
         stmt = stmt.where(KnowledgeDoc.id == doc_id)
     if not force:
@@ -464,7 +500,9 @@ async def reindex_missing_vectors(
         state = await reindex_document_vectors(
             session, target, settings=settings, force=force, transport=transport, progress=progress
         )
-        if state == "INDEXED":
+        if state == "SKIPPED":
+            result.skipped += 1
+        elif state == "INDEXED":
             result.indexed += 1
         else:
             result.failed += 1
@@ -482,16 +520,57 @@ async def ingest_document(
     settings: Settings | None = None,
     transport: httpx.AsyncBaseTransport | None = None,
     progress: RagProgress | None = None,
+    allow_content_upgrade: bool = True,
+    operator: TokenPayload | None = None,
 ) -> IngestResult:
-    """Ingest PDF/DOCX/MD document with sha256 deduplication and Parent-Child chunking."""
+    """Match by digest or academic identity before parsing or replacing chunks."""
     active_settings = settings or get_settings()
     job = progress or RagProgress()
     job.stage = "PARSING"
     file_sha256 = await run_blocking(lambda: hashlib.sha256(content_bytes).hexdigest())
 
-    async with _lock(file_sha256):
+    d = KnowledgeDoc
+    keys = [
+        ("sha256", file_sha256, d.file_sha256 == file_sha256),
+        ("pmid", metadata.pmid, d.pmid == metadata.pmid),
+        (
+            "external_id",
+            metadata.external_id,
+            and_(d.source_origin == metadata.source_origin, d.external_id == metadata.external_id),
+        ),
+        ("pmcid", metadata.pmcid, d.pmcid == metadata.pmcid),
+        ("doi", metadata.doi_normalized, d.doi_normalized == metadata.doi_normalized),
+    ]
+    async with AsyncExitStack() as stack:
+        for key in sorted(f"{name}:{value.casefold()}" for name, value, _ in keys if value):
+            await stack.enter_async_context(_lock(key))
+        existing = None
+        matched_by = ""
+        for name, value, predicate in keys:
+            if value:
+                existing = await session.scalar(
+                    select(d)
+                    .where(predicate)
+                    .order_by(d.id)
+                    .limit(1)
+                    .execution_options(populate_existing=True)
+                )
+                if existing:
+                    matched_by = name
+                    break
         return await _ingest(
-            session, filename, content_bytes, metadata, active_settings, transport, job, file_sha256
+            session,
+            filename,
+            content_bytes,
+            metadata,
+            active_settings,
+            transport,
+            job,
+            file_sha256,
+            existing,
+            matched_by,
+            allow_content_upgrade,
+            operator,
         )
 
 
@@ -504,13 +583,22 @@ async def _ingest(
     transport: httpx.AsyncBaseTransport | None,
     job: RagProgress,
     file_sha256: str,
+    existing: KnowledgeDoc | None,
+    matched_by: str,
+    allow_content_upgrade: bool,
+    operator: TokenPayload | None,
 ) -> IngestResult:
-    existing = await session.scalar(
-        select(KnowledgeDoc)
-        .where(KnowledgeDoc.file_sha256 == file_sha256)
-        .execution_options(populate_existing=True)
+    upgrade = bool(
+        existing
+        and not existing.is_deleted
+        and allow_content_upgrade
+        and existing.content_scope == "ABSTRACT_ONLY"
+        and metadata.content_scope == "FULL_TEXT"
     )
-    if existing is not None:
+    if existing is not None and not upgrade:
+        if not existing.is_deleted:
+            existing.pmcid = existing.pmcid or metadata.pmcid
+            existing.doi_normalized = existing.doi_normalized or metadata.doi_normalized
         parent_cnt = int(
             (
                 await session.scalar(
@@ -539,6 +627,7 @@ async def _ingest(
         await session.commit()
         if (
             active_settings.rag_hybrid_enabled
+            and not existing.is_deleted
             and existing.status == "INDEXED"
             and existing.vector_status != "INDEXED"
         ):
@@ -551,6 +640,10 @@ async def _ingest(
             title=existing.title,
             file_sha256=existing.file_sha256,
             deduplicated=True,
+            in_trash=existing.is_deleted,
+            matched_by=matched_by,
+            content_scope=existing.content_scope,
+            message="该文献已存在于回收站，可直接恢复" if existing.is_deleted else "",
             parent_chunks=parent_cnt,
             child_chunks=child_cnt,
             status=existing.status,
@@ -566,27 +659,65 @@ async def _ingest(
     blocks = await run_blocking(_prepare, extracted)
     if not blocks:
         raise ValueError("Document contains no extractable text")
-    doc = KnowledgeDoc(
-        file_sha256=file_sha256,
-        title=metadata.title.strip(),
-        source_type=metadata.source_type.upper(),
-        evidence_level=metadata.evidence_level.upper(),
-        wound_tags_json=json.dumps(metadata.wound_tags or [], ensure_ascii=False),
-        year=metadata.year,
-        doi_or_ref=metadata.doi_or_ref.strip(),
-        assertions_version=CURRENT_ASSERTIONS_VERSION,
-        status="INDEXING",
-    )
-    session.add(doc)
-    await session.flush()
+    async with AsyncExitStack() as stack:
+        log = None
+        if existing is not None:
+            target = existing.id
+            cancel(target)
+            await stack.enter_async_context(_lock(f"doc:{target}"))
+            await stack.enter_async_context(session.begin())
+            current = await session.scalar(
+                select(KnowledgeDoc)
+                .where(KnowledgeDoc.id == target)
+                .with_for_update()
+                .execution_options(populate_existing=True)
+            )
+            if current is None or current.is_deleted or current.content_scope != "ABSTRACT_ONLY":
+                raise ValueError("文献状态已变更，请重新提交")
+            doc = current
+            log = audit(
+                doc, "CONTENT_UPGRADE", operator, await child_ids(session, target), matched_by
+            )
+            session.add(log)
+            await session.execute(delete(KnowledgeChunk).where(KnowledgeChunk.doc_id == target))
+            doc.content_scope = "FULL_TEXT"
+            doc.file_sha256 = file_sha256
+            doc.pmcid = doc.pmcid or metadata.pmcid
+            doc.doi_normalized = doc.doi_normalized or metadata.doi_normalized
+            doc.title = doc.title or metadata.title.strip()
+            doc.assertions_version = CURRENT_ASSERTIONS_VERSION
+            doc.vector_error = ""
+            doc.vector_indexed_at = None
+        else:
+            doc = KnowledgeDoc(
+                pmid=metadata.pmid,
+                pmcid=metadata.pmcid,
+                source_origin=metadata.source_origin,
+                external_id=metadata.external_id,
+                doi_normalized=metadata.doi_normalized,
+                content_scope=metadata.content_scope,
+                import_batch_id=metadata.import_batch_id,
+                file_sha256=file_sha256,
+                title=metadata.title.strip(),
+                source_type=metadata.source_type.upper(),
+                evidence_level=metadata.evidence_level.upper(),
+                wound_tags_json=json.dumps(metadata.wound_tags or [], ensure_ascii=False),
+                year=metadata.year,
+                doi_or_ref=metadata.doi_or_ref.strip(),
+                assertions_version=CURRENT_ASSERTIONS_VERSION,
+                status="INDEXING",
+            )
+            session.add(doc)
+            await session.flush()
 
-    parent_count = len(blocks)
-    child_count = await _insert_chunks(session, doc.id, blocks)
-    del blocks, extracted
-    job.total_chunks = child_count
-    doc.status = "INDEXED"
-    doc.vector_status = "PENDING" if active_settings.rag_hybrid_enabled else "NOT_CONFIGURED"
-    await session.commit()
+        parent_count = len(blocks)
+        child_count = await _insert_chunks(session, doc.id, blocks)
+        del blocks, extracted
+        job.total_chunks = child_count
+        doc.status = "INDEXED"
+        doc.vector_status = "PENDING" if active_settings.rag_hybrid_enabled else "NOT_CONFIGURED"
+        if existing is None:
+            await session.commit()
 
     # Refresh offline BM25 index
     job.doc_id = doc.id
@@ -596,6 +727,8 @@ async def _ingest(
     await get_bm25_index(active_settings).sync_from_db(session, release_reads=True)
     job.processed_chunks = child_count
 
+    if log:
+        await clean_audit(session, active_settings, log)
     # Optionally index into embedded Qdrant when hybrid embedding key is configured
     if active_settings.rag_hybrid_enabled:
         await reindex_document_vectors(
@@ -605,7 +738,6 @@ async def _ingest(
     logger.info(
         "rag_doc_ingested",
         doc_id=doc.id,
-        title=doc.title,
         parent_chunks=parent_count,
         child_chunks=child_count,
     )
@@ -614,6 +746,9 @@ async def _ingest(
         title=doc.title,
         file_sha256=doc.file_sha256,
         deduplicated=False,
+        upgraded=upgrade,
+        matched_by=matched_by,
+        content_scope=doc.content_scope,
         parent_chunks=parent_count,
         child_chunks=child_count,
         status=doc.status,

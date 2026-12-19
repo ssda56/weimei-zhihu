@@ -1,4 +1,4 @@
-"""ORM model exports (16 canonical tables)."""
+"""ORM model exports (17 canonical tables)."""
 
 from app.models.base import Base
 from app.models.entities import (
@@ -9,6 +9,7 @@ from app.models.entities import (
     CareEvent,
     Device,
     KineticsAssessment,
+    KnowledgeAuditLog,
     KnowledgeChunk,
     KnowledgeDoc,
     MonitoringSession,
@@ -29,6 +30,7 @@ __all__ = [
     "CareEvent",
     "Device",
     "KineticsAssessment",
+    "KnowledgeAuditLog",
     "KnowledgeChunk",
     "KnowledgeDoc",
     "MonitoringSession",

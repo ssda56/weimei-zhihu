@@ -263,16 +263,47 @@ class LocalQdrantVectorStore:
 
         self._call(upsert)
 
+    async def delete_document_vectors(
+        self, doc_id: int, chunk_ids: list[int] | None = None
+    ) -> bool:
+        self._last_error.set("")
+        if not self._settings.rag_hybrid_enabled:
+            return True
+
+        def remove(client: Any) -> None:
+            from qdrant_client import models as m
+
+            if not client.collection_exists(self._name):
+                return
+            selector = (
+                m.PointIdsList(points=[*chunk_ids])
+                if chunk_ids
+                else m.FilterSelector(
+                    filter=m.Filter(
+                        must=[m.FieldCondition(key="doc_id", match=m.MatchValue(value=doc_id))]
+                    )
+                )
+            )
+            client.delete(collection_name=self._name, points_selector=selector, wait=True)
+
+        try:
+            await run_blocking(self._call, remove)
+            return True
+        except Exception as exc:
+            self._last_error.set(f"向量清理失败（{type(exc).__name__}）")
+            return False
+
     async def upsert_chunks(
         self,
         chunk_records: list[tuple[int, int, str]],
         *,
         force: bool = False,
         transport: httpx.AsyncBaseTransport | None = None,
+        cancelled: Callable[[], bool] = lambda: False,
         progress: Callable[[int], None] | None = None,
     ) -> bool:
         self._last_error.set("")
-        if not chunk_records or not self._settings.rag_hybrid_enabled:
+        if cancelled() or not chunk_records or not self._settings.rag_hybrid_enabled:
             self._last_error.set("未配置向量服务或没有分块")
             return False
         try:
@@ -286,9 +317,13 @@ class LocalQdrantVectorStore:
             texts = [r[2] for r in missing]
             async with _client(transport):
                 for part in _batches(texts, self._settings):
+                    if cancelled():
+                        return False
                     vectors = await embed_texts(texts[part], self._settings, transport=transport)
                     if not vectors:
                         self._last_error.set(_error.get() or "向量生成失败")
+                        return False
+                    if cancelled():
                         return False
                     await run_blocking(self._write, missing[part], vectors)
                     done += len(vectors)

@@ -18,7 +18,7 @@ from app.core.database import DatabaseManager
 from app.core.logging import get_logger
 from app.core.metrics import METRIC_REGISTRY
 from app.core.security import TokenPayload, UserRole
-from app.models import AiMessage, AiReport, AiSession, Wound
+from app.models import AiMessage, AiReport, AiSession, KnowledgeDoc, Wound
 from app.models.base import now_mysql_naive
 from app.schemas.ai import AiMessageResponse, AiReportResponse, AiSessionResponse
 from app.schemas.common import VerificationStatus
@@ -1275,6 +1275,34 @@ async def generate_and_persist_report(
     )
 
 
+async def _annotate_citation_availability(session: AsyncSession, citation_lists: list[Any]) -> None:
+    refs = [ref for group in citation_lists for ref in group]
+
+    def key(ref: Any) -> int | None:
+        value = ref.get("doc_id") if isinstance(ref, dict) else ref.doc_id
+        return value if isinstance(value, int) else None
+
+    ids = {key(ref) for ref in refs if key(ref) is not None}
+    if not ids:
+        return
+    active = set(
+        await session.scalars(
+            select(KnowledgeDoc.id).where(
+                KnowledgeDoc.id.in_(ids), KnowledgeDoc.is_deleted.is_(False)
+            )
+        )
+    )
+    for ref in refs:
+        if key(ref) is None:
+            continue
+        removed = key(ref) not in active
+        label = "原文献已移出知识库" if removed else None
+        if isinstance(ref, dict):
+            ref.update(source_removed=removed, source_status_label=label)
+        else:
+            ref.source_removed, ref.source_status_label = removed, label
+
+
 async def list_wound_reports(
     session: AsyncSession,
     wound_id: int,
@@ -1316,6 +1344,7 @@ async def list_wound_reports(
                 created_at=r.created_at,
             )
         )
+    await _annotate_citation_availability(session, [row.citations for row in results])
     return results
 
 
@@ -1374,4 +1403,7 @@ async def list_user_ai_sessions(
                 ],
             )
         )
+    await _annotate_citation_availability(
+        session, [msg.citations for row in results for msg in row.messages]
+    )
     return results

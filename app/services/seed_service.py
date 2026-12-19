@@ -693,6 +693,7 @@ async def seed_demo_data_if_empty(
                 filename=str(doc_spec["filename"]),
                 content_bytes=str(doc_spec["content"]).encode("utf-8"),
                 metadata=DocumentMetadata(
+                    source_origin="SEED_BUILTIN",
                     title=str(doc_spec["title"]),
                     source_type=str(doc_spec["source_type"]),
                     evidence_level=str(doc_spec["evidence_level"]),
