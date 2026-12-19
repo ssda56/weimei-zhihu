@@ -587,7 +587,14 @@ class KnowledgeDoc(Base):
 
     id: Mapped[int] = mapped_column(AutoBigInt, primary_key=True, autoincrement=True)
     file_sha256: Mapped[str] = mapped_column(String(64), unique=True, nullable=False)
-    title: Mapped[str] = mapped_column(String(200), nullable=False)
+    title: Mapped[str] = mapped_column(String(512), nullable=False)
+    authors_json: Mapped[str | None] = mapped_column(Text, nullable=True)
+    journal: Mapped[str] = mapped_column(String(256), nullable=False, default="", server_default="")
+    publication_types_json: Mapped[str | None] = mapped_column(Text, nullable=True)
+    mesh_terms_json: Mapped[str | None] = mapped_column(Text, nullable=True)
+    fulltext_license: Mapped[str] = mapped_column(
+        String(128), nullable=False, default="", server_default=""
+    )
     source_type: Mapped[str] = mapped_column(
         String(24), nullable=False, default="GUIDELINE"
     )  # GUIDELINE | SCI_PAPER | PROJECT_EXP | SOP

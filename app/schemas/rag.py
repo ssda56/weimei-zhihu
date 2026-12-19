@@ -12,6 +12,11 @@ from app.services.rag.schemas import (
     DocumentLifecycleResponse,
     IngestResult,
     LiteratureEvidence,
+    PubMedImportItem,
+    PubMedJob,
+    PubMedResults,
+    PubMedSearch,
+    PubMedTranslation,
     RagProgress,
     VectorCleanupResult,
     VectorReindexResult,
@@ -21,6 +26,14 @@ from app.services.rag.schemas import (
 class KnowledgeDocumentResponse(BaseModel):
     """Serialized knowledge base document metadata."""
 
+    journal: str = ""
+    authors: list[str] = Field(default_factory=list)
+    publication_types: list[str] = Field(default_factory=list)
+    pubmed_url: str | None = None
+    pmc_url: str | None = None
+    doi_url: str | None = None
+    mesh_terms: list[str] = Field(default_factory=list)
+    fulltext_license: str = ""
     is_deleted: bool = False
     deleted_at: datetime | None = None
     deleted_by_name: str = ""
@@ -70,6 +83,13 @@ class RagSearchResponse(BaseModel):
 
 
 __all__ = [
+    "PubMedTranslation",
+    "PubMedJob",
+    "PubMedResults",
+    "PubMedSearch",
+    "PubMedImportItem",
+    "PubMedImportRequest",
+    "PubMedQueryRequest",
     "BatchDeleteRequest",
     "BatchDeleteFailure",
     "BatchDeleteResponse",
@@ -94,3 +114,13 @@ class KnowledgeDocumentPageResponse(BaseModel):
     page_size: int
     active_count: int
     trash_count: int
+
+
+class PubMedQueryRequest(BaseModel):
+    query: str = Field(min_length=1, max_length=500)
+    use_ai: bool = False
+
+
+class PubMedImportRequest(BaseModel):
+    items: list[PubMedImportItem] = Field(min_length=1, max_length=50)
+    async_mode: bool = True

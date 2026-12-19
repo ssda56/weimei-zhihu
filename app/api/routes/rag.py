@@ -32,6 +32,13 @@ from app.schemas.rag import (
     IngestResult,
     KnowledgeDocumentPageResponse,
     KnowledgeDocumentResponse,
+    PubMedImportItem,
+    PubMedImportRequest,
+    PubMedJob,
+    PubMedQueryRequest,
+    PubMedResults,
+    PubMedSearch,
+    PubMedTranslation,
     RagProgress,
     RagSearchRequest,
     RagSearchResponse,
@@ -52,6 +59,9 @@ from app.services.rag import (
 )
 from app.services.rag.ingestion import document_progress
 from app.services.rag.jobs import RagJobs, Work
+from app.services.rag.pubmed_client import PubMedClient, PubMedError
+from app.services.rag.pubmed_importer import PubMedBatches, search
+from app.services.rag.pubmed_query import links, translate_query
 
 
 def _queue(jobs: RagJobs, response: Response, work: Work, doc_id: int | None = None) -> RagProgress:
@@ -142,6 +152,12 @@ async def _documents(
                 deleted_by_name=doc.deleted_by_name,
                 vector_cleanup_pending=doc.vector_cleanup_pending,
                 source_origin=doc.source_origin,
+                authors=json.loads(doc.authors_json or "[]"),
+                journal=doc.journal,
+                publication_types=json.loads(doc.publication_types_json or "[]"),
+                mesh_terms=json.loads(doc.mesh_terms_json or "[]"),
+                fulltext_license=doc.fulltext_license,
+                **links(doc.pmid, doc.pmcid, doc.doi_normalized),
                 external_id=doc.external_id,
                 pmid=doc.pmid,
                 pmcid=doc.pmcid,
@@ -410,3 +426,89 @@ async def get_progress(
     if not result:
         raise HTTPException(404, "未找到文献")
     return result
+
+
+def _pubmed(request: Request, settings: Settings) -> PubMedClient:
+    return PubMedClient(settings, getattr(request.app.state, "pubmed_transport", None))
+
+
+@router.post("/pubmed/translate-query")
+async def pubmed_translate(
+    payload: PubMedQueryRequest, request: Request, doctor: Doctor, settings: Config
+) -> PubMedTranslation:
+    try:
+        return await translate_query(
+            payload.query,
+            settings,
+            use_ai=payload.use_ai,
+            transport=_pubmed(request, settings).transport,
+        )
+    except ValueError:
+        raise HTTPException(422, "请仅输入医学检索词或文献标识符") from None
+
+
+@router.post("/pubmed/search")
+async def pubmed_search(
+    payload: PubMedSearch, request: Request, doctor: Doctor, settings: Config, session: DB
+) -> PubMedResults:
+    try:
+        return await search(session, _pubmed(request, settings), payload)
+    except ValueError:
+        raise HTTPException(422, "请核对医学检索词、研究类型及年份") from None
+    except (PubMedError, KeyError, TypeError, AttributeError):
+        raise HTTPException(502, "文献服务暂不可用，请稍后重试") from None
+
+
+async def _submit_pubmed(
+    items: list[PubMedImportItem],
+    background: bool,
+    request: Request,
+    response: Response,
+    doctor: TokenPayload,
+    settings: Settings,
+) -> PubMedJob:
+    if len(items) > settings.pubmed_max_batch_import:
+        raise HTTPException(422, "超过单批导入上限")
+    batches: PubMedBatches = request.app.state.pubmed_batches
+    try:
+        job = await batches.submit(
+            items, request.app.state.db, doctor, _pubmed(request, settings), background
+        )
+    except asyncio.QueueFull:
+        raise HTTPException(429, "文献任务队列已满，请稍后重试") from None
+    if background:
+        response.status_code = 202
+    return job
+
+
+@router.post("/pubmed/import")
+async def pubmed_import(
+    payload: PubMedImportRequest,
+    request: Request,
+    response: Response,
+    doctor: Doctor,
+    settings: Config,
+) -> PubMedJob:
+    return await _submit_pubmed(
+        payload.items, payload.async_mode, request, response, doctor, settings
+    )
+
+
+@router.get("/pubmed/import-jobs/{job_id}")
+async def pubmed_progress(job_id: str, request: Request, doctor: Doctor) -> PubMedJob:
+    batches: PubMedBatches = request.app.state.pubmed_batches
+    batch = batches.recent.get(job_id)
+    if not batch:
+        raise HTTPException(404, "未找到该导入批次")
+    return batch
+
+
+@router.post("/pubmed/import-jobs/{job_id}/retry")
+async def pubmed_retry(
+    job_id: str, request: Request, response: Response, doctor: Doctor, settings: Config
+) -> PubMedJob:
+    batch = await pubmed_progress(job_id, request, doctor)
+    if batch.status != "FAILED":
+        raise HTTPException(409, "当前没有可重试的失败批次")
+    items: list[PubMedImportItem] = [i for i in batch.items if i.status == "FAILED"]
+    return await _submit_pubmed(items, True, request, response, doctor, settings)

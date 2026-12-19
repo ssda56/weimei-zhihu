@@ -7,7 +7,7 @@ import sqlite3
 import threading
 from collections import Counter, OrderedDict
 from collections.abc import Iterator, MutableMapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from functools import lru_cache
 from pathlib import Path
@@ -171,6 +171,14 @@ class IndexedChildChunk:
     content: str
     supported_assertions: list[str]
     tokens: list[str]
+    source_origin: str = "LOCAL_UPLOAD"
+    pmid: str | None = None
+    pmcid: str | None = None
+    doi_normalized: str | None = None
+    content_scope: str = "FULL_TEXT"
+    journal: str = ""
+    authors: list[str] = field(default_factory=list)
+    publication_types: list[str] = field(default_factory=list)
 
 
 @event.listens_for(Session, "before_flush")
@@ -248,6 +256,14 @@ def indexed_child(
         content=chunk.content,
         supported_assertions=_strings(chunk.supported_assertions_json),
         tokens=tokens,
+        source_origin=doc.source_origin,
+        pmid=doc.pmid,
+        pmcid=doc.pmcid,
+        doi_normalized=doc.doi_normalized,
+        content_scope=doc.content_scope,
+        journal=doc.journal,
+        authors=_strings(doc.authors_json or "[]"),
+        publication_types=_strings(doc.publication_types_json or "[]"),
     )
 
 
@@ -278,13 +294,15 @@ async def _probe(session: AsyncSession) -> tuple[Any, ...]:
     return tuple((await session.execute(stmt)).one())
 
 
-_SCHEMA_VERSION = "1"
+_SCHEMA_VERSION = "2"
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS index_meta(key TEXT PRIMARY KEY,value TEXT);
 CREATE TABLE IF NOT EXISTS indexed_docs(
  doc_id INTEGER PRIMARY KEY, content_version INTEGER, updated_at TEXT, chunk_count INTEGER,
  title TEXT, source_type TEXT, evidence_level TEXT, year INTEGER,
- doi_or_ref TEXT, wound_tags_json TEXT);
+ doi_or_ref TEXT, wound_tags_json TEXT,source_origin TEXT,pmid TEXT,pmcid TEXT,
+ doi_normalized TEXT,content_scope TEXT,
+ journal TEXT,authors_json TEXT,publication_types_json TEXT);
 CREATE TABLE IF NOT EXISTS indexed_chunks(
  chunk_id INTEGER PRIMARY KEY,doc_id INTEGER,parent_chunk_id INTEGER,section_title TEXT,
  page_ref TEXT,content TEXT,supported_assertions_json TEXT);
@@ -296,7 +314,8 @@ CREATE VIRTUAL TABLE IF NOT EXISTS chunks_fts USING fts5(
 _ITEM_SQL = """
 SELECT c.chunk_id,c.doc_id,c.parent_chunk_id,d.title,d.source_type,d.evidence_level,
  d.year,d.doi_or_ref,d.wound_tags_json,c.section_title,c.page_ref,c.content,
- c.supported_assertions_json,f.tokens
+ c.supported_assertions_json,f.tokens,d.source_origin,d.pmid,d.pmcid,
+ d.doi_normalized,d.content_scope,d.journal,d.authors_json,d.publication_types_json
 FROM indexed_chunks c JOIN indexed_docs d ON d.doc_id=c.doc_id
 JOIN chunks_fts f ON f.rowid=c.chunk_id
 """
@@ -304,20 +323,28 @@ JOIN chunks_fts f ON f.rowid=c.chunk_id
 
 def _item(row: sqlite3.Row) -> IndexedChildChunk:
     return IndexedChildChunk(
-        row[0],
-        row[1],
-        row[2],
-        row[3],
-        row[4],
-        row[5],
-        row[6],
-        row[7],
-        _strings(row[8]),
-        row[9],
-        row[10],
-        row[11],
-        _strings(row[12]),
-        row[13].split(),
+        chunk_id=row["chunk_id"],
+        doc_id=row["doc_id"],
+        parent_chunk_id=row["parent_chunk_id"],
+        title=row["title"],
+        source_type=row["source_type"],
+        evidence_level=row["evidence_level"],
+        year=row["year"],
+        doi_or_ref=row["doi_or_ref"],
+        wound_tags=_strings(row["wound_tags_json"]),
+        section_title=row["section_title"],
+        page_ref=row["page_ref"],
+        content=row["content"],
+        supported_assertions=_strings(row["supported_assertions_json"]),
+        tokens=row["tokens"].split(),
+        source_origin=row["source_origin"],
+        pmid=row["pmid"],
+        pmcid=row["pmcid"],
+        doi_normalized=row["doi_normalized"],
+        content_scope=row["content_scope"],
+        journal=row["journal"],
+        authors=_strings(row["authors_json"]),
+        publication_types=_strings(row["publication_types_json"]),
     )
 
 
@@ -506,7 +533,7 @@ class MedicalBM25Index:
             tokens.append((c.id, c.id, " ".join(item.tokens)))
         with self._write_lock:
             self._writer.executemany(
-                "INSERT INTO indexed_docs VALUES(?,?,?,?,?,?,?,?,?,?)",
+                "INSERT INTO indexed_docs VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (
                     (
                         d.id,
@@ -519,6 +546,14 @@ class MedicalBM25Index:
                         d.year,
                         d.doi_or_ref,
                         d.wound_tags_json,
+                        d.source_origin,
+                        d.pmid,
+                        d.pmcid,
+                        d.doi_normalized,
+                        d.content_scope,
+                        d.journal,
+                        d.authors_json,
+                        d.publication_types_json,
                     )
                     for d in docs
                 ),
@@ -674,7 +709,7 @@ class MedicalBM25Index:
                   ORDER BY rank LIMIT ?
                 )
                 """
-                + _ITEM_SQL.replace("f.tokens", "f.tokens,h.rank")
+                + _ITEM_SQL.replace("d.publication_types_json", "d.publication_types_json,h.rank")
                 + " JOIN hits h ON h.rowid=c.chunk_id ORDER BY h.rank",
                 (match, max(top_k * 8, 80)),
             ).fetchall()
@@ -684,7 +719,7 @@ class MedicalBM25Index:
         scored: list[tuple[IndexedChildChunk, float]] = []
         for row in rows:
             item = _item(row)
-            bm25_raw = max(0.0, -float(row[-1]))
+            bm25_raw = max(0.0, -float(row["rank"]))
             item_token_set = set(item.tokens)
             matched_tokens = [tok for tok in unique_q_tokens if tok in item_token_set]
 
