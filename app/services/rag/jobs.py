@@ -18,7 +18,9 @@ class RagJobs:
         self._recent: OrderedDict[str, RagProgress] = OrderedDict()
         self._closed = False
 
-    def submit(self, work: Work, doc_id: int | None = None) -> RagProgress:
+    def submit(
+        self, work: Work, doc_id: int | None = None, *, on_done: Callable[[], None] | None = None
+    ) -> RagProgress:
         if self._closed or len(self._tasks) >= 8:
             raise asyncio.QueueFull
         key = uuid4().hex
@@ -27,6 +29,8 @@ class RagJobs:
         task = asyncio.create_task(self._run(key, job, work), name=f"rag-{key}")
         self._tasks.add(task)
         task.add_done_callback(self._tasks.discard)
+        if on_done is not None:
+            task.add_done_callback(lambda _: on_done())
         return job.model_copy()
 
     async def _run(self, key: str, job: RagProgress, work: Work) -> None:

@@ -23,7 +23,8 @@ from app.services.alert_service import ALERT_METRIC_VALUE_MAX_LEN, _build_sos_me
 
 V5 = "0005_schema_cleanup_rag_metadata"
 V6 = "0006_session_flag_check"
-HEAD = "0008_rag_doc_lifecycle"
+HEAD = "0009_pubmed_academic_metadata"
+V8 = "0008_rag_doc_lifecycle"
 V7 = "0007_rag_index_scalability"
 TABLES = Base.metadata.tables
 sessions = TABLES["t_monitoring_session"]
@@ -111,12 +112,25 @@ def _compare_schema(engine: sa.Engine, orm: sa.Engine, revision: str) -> None:
         )
     actual, expected = sa.inspect(engine), sa.inspect(orm)
     tables = set(actual.get_table_names()) - {"alembic_version"}
-    legacy = set() if revision == HEAD else {"t_knowledge_audit_log"}
-    assert len(tables) == (17 if revision == HEAD else 16)
+    legacy = set() if revision in (HEAD, V8) else {"t_knowledge_audit_log"}
+    assert len(tables) == (17 if revision in (HEAD, V8) else 16)
     assert tables | legacy == set(expected.get_table_names()) == set(TABLES)
     for name in tables:
         columns = {c["name"]: c["nullable"] for c in expected.get_columns(name)}
-        if revision != HEAD and name == "t_knowledge_doc":
+        if name == "t_knowledge_doc":
+            assert next(
+                c["type"].length for c in actual.get_columns(name) if c["name"] == "title"
+            ) == (512 if revision == HEAD else 200)
+            if revision != HEAD:
+                for key in (
+                    "authors_json",
+                    "journal",
+                    "publication_types_json",
+                    "mesh_terms_json",
+                    "fulltext_license",
+                ):
+                    columns.pop(key)
+        if revision not in (HEAD, V8) and name == "t_knowledge_doc":
             for key in [
                 "is_deleted",
                 "deleted_at",
@@ -136,7 +150,7 @@ def _compare_schema(engine: sa.Engine, orm: sa.Engine, revision: str) -> None:
         if revision in (V5, V6) and name in additions:
             assert columns.pop(additions[name]) is False
         assert {c["name"]: c["nullable"] for c in actual.get_columns(name)} == columns, name
-        if revision == HEAD and name in additions:
+        if revision in (HEAD, V8) and name in additions:
             for inspector in (actual, expected):
                 indexes = {
                     idx["name"]: idx["column_names"]
@@ -156,7 +170,7 @@ def _compare_schema(engine: sa.Engine, orm: sa.Engine, revision: str) -> None:
                         "updated_at",
                     ]
         fk, uq = _foreign_keys(expected, name), _unique(expected, name)
-        if name == "t_knowledge_doc" and revision != HEAD:
+        if name == "t_knowledge_doc" and revision not in (HEAD, V8):
             fk.remove((("deleted_by_user_id",), "t_user", ("id",), "SET NULL"))
             uq.remove(("pmid",))
             uq.remove(("source_origin", "external_id"))
@@ -190,6 +204,7 @@ def test_full_chain_and_orm(migration: tuple[Config, sa.Engine], tmp_path: Path)
         V5,
         V6,
         V7,
+        V8,
         HEAD,
     ]
     assert Path(chain[4].path).name == "0005_schema_cleanup_and_rag_metadata.py"
@@ -206,6 +221,8 @@ def test_full_chain_and_orm(migration: tuple[Config, sa.Engine], tmp_path: Path)
                 conn.exec_driver_sql("PRAGMA foreign_keys=ON")
                 _seed(conn)
                 _check_flags(conn)
+        command.downgrade(cfg, V8)
+        _compare_schema(engine, orm, V8)
         command.downgrade(cfg, V6)
         _compare_schema(engine, orm, V6)
         command.downgrade(cfg, V5)
@@ -450,7 +467,7 @@ def test_nullable_external_identity(db: sa.Connection) -> None:
 
 
 def test_lifecycle_migration_with_enforced_foreign_keys(migration):
-    """Exercise 0008 on the actual Alembic connection with FKs enabled."""
+    """Exercise 0008 and 0009 on the actual Alembic connection with FKs enabled."""
     cfg, engine = migration
     command.upgrade(cfg, V7)
     with engine.begin() as conn:
@@ -468,8 +485,8 @@ def test_lifecycle_migration_with_enforced_foreign_keys(migration):
 
     sa.event.listen(sa.Engine, "connect", enforce)
     try:
-        for target in (HEAD, V7, HEAD):
-            if target == V7:
+        for target in (HEAD, V8, V7, HEAD):
+            if target in (V7, V8):
                 command.downgrade(cfg, target)
             else:
                 command.upgrade(cfg, target)
@@ -503,3 +520,29 @@ def test_lifecycle_mysql_offline_sql():
     assert "CREATE TRIGGER" not in sql and "TEXT NOT NULL DEFAULT" not in sql
     assert "UNIQUE (pmid)" in sql and "UNIQUE (source_origin, external_id)" in sql
     assert "DROP FOREIGN KEY fk_doc_deleted_by" in sql
+
+
+def test_academic_mysql_offline_sql():
+    from io import StringIO
+    from runpy import run_path
+
+    from alembic.migration import MigrationContext
+    from alembic.operations import Operations
+
+    output = StringIO()
+    ctx = MigrationContext.configure(
+        dialect_name="mysql", opts={"as_sql": True, "output_buffer": output}
+    )
+    script = run_path(
+        str(
+            Path(__file__).resolve().parents[2]
+            / "alembic/versions/0009_pubmed_academic_metadata.py"
+        )
+    )
+    with Operations.context(ctx):
+        script["upgrade"]()
+        script["downgrade"]()
+    sql = output.getvalue()
+    assert "VARCHAR(512)" in sql and "VARCHAR(200)" in sql
+    assert "CREATE TRIGGER" not in sql and "TEXT NOT NULL DEFAULT" not in sql
+    assert "CREATE INDEX" not in sql and "UNIQUE" not in sql

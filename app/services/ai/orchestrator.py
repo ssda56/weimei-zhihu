@@ -107,6 +107,8 @@ def _select_aligned_citation_ids(
     stmt_terms = {t for t in _TOPICAL_CHECK_TERMS if t in stmt_lower}
     selected: list[int] = []
     for ev in evidences:
+        if ev.content_scope == "METADATA_ONLY":
+            continue
         if len(selected) >= limit:
             break
         ev_text = (
@@ -575,6 +577,10 @@ async def _synthesize_draft_via_llm(
             {
                 "citation_id": ev.citation_id,
                 "title": ev.title,
+                "content_scope": ev.content_scope,
+                "范围": {"ABSTRACT_ONLY": "仅摘要", "METADATA_ONLY": "仅元数据"}.get(
+                    ev.content_scope, "全文"
+                ),
                 "assertions": ev.supported_assertions[:2],
             }
             for ev in gt.evidences
@@ -583,6 +589,7 @@ async def _synthesize_draft_via_llm(
 
     system_prompt = (
         "You are the clinical wound decision synthesizer for Weimei Zhihu. "
+        "Use metadata only for bibliographic facts. Never claim full-text review from an abstract. "
         "Keep thinking very brief. Output ONLY compact valid JSON matching: "
         '{"claims": [{"statement": str, "claim_type": '
         '"OBSERVATION"|"TREND"|"FORECAST"|"CARE_ADVICE", '

@@ -61,6 +61,25 @@ class DocumentMetadata:
     doi_normalized: str | None = None
     content_scope: str = "FULL_TEXT"
     import_batch_id: str | None = None
+    authors: list[str] | None = None
+    journal: str = ""
+    publication_types: list[str] | None = None
+    mesh_terms: list[str] | None = None
+    fulltext_license: str = ""
+
+    def card(self) -> bytes:
+        fields = [
+            "仅元数据",
+            self.title,
+            ", ".join(self.authors or []),
+            self.journal,
+            str(self.year),
+            self.pmid,
+            self.pmcid,
+            self.doi_normalized or self.doi_or_ref,
+            ", ".join(self.mesh_terms or []),
+        ]
+        return " | ".join(x for x in fields if x).encode()
 
     def __post_init__(self) -> None:
         self.doi_normalized = normalize_doi(self.doi_normalized or self.doi_or_ref)
@@ -178,7 +197,7 @@ async def rebuild_knowledge_assertions(
     while True:
         # A repaired batch leaves the version range, so the next range scan
         # starts at the first remaining stale id without OFFSET or skipped rows.
-        stmt = select(KnowledgeDoc.id)
+        stmt = select(KnowledgeDoc.id).where(KnowledgeDoc.content_scope != "METADATA_ONLY")
         if only_outdated:
             stmt = stmt.where(
                 KnowledgeDoc.assertions_version < CURRENT_ASSERTIONS_VERSION
@@ -291,17 +310,21 @@ def _split_into_parent_child(
     return blocks
 
 
-def _prepare(text: str) -> list[tuple[dict[str, Any], list[dict[str, Any]]]]:
+def _prepare(text: str, card: bool = False) -> list[tuple[dict[str, Any], list[dict[str, Any]]]]:
     def row(section: str, page: str, body: str, role: str) -> dict[str, Any]:
         return dict(
             section_title=section,
             page_ref=page,
             content=body,
             chunk_role=role,
-            supported_assertions_json=json.dumps(_extract_assertions(body), ensure_ascii=False),
+            supported_assertions_json=json.dumps(
+                [] if card else _extract_assertions(body), ensure_ascii=False
+            ),
             token_count=len(body),
         )
 
+    if card:
+        return [(row("仅元数据", "", text, "PARENT"), [row("仅元数据", "", text, "CHILD")])]
     return [
         (
             row(section, page, parent, "PARENT"),
@@ -527,6 +550,9 @@ async def ingest_document(
     active_settings = settings or get_settings()
     job = progress or RagProgress()
     job.stage = "PARSING"
+    if metadata.content_scope == "METADATA_ONLY":
+        content_bytes = metadata.card()
+        filename = "metadata.txt"
     file_sha256 = await run_blocking(lambda: hashlib.sha256(content_bytes).hexdigest())
 
     d = KnowledgeDoc
@@ -656,7 +682,7 @@ async def _ingest(
         raise ValueError("Document contains no extractable text")
 
     job.stage = "CHUNKING"
-    blocks = await run_blocking(_prepare, extracted)
+    blocks = await run_blocking(_prepare, extracted, metadata.content_scope == "METADATA_ONLY")
     if not blocks:
         raise ValueError("Document contains no extractable text")
     async with AsyncExitStack() as stack:
@@ -685,6 +711,12 @@ async def _ingest(
             doc.pmcid = doc.pmcid or metadata.pmcid
             doc.doi_normalized = doc.doi_normalized or metadata.doi_normalized
             doc.title = doc.title or metadata.title.strip()
+            doc.pmid = doc.pmid or metadata.pmid
+            doc.import_batch_id = metadata.import_batch_id or doc.import_batch_id
+            if metadata.source_origin == "PUBMED_API":
+                doc.source_type = metadata.source_type
+                doc.evidence_level = metadata.evidence_level
+                doc.wound_tags_json = json.dumps(metadata.wound_tags or [])
             doc.assertions_version = CURRENT_ASSERTIONS_VERSION
             doc.vector_error = ""
             doc.vector_indexed_at = None
@@ -708,6 +740,15 @@ async def _ingest(
                 status="INDEXING",
             )
             session.add(doc)
+        if metadata.authors is not None:
+            doc.authors_json = json.dumps(metadata.authors, ensure_ascii=False)
+        if metadata.mesh_terms is not None:
+            doc.mesh_terms_json = json.dumps(metadata.mesh_terms, ensure_ascii=False)
+        if metadata.publication_types is not None:
+            doc.publication_types_json = json.dumps(metadata.publication_types, ensure_ascii=False)
+        doc.journal = metadata.journal[:256] or doc.journal or ""
+        doc.fulltext_license = metadata.fulltext_license[:128]
+        if existing is None:
             await session.flush()
 
         parent_count = len(blocks)

@@ -14,6 +14,7 @@ from app.services.rag.bm25_index import (
     get_bm25_index,
     indexed_child,
 )
+from app.services.rag.pubmed_query import links
 from app.services.rag.schemas import LiteratureEvidence
 from app.services.rag.vector_store import get_vector_store
 from app.services.rag.workers import run_blocking
@@ -271,6 +272,15 @@ async def retrieve_evidence(
                 section_title=item.section_title,
                 page_ref=item.page_ref,
                 doi_or_ref=item.doi_or_ref,
+                source_origin=item.source_origin,
+                pmid=item.pmid,
+                pmcid=item.pmcid,
+                doi_normalized=item.doi_normalized,
+                content_scope=item.content_scope,
+                journal=item.journal,
+                authors=item.authors,
+                publication_types=item.publication_types,
+                **links(item.pmid, item.pmcid, item.doi_normalized),
                 excerpt=item.content,
                 parent_context=contexts[item.chunk_id, item.doc_id] or item.content,
                 supported_assertions=item.supported_assertions,

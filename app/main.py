@@ -15,6 +15,7 @@ from app.core.logging import configure_logging, get_logger
 from app.services.rag.bm25_index import close_bm25_index, get_bm25_index
 from app.services.rag.ingestion import rebuild_knowledge_assertions
 from app.services.rag.jobs import RagJobs
+from app.services.rag.pubmed_importer import PubMedBatches
 from app.services.rag.vector_store import close_vector_stores
 from app.services.rag.workers import run_blocking, start_workers, stop_workers
 from app.services.seed_service import seed_demo_data_if_empty
@@ -94,6 +95,7 @@ def create_app(
         lifespan=lifespan,
     )
     app.state.rag_jobs = RagJobs()
+    app.state.pubmed_batches = PubMedBatches(app.state.rag_jobs)
     if settings is not None:
         app.state.settings = settings
     if db is not None:

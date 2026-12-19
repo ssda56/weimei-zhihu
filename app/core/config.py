@@ -44,6 +44,16 @@ class Settings(BaseSettings):
     jwt_algorithm: str = "HS256"
     jwt_expire_minutes: int = 1440
 
+    # NCBI literature search and import
+    ncbi_api_key: str | None = Field(default=None, repr=False)
+    ncbi_email: str | None = None
+    ncbi_tool: str = "weimei-zhihu"
+    ncbi_eutils_base_url: str = "https://eutils.ncbi.nlm.nih.gov/entrez/eutils"
+    ncbi_idconv_base_url: str = "https://www.ncbi.nlm.nih.gov/pmc/utils/idconv/v1.0"
+    ncbi_pmc_oai_base_url: str = "https://pmc.ncbi.nlm.nih.gov/api/oai/v1/mh"
+    pubmed_timeout_seconds: float = Field(default=15.0, gt=0)
+    pubmed_max_batch_import: int = Field(default=50, ge=1, le=50)
+
     # OpenAI-compatible AI Clinical Decision LLM (leave AI_API_KEY empty for local engine)
     ai_base_url: str | None = "https://dashscope.aliyuncs.com/compatible-mode/v1"
     ai_api_key: str | None = Field(default=None, repr=False)
@@ -95,6 +105,8 @@ class Settings(BaseSettings):
 
     @field_validator(
         "ai_base_url",
+        "ncbi_api_key",
+        "ncbi_email",
         "ai_api_key",
         "embedding_base_url",
         "embedding_api_key",

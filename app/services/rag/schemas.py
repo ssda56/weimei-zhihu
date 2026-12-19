@@ -1,7 +1,7 @@
 """Public contracts for the independent RAG module."""
 
 from datetime import datetime
-from typing import Annotated
+from typing import Annotated, Literal
 
 from pydantic import BaseModel, Field, PrivateAttr, computed_field
 
@@ -9,6 +9,17 @@ from pydantic import BaseModel, Field, PrivateAttr, computed_field
 class LiteratureEvidence(BaseModel):
     """Structured citation evidence returned by `retrieve_evidence()` for AI & verifier."""
 
+    source_origin: str = "LOCAL_UPLOAD"
+    pmid: str | None = None
+    pmcid: str | None = None
+    doi_normalized: str | None = None
+    content_scope: str = "FULL_TEXT"
+    journal: str = ""
+    authors: list[str] = Field(default_factory=list)
+    publication_types: list[str] = Field(default_factory=list)
+    pubmed_url: str | None = None
+    pmc_url: str | None = None
+    doi_url: str | None = None
     source_removed: bool = False
     source_status_label: str | None = None
     citation_id: int
@@ -121,3 +132,95 @@ class VectorCleanupResult(BaseModel):
     total: int = 0
     cleaned: int = 0
     failed: int = 0
+
+
+class PubMedTranslation(BaseModel):
+    original_query: str
+    translated_query: str
+    translation_mode: str
+    matched_terms: list[str] = Field(default_factory=list)
+    direct_identifiers: dict[str, str] = Field(default_factory=dict)
+    warnings: list[str] = Field(default_factory=list)
+
+
+class PubMedArticle(BaseModel):
+    pmid: str = Field(pattern=r"^[1-9][0-9]{0,8}$")
+    title: str
+    abstract: str = ""
+    authors: list[str] = Field(default_factory=list)
+    journal: str = ""
+    journal_abbr: str = ""
+    year: int = 0
+    pmcid: str | None = None
+    doi_normalized: str | None = None
+    publication_types: list[str] = Field(default_factory=list)
+    mesh_terms: list[str] = Field(default_factory=list)
+
+
+class PubMedSuggestion(BaseModel):
+    study_type_code: str
+    study_type_label: str
+    suggested_source_type: str
+    suggested_evidence_level: str
+    suggested_wound_tags: list[str]
+    caution_note: str = (
+        "自动建议仅基于文献类型与主题词，不代表最终证据质量评价，"
+        "请结合方法学偏倚与样本量由医护人员人工复核"
+    )
+
+
+class PubMedHit(PubMedArticle, PubMedSuggestion):
+    pubmed_url: str | None
+    pmc_url: str | None
+    doi_url: str | None
+    fulltext_available: bool
+    local_status: str = "NOT_IMPORTED"
+    local_doc_id: int | None = None
+    local_content_scope: str | None = None
+
+
+class PubMedResults(BaseModel):
+    total: int
+    page: int
+    page_size: int
+    translated_query: str
+    items: list[PubMedHit]
+
+
+class PubMedImportItem(BaseModel):
+    pmid: str = Field(pattern=r"^[1-9][0-9]{0,8}$")
+    source_type: Literal["GUIDELINE", "SCI_PAPER", "PROJECT_EXP", "SOP"] | None = None
+    evidence_level: Literal["LEVEL_1A", "LEVEL_2", "PRECLINICAL"] | None = None
+    wound_tags: list[str] | None = Field(default=None, max_length=32)
+    allow_content_upgrade: bool = True
+
+
+class PubMedProgress(PubMedImportItem):
+    status: str = "QUEUED"
+    doc_id: int | None = None
+    content_scope: str | None = None
+    fulltext_license: str = ""
+    error: str = ""
+
+
+class PubMedJob(BaseModel):
+    job_id: str
+    import_batch_id: str
+    items: list[PubMedProgress]
+    status: str = "QUEUED"
+    total: int
+    completed: int = 0
+    failed: int = 0
+
+
+class PubMedSearch(BaseModel):
+    query: str = Field(default="", max_length=500)
+    translated_query: str | None = Field(default=None, max_length=2000)
+    use_ai: bool = False
+    year_from: int | None = Field(default=None, ge=1000, le=9999)
+    year_to: int | None = Field(default=None, ge=1000, le=9999)
+    study_types: list[str] = Field(default_factory=list, max_length=8)
+    fulltext_only: bool = False
+    sort: Literal["relevance", "pub_date"] = "relevance"
+    page: int = Field(default=1, ge=1, le=10000)
+    page_size: int = Field(default=20, ge=1, le=50)

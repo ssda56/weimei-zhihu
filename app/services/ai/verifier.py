@@ -1116,6 +1116,20 @@ def _check_layer3_entailment(
         stmt = claim.statement
         for cid in valid_cids:
             ev = ev_map[cid]
+            if ev.content_scope == "METADATA_ONLY" and re.search(
+                r"证实|证明|显著|有效|推荐|降低|改善|促进|显示|表明|统计|疗效|减少|提高|"
+                r"results? show|effective",
+                stmt,
+                re.I,
+            ):
+                contradictions.append(f"引用 [{cid}] 仅为题录，无法支持研究结论")
+            if ev.content_scope != "FULL_TEXT" and re.search(
+                r"全文(?:显示|证实|表明|指出|报道|证据|可见|记载)|根据全文|通读全文|"
+                r"full.text (?:shows|confirms)",
+                stmt,
+                re.I,
+            ):
+                contradictions.append(f"引用 [{cid}] 无全文依据")
             ev_text = (
                 f"{ev.title} {ev.excerpt} {ev.parent_context} {' '.join(ev.supported_assertions)}"
             )
@@ -1173,6 +1187,7 @@ def _check_layer3_entailment(
 
 def _check_layer4_sufficiency(
     gt: ClinicalGroundTruth,
+    cited: set[int] | None = None,
 ) -> tuple[VerificationLayerDetail, list[str], bool, bool]:
     """Layer 4: Check valid telemetry count, span, and longitudinal measurement sufficiency.
 
@@ -1212,6 +1227,20 @@ def _check_layer4_sufficiency(
     if not gt.healing.forecast_eligible:
         partial_notes.append("宏观测量随访次数或时间跨度尚不足以进行个体愈合周期拟合")
 
+    for scope, limitation in (
+        (
+            "ABSTRACT_ONLY",
+            "仅摘要入库，证据范围仅限摘要，不包含全文方法学与完整统计数据，请结合原文核验",
+        ),
+        ("METADATA_ONLY", "仅元数据入库，仅供题录定位，不能作为临床结论依据"),
+    ):
+        markers = "、".join(
+            f"[{ev.citation_id}]"
+            for ev in gt.evidences
+            if ev.content_scope == scope and ev.citation_id in (cited or set())
+        )
+        if markers:
+            partial_notes.append(f"文献 {markers} 为{limitation}")
     if partial_notes:
         return (
             VerificationLayerDetail(
@@ -1314,7 +1343,9 @@ def verify_clinical_draft(
         layer1, verified_claims, l1_fatal = _check_layer1_numeric(draft, gt)
         layer2, l2_fatal = _check_layer2_citations(verified_claims, draft.summary_md, gt)
         layer3, l3_fatal = _check_layer3_entailment(verified_claims, gt)
-        layer4, missing_items, l4_hard_insufficient, l4_partial = _check_layer4_sufficiency(gt)
+        layer4, missing_items, l4_hard_insufficient, l4_partial = _check_layer4_sufficiency(
+            gt, {cid for claim in verified_claims for cid in claim.citation_ids}
+        )
 
         can_render_claims = (
             not l4_hard_insufficient

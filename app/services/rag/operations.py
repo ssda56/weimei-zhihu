@@ -59,7 +59,7 @@ def audit(
     return KnowledgeAuditLog(
         doc_id=doc.id,
         file_sha256=doc.file_sha256,
-        doc_title=doc.title,
+        doc_title=doc.title[:256],
         action=action,
         operator_user_id=operator.user_id if operator else None,
         operator_name=operator.full_name if operator else "SYSTEM",
