@@ -27,7 +27,7 @@ class User(Base):
     __tablename__ = "t_user"
 
     id: Mapped[int] = mapped_column(AutoBigInt, primary_key=True, autoincrement=True)
-    username: Mapped[str] = mapped_column(String(64), unique=True, nullable=False, index=True)
+    username: Mapped[str] = mapped_column(String(64), unique=True, nullable=False)
     password_hash: Mapped[str] = mapped_column(String(255), nullable=False)
     full_name: Mapped[str] = mapped_column(String(64), nullable=False)
     role: Mapped[str] = mapped_column(String(16), nullable=False)  # DOCTOR | PATIENT
@@ -46,7 +46,7 @@ class Patient(Base):
     __tablename__ = "t_patient"
 
     id: Mapped[int] = mapped_column(AutoBigInt, primary_key=True, autoincrement=True)
-    patient_code: Mapped[str] = mapped_column(String(32), unique=True, nullable=False, index=True)
+    patient_code: Mapped[str] = mapped_column(String(32), unique=True, nullable=False)
     name: Mapped[str] = mapped_column(String(64), nullable=False)
     age: Mapped[int] = mapped_column(Integer, nullable=False)
     gender: Mapped[str] = mapped_column(String(16), nullable=False)
@@ -80,7 +80,7 @@ class Wound(Base):
     patient_id: Mapped[int] = mapped_column(
         AutoBigInt, ForeignKey("t_patient.id", ondelete="CASCADE"), nullable=False
     )
-    wound_code: Mapped[str] = mapped_column(String(32), unique=True, nullable=False, index=True)
+    wound_code: Mapped[str] = mapped_column(String(32), unique=True, nullable=False)
     wound_type: Mapped[str] = mapped_column(
         String(32), nullable=False
     )  # DIABETIC_FOOT | POST_OP_SSI | PRESSURE_ULCER | DRUG_RESISTANT
@@ -151,7 +151,7 @@ class Device(Base):
     __tablename__ = "t_device"
 
     id: Mapped[int] = mapped_column(AutoBigInt, primary_key=True, autoincrement=True)
-    device_uid: Mapped[str] = mapped_column(String(64), unique=True, nullable=False, index=True)
+    device_uid: Mapped[str] = mapped_column(String(64), unique=True, nullable=False)
     firmware_version: Mapped[str] = mapped_column(
         String(32), nullable=False, default="v2.4.1-MXene"
     )
@@ -184,7 +184,7 @@ class Patch(Base):
     __tablename__ = "t_patch"
 
     id: Mapped[int] = mapped_column(AutoBigInt, primary_key=True, autoincrement=True)
-    patch_sn: Mapped[str] = mapped_column(String(64), unique=True, nullable=False, index=True)
+    patch_sn: Mapped[str] = mapped_column(String(64), unique=True, nullable=False)
     batch_no: Mapped[str] = mapped_column(String(32), nullable=False, index=True)
     patch_model: Mapped[str] = mapped_column(
         String(32), nullable=False, default="CHRONIC"
@@ -513,7 +513,7 @@ class KnowledgeDoc(Base):
     __tablename__ = "t_knowledge_doc"
 
     id: Mapped[int] = mapped_column(AutoBigInt, primary_key=True, autoincrement=True)
-    file_sha256: Mapped[str] = mapped_column(String(64), unique=True, nullable=False, index=True)
+    file_sha256: Mapped[str] = mapped_column(String(64), unique=True, nullable=False)
     title: Mapped[str] = mapped_column(String(200), nullable=False)
     source_type: Mapped[str] = mapped_column(
         String(24), nullable=False, default="GUIDELINE"
@@ -527,6 +527,15 @@ class KnowledgeDoc(Base):
     status: Mapped[str] = mapped_column(
         String(16), nullable=False, default="INDEXED"
     )  # INDEXING | INDEXED | FAILED
+    content_version: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime, nullable=False, default=now_mysql_naive, onupdate=now_mysql_naive
+    )
+    vector_status: Mapped[str] = mapped_column(String(24), nullable=False, default="NOT_CONFIGURED")
+    vector_error: Mapped[str] = mapped_column(String(512), nullable=False, default="")
+    vector_indexed_at: Mapped[datetime | None] = mapped_column(
+        DateTime, nullable=True, default=None
+    )
     created_at: Mapped[datetime] = mapped_column(
         DateTime, nullable=False, default=now_mysql_naive
     )

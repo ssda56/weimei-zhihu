@@ -6,8 +6,13 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import Settings, get_settings
 from app.core.logging import get_logger
-from app.models import KnowledgeChunk
-from app.services.rag.bm25_index import IndexedChildChunk, MedicalBM25Index, get_bm25_index
+from app.models import KnowledgeChunk, KnowledgeDoc
+from app.services.rag.bm25_index import (
+    IndexedChildChunk,
+    MedicalBM25Index,
+    get_bm25_index,
+    indexed_child,
+)
 from app.services.rag.schemas import LiteratureEvidence
 from app.services.rag.vector_store import LocalQdrantVectorStore
 
@@ -66,11 +71,48 @@ async def _optional_rerank(
         return None
 
 
+async def _validated_dense_items(
+    session: AsyncSession,
+    index: MedicalBM25Index,
+    bm25_hits: list[tuple[IndexedChildChunk, float]],
+    ids: set[int],
+) -> dict[int, IndexedChildChunk]:
+    """Validate even cached candidates; load full rows only for snapshot misses."""
+    cached = {item.chunk_id: item for item, _ in bm25_hits}
+    valid: dict[int, IndexedChildChunk] = {}
+    missing = set()
+    for cid in ids:
+        item = cached.get(cid) or index.get_item_by_chunk_id(cid)
+        if item is None:
+            missing.add(cid)
+        else:
+            cached[cid] = item
+
+    c, d = KnowledgeChunk, KnowledgeDoc
+    eligible = (c.chunk_role == "CHILD", d.status == "INDEXED")
+    if ids - missing:
+        rows = await session.execute(
+            select(c.id, c.doc_id)
+            .join(d, c.doc_id == d.id)
+            .where(*eligible, c.id.in_(ids - missing))
+        )
+        valid = {cid: cached[cid] for cid, doc_id in rows if cached[cid].doc_id == doc_id}
+    if missing:
+        rows_full = await session.execute(
+            select(c, d)
+            .join(d, c.doc_id == d.id)
+            .where(*eligible, c.id.in_(missing))
+            .execution_options(populate_existing=True)
+        )
+        valid.update({chunk.id: indexed_child(chunk, doc) for chunk, doc in rows_full})
+    return valid
+
+
 def _rrf_fuse(
     bm25_hits: list[tuple[IndexedChildChunk, float]],
     dense_hits: list[tuple[int, float]],
     *,
-    index: MedicalBM25Index,
+    dense_items: dict[int, IndexedChildChunk],
     rrf_k: int = 60,
 ) -> list[tuple[IndexedChildChunk, float]]:
     """Reciprocal Rank Fusion (RRF) combining BM25 and Dense vector candidate lists."""
@@ -83,7 +125,7 @@ def _rrf_fuse(
     for rank, (chunk_id, dense_score) in enumerate(dense_hits, start=1):
         if dense_score <= 0.0:
             continue
-        dense_item = item_by_id.get(chunk_id) or index.get_item_by_chunk_id(chunk_id)
+        dense_item = dense_items.get(chunk_id)
         if dense_item is not None:
             item_by_id[chunk_id] = dense_item
             scores[chunk_id] = scores.get(chunk_id, 0.0) + 1.0 / (rrf_k + rank)
@@ -138,16 +180,29 @@ async def retrieve_evidence(
         mode_override is None or mode_override.upper() != "BM25_ONLY"
     )
     if use_hybrid:
-        vector_store = LocalQdrantVectorStore(active_settings)
-        dense_hits = await vector_store.search(query, top_k=candidate_k, transport=transport)
+        try:
+            vector_store = LocalQdrantVectorStore(active_settings)
+            dense_hits = await vector_store.search(query, top_k=candidate_k, transport=transport)
+        except Exception as exc:
+            logger.warning("dense_search_unavailable", error_type=type(exc).__name__)
+            dense_hits = []
         if dense_hits:
-            ranked_candidates = _rrf_fuse(
-                bm25_hits,
-                dense_hits,
-                index=bm25,
-                rrf_k=active_settings.rrf_k,
-            )
-            retrieval_mode = "hybrid_rrf"
+            ids = {cid for cid, _ in dense_hits}
+            valid = await _validated_dense_items(session, bm25, bm25_hits, ids)
+            ranked_candidates = [
+                (item, score)
+                for item, score in bm25_hits
+                if item.chunk_id not in ids or item.chunk_id in valid
+            ]
+            dense_hits = [(cid, score) for cid, score in dense_hits if cid in valid and score > 0]
+            if dense_hits:
+                ranked_candidates = _rrf_fuse(
+                    ranked_candidates,
+                    dense_hits,
+                    dense_items=valid,
+                    rrf_k=active_settings.rrf_k,
+                )
+                retrieval_mode = "hybrid_rrf"
 
         if ranked_candidates:
             reranked = await _optional_rerank(
@@ -173,8 +228,10 @@ async def retrieve_evidence(
     if parent_ids:
         parents = list(
             (
-                await session.scalars(
-                    select(KnowledgeChunk).where(KnowledgeChunk.id.in_(parent_ids))
+                await session.execute(
+                    select(KnowledgeChunk.id, KnowledgeChunk.content).where(
+                        KnowledgeChunk.id.in_(parent_ids)
+                    )
                 )
             ).all()
         )

@@ -13,8 +13,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.config import Settings, get_settings
 from app.core.logging import get_logger
 from app.models import KnowledgeChunk, KnowledgeDoc
+from app.models.base import now_mysql_naive
 from app.services.rag.bm25_index import get_bm25_index
-from app.services.rag.schemas import IngestResult
+from app.services.rag.schemas import IngestResult, VectorReindexResult
 from app.services.rag.vector_store import LocalQdrantVectorStore
 
 logger = get_logger(__name__)
@@ -229,6 +230,78 @@ def _split_into_parent_child(
     return blocks
 
 
+async def reindex_document_vectors(
+    session: AsyncSession,
+    doc_id: int,
+    *,
+    settings: Settings,
+    force: bool = False,
+    transport: httpx.AsyncBaseTransport | None = None,
+) -> str:
+    """Repair one indexed document without holding a transaction across embedding I/O."""
+    doc = await session.get(KnowledgeDoc, doc_id, populate_existing=True)
+    if doc is None or doc.status != "INDEXED":
+        raise ValueError("Document is not indexed")
+    if not settings.rag_hybrid_enabled or (not force and doc.vector_status == "INDEXED"):
+        return doc.vector_status
+
+    rows = await session.execute(
+        select(KnowledgeChunk.id, KnowledgeChunk.content)
+        .where(KnowledgeChunk.doc_id == doc_id, KnowledgeChunk.chunk_role == "CHILD")
+        .order_by(KnowledgeChunk.id)
+    )
+    records = [(cid, doc_id, content) for cid, content in rows]
+    doc.vector_status = "PENDING"
+    doc.vector_error = ""
+    doc.vector_indexed_at = None
+    await session.commit()
+
+    error = ""
+    try:
+        store = LocalQdrantVectorStore(settings)
+        if not records:
+            error = "没有可建立向量索引的子分块"
+        elif not await store.upsert_chunks(records, transport=transport):
+            error = store.last_error or "向量生成或写入失败"
+    except Exception as exc:
+        # Do not expose upstream URLs, credentials or document content.
+        error = f"向量索引异常（{type(exc).__name__}）"
+    doc.vector_status = "FAILED" if error else "INDEXED"
+    doc.vector_error = error[:500]
+    doc.vector_indexed_at = None if error else now_mysql_naive()
+    await session.commit()
+    return doc.vector_status
+
+
+async def reindex_missing_vectors(
+    session: AsyncSession,
+    *,
+    settings: Settings,
+    doc_id: int | None = None,
+    force: bool = False,
+    transport: httpx.AsyncBaseTransport | None = None,
+) -> VectorReindexResult:
+    stmt = select(KnowledgeDoc.id).where(KnowledgeDoc.status == "INDEXED")
+    if doc_id is not None:
+        stmt = stmt.where(KnowledgeDoc.id == doc_id)
+    if not force:
+        stmt = stmt.where(KnowledgeDoc.vector_status != "INDEXED")
+    ids = (await session.scalars(stmt.order_by(KnowledgeDoc.id))).all()
+    result = VectorReindexResult(total=len(ids))
+    if not settings.rag_hybrid_enabled:
+        result.skipped = len(ids)
+        return result
+    for target in ids:
+        state = await reindex_document_vectors(
+            session, target, settings=settings, force=force, transport=transport
+        )
+        if state == "INDEXED":
+            result.indexed += 1
+        else:
+            result.failed += 1
+    return result
+
+
 async def ingest_document(
     session: AsyncSession,
     *,
@@ -243,7 +316,9 @@ async def ingest_document(
     file_sha256 = hashlib.sha256(content_bytes).hexdigest()
 
     existing = await session.scalar(
-        select(KnowledgeDoc).where(KnowledgeDoc.file_sha256 == file_sha256)
+        select(KnowledgeDoc)
+        .where(KnowledgeDoc.file_sha256 == file_sha256)
+        .execution_options(populate_existing=True)
     )
     if existing is not None:
         parent_cnt = int(
@@ -268,6 +343,14 @@ async def ingest_document(
             )
             or 0
         )
+        if (
+            active_settings.rag_hybrid_enabled
+            and existing.status == "INDEXED"
+            and existing.vector_status != "INDEXED"
+        ):
+            await reindex_document_vectors(
+                session, existing.id, settings=active_settings, transport=transport
+            )
         logger.info("rag_doc_deduplicated", doc_id=existing.id, sha256=file_sha256[:12])
         return IngestResult(
             doc_id=existing.id,
@@ -277,6 +360,7 @@ async def ingest_document(
             parent_chunks=parent_cnt,
             child_chunks=child_cnt,
             status=existing.status,
+            vector_status=existing.vector_status,
         )
 
     extracted = extract_text_from_bytes(filename, content_bytes)
@@ -299,7 +383,6 @@ async def ingest_document(
     blocks = _split_into_parent_child(extracted)
     parent_count = 0
     child_count = 0
-    child_records_for_qdrant: list[tuple[int, int, str]] = []
 
     for sec_title, page_ref, parent_text, child_texts in blocks:
         parent_chunk = KnowledgeChunk(
@@ -332,11 +415,10 @@ async def ingest_document(
                 token_count=len(c_text),
             )
             session.add(child_chunk)
-            await session.flush()
             child_count += 1
-            child_records_for_qdrant.append((child_chunk.id, doc.id, c_text))
 
     doc.status = "INDEXED"
+    doc.vector_status = "PENDING" if active_settings.rag_hybrid_enabled else "NOT_CONFIGURED"
     await session.commit()
 
     # Refresh offline BM25 index
@@ -344,8 +426,9 @@ async def ingest_document(
 
     # Optionally index into embedded Qdrant when hybrid embedding key is configured
     if active_settings.rag_hybrid_enabled:
-        vector_store = LocalQdrantVectorStore(active_settings)
-        await vector_store.upsert_chunks(child_records_for_qdrant, transport=transport)
+        await reindex_document_vectors(
+            session, doc.id, settings=active_settings, transport=transport
+        )
 
     logger.info(
         "rag_doc_ingested",
@@ -362,4 +445,5 @@ async def ingest_document(
         parent_chunks=parent_count,
         child_chunks=child_count,
         status=doc.status,
+        vector_status=doc.vector_status,
     )
