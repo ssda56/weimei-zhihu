@@ -1,7 +1,5 @@
 """Hybrid medical retriever: Dense Qdrant + jieba BM25 -> RRF -> Rerank -> Parent."""
 
-import asyncio
-
 import httpx
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -16,7 +14,8 @@ from app.services.rag.bm25_index import (
     indexed_child,
 )
 from app.services.rag.schemas import LiteratureEvidence
-from app.services.rag.vector_store import LocalQdrantVectorStore
+from app.services.rag.vector_store import get_vector_store
+from app.services.rag.workers import run_blocking
 
 logger = get_logger(__name__)
 
@@ -69,7 +68,7 @@ async def _optional_rerank(
             reranked.sort(key=lambda x: x[1], reverse=True)
             return reranked
     except Exception as exc:
-        logger.warning("rag_rerank_degraded", error=str(exc))
+        logger.warning("rag_rerank_degraded", error_type=type(exc).__name__)
         return None
 
 
@@ -83,8 +82,11 @@ async def _validated_dense_items(
     cached = {item.chunk_id: item for item, _ in bm25_hits}
     valid: dict[int, IndexedChildChunk] = {}
     missing = set()
-    for cid in ids:
-        item = cached.get(cid) or index.get_item_by_chunk_id(cid)
+
+    def lookup() -> dict[int, IndexedChildChunk | None]:
+        return {cid: cached.get(cid) or index.get_item_by_chunk_id(cid) for cid in ids}
+
+    for cid, item in (await run_blocking(lookup)).items():
         if item is None:
             missing.add(cid)
         else:
@@ -172,10 +174,8 @@ async def retrieve_evidence(
     if total_chunks == 0 or not query.strip():
         return []
 
-    candidate_k = max(top_k * 3, 12)
-    bm25_hits = await asyncio.to_thread(
-        bm25.search, query, wound_type=wound_type, top_k=candidate_k
-    )
+    candidate_k = min(max(top_k * 3, 12), 40)
+    bm25_hits = await run_blocking(bm25.search, query, wound_type=wound_type, top_k=candidate_k)
 
     retrieval_mode = "bm25_offline"
     ranked_candidates = bm25_hits
@@ -185,7 +185,7 @@ async def retrieve_evidence(
     )
     if use_hybrid:
         try:
-            vector_store = LocalQdrantVectorStore(active_settings)
+            vector_store = get_vector_store(active_settings)
             dense_hits = await vector_store.search(query, top_k=candidate_k, transport=transport)
         except Exception as exc:
             logger.warning("dense_search_unavailable", error_type=type(exc).__name__)
@@ -211,7 +211,7 @@ async def retrieve_evidence(
         if ranked_candidates:
             reranked = await _optional_rerank(
                 query,
-                ranked_candidates[: max(top_k * 2, 8)],
+                ranked_candidates[: min(max(top_k * 2, 8), 16)],
                 active_settings,
                 transport=transport,
             )

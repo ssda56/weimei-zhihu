@@ -54,6 +54,16 @@ class Settings(BaseSettings):
 
     # Independent Medical RAG Module (auto-falls back to offline BM25 when embedding unset)
     rag_bm25_index_path: Path = Path("./data/rag_bm25.sqlite3")
+    qdrant_url: str | None = None
+    qdrant_api_key: str | None = Field(default=None, repr=False)
+    qdrant_on_disk: bool = True
+    qdrant_quantization_enabled: bool = True
+    embedding_batch_size: int = Field(default=32, ge=1)
+    embedding_max_batch_chars: int = Field(default=24000, ge=1)
+    embedding_max_concurrency: int = Field(default=2, ge=1, le=64)
+    embedding_max_retries: int = Field(default=3, ge=0, le=10)
+    rag_max_upload_bytes: int = Field(default=20 * 1024 * 1024, ge=1)
+    rag_max_worker_threads: int = Field(default=2, ge=1, le=64)
     qdrant_local_path: Path = Path("./data/qdrant")
     qdrant_collection: str = "weimei_medical_chunks"
     embedding_base_url: str | None = "https://dashscope.aliyuncs.com/compatible-mode/v1"
@@ -91,6 +101,8 @@ class Settings(BaseSettings):
         "rerank_base_url",
         "rerank_api_key",
         "mqtt_broker_host",
+        "qdrant_url",
+        "qdrant_api_key",
         mode="before",
     )
     @classmethod
@@ -101,6 +113,24 @@ class Settings(BaseSettings):
             raise ValueError("Optional configuration values must be strings")
         candidate = value.strip()
         return candidate or None
+
+    @field_validator("qdrant_url")
+    @classmethod
+    def validate_qdrant_url(cls, value: str | None) -> str | None:
+        if not value:
+            return None
+        parsed = urlparse(value)
+        if (
+            parsed.scheme not in {"http", "https"}
+            or not parsed.hostname
+            or parsed.username is not None
+            or parsed.query
+            or parsed.fragment
+            or parsed.port == 0
+            or any(c.isspace() for c in value)
+        ):
+            raise ValueError("Invalid Qdrant HTTP(S) URL")
+        return value.rstrip("/")
 
     @field_validator("ai_base_url", "embedding_base_url", "rerank_base_url")
     @classmethod
