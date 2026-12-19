@@ -1,5 +1,6 @@
 import { BookOpen, CheckCircle2, FileText } from "lucide-react";
 import { EVIDENCE_LEVEL_LABELS, SOURCE_TYPE_LABELS, type LiteratureCitation } from "@/api/types";
+import { AcademicLinks, Bibliography, EvidenceScope } from "./AcademicInfo";
 import { Sheet } from "@/components/ui/Primitives";
 
 export function CitationDrawer({
@@ -19,9 +20,7 @@ export function CitationDrawer({
     return (
       <>
         <span>{before}</span>
-        <mark className="bg-emerald-200/80 text-ink-primary px-1 rounded">
-          {highlight}
-        </mark>
+        <mark className="bg-emerald-200/80 text-ink-primary px-1 rounded">{highlight}</mark>
         <span>{after}</span>
       </>
     );
@@ -49,24 +48,22 @@ export function CitationDrawer({
               <span className="px-2 py-0.5 rounded-full bg-surface border border-hairline text-ink-secondary font-medium text-[10px]">
                 {SOURCE_TYPE_LABELS[citation.sourceType] ?? "其他文献"}
               </span>
-              <span className="text-[11px] text-ink-secondary font-mono tabular-nums">
-                {citation.year} · {citation.doiOrRef}
-              </span>
             </div>
             {citation.sourceRemoved && (
               <p className="text-ink-secondary leading-relaxed">
                 当前展示为生成历史报告时归档的文献摘录快照，原文已从当前知识库移出，历史结论与校验记录保持不变。
               </p>
             )}
-            <h4 className="text-sm font-bold text-ink-primary leading-snug">
-              {citation.title}
-            </h4>
-            <div className="text-[11px] text-ink-secondary flex items-center gap-2">
-              <BookOpen className="w-3.5 h-3.5 text-brand" />
-              <span>
-                {citation.sectionTitle} ({citation.pageRef})
-              </span>
-            </div>
+            <h4 className="text-sm font-bold text-ink-primary leading-snug">{citation.title}</h4>
+            <Bibliography article={citation} full />
+            <EvidenceScope scope={citation.contentScope} detail />
+            <AcademicLinks article={citation} />
+            {(citation.sectionTitle || citation.pageRef) && (
+              <div className="text-[11px] text-ink-secondary flex items-center gap-2">
+                <BookOpen className="w-3.5 h-3.5 text-brand" />
+                <span>{[citation.sectionTitle, citation.pageRef].filter(Boolean).join(" · ")}</span>
+              </div>
+            )}
           </div>
 
           <div className="space-y-1.5">
@@ -85,9 +82,7 @@ export function CitationDrawer({
           </div>
 
           <div className="space-y-1.5">
-            <div className="font-semibold text-ink-primary">
-              文献核心支持结论
-            </div>
+            <div className="font-semibold text-ink-primary">文献核心支持结论</div>
             <div className="space-y-1.5">
               {citation.supportedAssertions.map((a, idx) => (
                 <div

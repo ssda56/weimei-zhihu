@@ -1,3 +1,4 @@
+import { AcademicLinks, Bibliography } from "./AcademicInfo";
 import { RotateCcw, Trash2 } from "lucide-react";
 import {
   CONTENT_SCOPE_LABELS,
@@ -106,11 +107,8 @@ export function DocumentTable({
                     {SOURCE_ORIGIN_LABELS[d.sourceOrigin ?? ""] ?? "其他来源"} ·{" "}
                     {CONTENT_SCOPE_LABELS[d.contentScope ?? ""] ?? "范围未标注"}
                   </p>
-                  <p className="break-all text-[11px] text-ink-secondary">
-                    {[d.doiNormalized || d.doiOrRef, d.pmid && "PMID: " + d.pmid]
-                      .filter(Boolean)
-                      .join(" · ")}
-                  </p>
+                  <Bibliography article={d} />
+                  <AcademicLinks article={d} compact />
                 </td>
                 <td className="whitespace-nowrap">
                   {SOURCE_TYPE_LABELS[d.sourceType] ?? "其他文献"}

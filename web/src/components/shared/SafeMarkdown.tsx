@@ -1,5 +1,5 @@
 import { Fragment, type ReactNode } from "react";
-import type { LiteratureCitation } from "@/api/types";
+import { limitedScopeLabel, type LiteratureCitation } from "@/api/types";
 import { cn } from "@/lib/utils";
 
 interface SafeMarkdownProps {
@@ -69,6 +69,11 @@ export function SafeMarkdown({
               className="inline-flex items-center px-1.5 py-0.2 rounded-full text-[11px] font-semibold bg-blue-50 text-blue-700 border border-blue-200 hover:bg-blue-600 hover:text-white transition-colors cursor-pointer"
             >
               [{citeId}]
+              {limitedScopeLabel(cite.contentScope) && (
+                <span className="ml-1 rounded bg-amber-50 px-1 text-amber-900">
+                  {limitedScopeLabel(cite.contentScope)}
+                </span>
+              )}
               {cite.sourceRemoved && <span className="ml-1 rounded bg-amber-50 text-amber-800 px-1">已移出</span>}
             </button>
             <span className="pointer-events-none opacity-0 group-hover:opacity-100 transition-opacity duration-150 absolute z-30 left-1/2 -translate-x-1/2 bottom-full mb-1.5 w-64 p-2.5 rounded-xl bg-surface border border-hairline shadow-lg text-left">

@@ -16,6 +16,7 @@ import {
   Sparkles,
 } from "lucide-react";
 import {
+  limitedScopeLabel,
   type WoundRecord,
   CARE_EVENT_LABELS,
   CHARGING_LABELS,
@@ -1216,14 +1217,14 @@ function WoundDetail({ wound }: { wound: WoundRecord }) {
                         citations={rep.citations}
                         onCitationClick={setCitation}
                       />
-                      {rep.citations.filter(c => c.sourceRemoved).map(c => (
+                      {rep.citations.filter(c => c.sourceRemoved || limitedScopeLabel(c.contentScope)).map(c => (
                         <button
                           key={c.id}
                           type="button"
                           className="block text-left rounded-lg bg-amber-50 text-amber-800 px-2 py-1 text-xs"
                           onClick={() => setCitation(c)}
                         >
-                          [{c.id}] {c.title} · 已移出
+                          [{c.id}] {[c.title, limitedScopeLabel(c.contentScope), c.sourceRemoved && "已移出"].filter(Boolean).join(" · ")}
                         </button>
                       ))}
                       <div className="grid grid-cols-1 sm:grid-cols-5 gap-2">

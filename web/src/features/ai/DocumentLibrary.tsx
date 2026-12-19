@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
-import { FileUp, RotateCcw, Search, Trash2, X } from "lucide-react";
+import { PubMedImportModal } from './PubMedImportModal';
+import { FileUp, Globe, RotateCcw, Search, Trash2, X } from "lucide-react";
 import {
   batchSoftDeleteKnowledgeDocsApi,
   fetchKnowledgeDocumentsPageApi,
@@ -35,6 +36,7 @@ export function DocumentLibrary({
   doctor: boolean;
   onSourceChange: SourceChange;
 }) {
+  const [pubMedOpen, setPubMedOpen] = useState(false);
   const [params, setParams] = useState({ page: 1, pageSize: 20, q: "", trash: false });
   const { page, pageSize, trash, q } = params;
   const [keyword, setKeyword] = useState("");
@@ -189,7 +191,7 @@ export function DocumentLibrary({
   );
   return (
     <>
-      <fieldset disabled={!!busy || !!action} className="min-w-0 space-y-3 text-xs tabular-nums">
+      <fieldset disabled={!!busy || !!action || pubMedOpen} className="min-w-0 space-y-3 text-xs tabular-nums">
         {doctor && !trash && (
           <div
             className={
@@ -205,7 +207,7 @@ export function DocumentLibrary({
               e.preventDefault();
               setDrag(false);
               const file = e.dataTransfer.files[0];
-              if (file && !action && !locked) upload(file);
+              if (file && !action && !pubMedOpen && !locked) upload(file);
             }}
           >
             <p className="flex items-center justify-center gap-2 mb-2">
@@ -234,6 +236,13 @@ export function DocumentLibrary({
                 onClick={() => upload("2026_慢性难愈合创面纳米酶敷料临床转化专家共识.md")}
               >
                 导入示例专家共识
+              </Button>
+              <Button size="xs" disabled={locked} onClick={() => {
+                setError("");
+                setNotice(undefined);
+                setPubMedOpen(true);
+              }}>
+                <Globe size={14} />从 PubMed 导入
               </Button>
             </div>
           </div>
@@ -401,6 +410,13 @@ export function DocumentLibrary({
           )
         )}
       </fieldset>
+      {doctor && !trash && pubMedOpen && (
+        <PubMedImportModal
+          close={() => {setPubMedOpen(false); navigate({});}}
+          refresh={() => navigate({})}
+          restored={id => {onSourceChange([id], false); navigate({});}}
+        />
+      )}
       {action && doctor && (
         <Dialog
           open
