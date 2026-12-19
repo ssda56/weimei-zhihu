@@ -134,7 +134,13 @@ class VectorCleanupResult(BaseModel):
     failed: int = 0
 
 
+TranslationFallback = Literal[
+    "ai_timeout", "ai_service_error", "ai_invalid_response", "dictionary_uncovered"
+]
+
+
 class PubMedTranslation(BaseModel):
+    fallback_reason: TranslationFallback | None = None
     original_query: str
     translated_query: str
     translation_mode: str

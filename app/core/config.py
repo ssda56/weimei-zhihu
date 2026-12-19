@@ -52,6 +52,7 @@ class Settings(BaseSettings):
     ncbi_idconv_base_url: str = "https://www.ncbi.nlm.nih.gov/pmc/utils/idconv/v1.0"
     ncbi_pmc_oai_base_url: str = "https://pmc.ncbi.nlm.nih.gov/api/oai/v1/mh"
     pubmed_timeout_seconds: float = Field(default=15.0, gt=0)
+    pubmed_ai_translate_timeout_seconds: float = Field(default=15.0, gt=0)
     pubmed_max_batch_import: int = Field(default=50, ge=1, le=50)
 
     # OpenAI-compatible AI Clinical Decision LLM (leave AI_API_KEY empty for local engine)
