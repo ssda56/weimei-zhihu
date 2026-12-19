@@ -20,7 +20,12 @@ from app.services.ai.verifier import verify_clinical_draft
 from app.services.rag import retrieve_evidence
 from app.services.rag.pubmed_classifier import classify
 from app.services.rag.pubmed_client import PubMedClient, PubMedError, _xml
-from app.services.rag.pubmed_query import identifier, links, translate_query
+from app.services.rag.pubmed_query import (
+    clear_translation_cache,
+    identifier,
+    links,
+    translate_query,
+)
 from app.services.rag.schemas import PubMedArticle
 from app.services.seed_service import seed_demo_data_if_empty
 
@@ -189,6 +194,7 @@ async def test_translation(test_settings):
         update={"ai_api_key": "mock", "ai_base_url": "https://mock.invalid"}
     )
     for answer, mode in [('("wound"[Mesh])', "ai_assisted"), ("(invalid", "dictionary_mesh")]:
+        clear_translation_cache()
 
         def llm(req, output=answer):
             return httpx.Response(200, json={"choices": [{"message": {"content": output}}]})
@@ -456,3 +462,246 @@ async def test_shutdown_wakes_queued_import(api):
     await jobs.close()
     batch = await wait_job(c, response.json()["job_id"])
     assert batch["failed"] == 1 and batch["items"][0]["status"] == "FAILED"
+
+
+@pytest.fixture(autouse=True)
+def isolated_translations():
+    clear_translation_cache()
+    yield
+    clear_translation_cache()
+
+
+@pytest.fixture
+def translation_settings(test_settings):
+    return test_settings.model_copy(
+        update={"ai_api_key": "translation-mock-key", "ai_base_url": "https://mock.invalid"}
+    )
+
+
+def completion(text):
+    return httpx.Response(200, json={"choices": [{"message": {"content": text}}]})
+
+
+async def test_translation_request_and_cache(translation_settings):
+    seen = []
+
+    def handle(req):
+        data = json.loads(req.content)
+        assert set(req.extensions["timeout"].values()) == {15.0}
+        assert data["temperature"] == 0.0
+        system, user = data["messages"]
+        for phrase in (
+            "strict synonyms",
+            "Hyperglycemia",
+            "Hypoglycemia",
+            "Insulin Resistance",
+            "Blood Glucose",
+            "type 1",
+            "type 2",
+        ):
+            assert phrase in system["content"]
+        seen.append(user["content"])
+        return completion('"diabetes"[tiab]')
+
+    async def run(q, settings=translation_settings):
+        return await translate_query(
+            q, settings, use_ai=True, transport=httpx.MockTransport(handle)
+        )
+
+    for q in [
+        "1型糖尿病",
+        "2型糖尿病",
+        "糖尿病 AND wound healing",
+        "糖尿病足 OR (清创 NOT 换药)",
+        "压疮 OR 清创",
+        "(压疮)",
+        "2型糖尿病足",
+        "压疮 NOT 换药",
+    ]:
+        result = await run(q)
+        assert result.translation_mode == "ai_assisted" and not result.fallback_reason
+        assert seen[-1] == q
+    n = len(seen)
+    result.warnings.append("mutation")
+    hit = await run("  压疮  NOT 换药 ")
+    assert hit.original_query == "  压疮  NOT 换药 " and not hit.warnings
+    assert (await run("糖尿病足纳米酶抗菌促愈")).translation_mode == "dictionary_mesh"
+    for private in ["患者张某 糖尿病", "住院号 3456", "MRN: 123 糖尿病"]:
+        with pytest.raises(ValueError):
+            await run(private)
+    assert len(seen) == n
+    for changes in [{"ai_model": "other"}, {"ai_base_url": "https://other.invalid"}]:
+        await run("压疮 NOT 换药", translation_settings.model_copy(update=changes))
+    assert len(seen) == n + 2
+
+
+@pytest.mark.parametrize(
+    "failure", [httpx.ReadTimeout, httpx.ConnectError, httpx.RemoteProtocolError, 429, 503, 504]
+)
+async def test_transient_retry(failure, translation_settings):
+    calls = []
+
+    def handle(req):
+        calls.append(req)
+        if len(calls) == 1:
+            if isinstance(failure, int):
+                return httpx.Response(failure)
+            raise failure("offline")
+        return completion('"Diabetes Mellitus"[Mesh]')
+
+    with patch("app.services.rag.pubmed_query.asyncio.sleep", new_callable=AsyncMock) as sleep:
+        for _ in range(2):
+            result = await translate_query(
+                "糖尿病", translation_settings, use_ai=True, transport=httpx.MockTransport(handle)
+            )
+            assert result.translation_mode == "ai_assisted" and not result.warnings
+        sleep.assert_awaited_once_with(0.5)
+    assert len(calls) == 2
+
+
+@pytest.mark.parametrize(
+    ("failure", "reason", "attempts"),
+    [
+        ("timeout", "ai_timeout", 2),
+        *((code, "ai_service_error", 2) for code in (500, 502)),
+        *((code, "ai_service_error", 1) for code in (400, 401, 403, 404)),
+        *(
+            (bad, "ai_invalid_response", 1)
+            for bad in (
+                "not-json",
+                {},
+                [],
+                {"choices": []},
+                {"choices": [None]},
+                None,
+                "",
+                "  ",
+                "```bad```",
+                "(bad",
+                "a\nb",
+                "word\n",
+                "中文",
+                "x" * 2001,
+            )
+        ),
+    ],
+)
+async def test_failure_not_cached(failure, reason, attempts, translation_settings, caplog, capsys):
+    calls = []
+
+    def handle(req):
+        calls.append(req)
+        if failure == "timeout":
+            raise httpx.ReadTimeout("private-response")
+        if isinstance(failure, int):
+            return httpx.Response(failure, text="private-response")
+        if failure == "not-json":
+            return httpx.Response(200, text="private-response")
+        if isinstance(failure, (dict, list)):
+            return httpx.Response(200, json=failure)
+        return completion(failure)
+
+    with patch("app.services.rag.pubmed_query.asyncio.sleep", new_callable=AsyncMock):
+        for _ in range(2):
+            result = await translate_query(
+                "外泌体", translation_settings, use_ai=True, transport=httpx.MockTransport(handle)
+            )
+            assert result.fallback_reason == reason and not result.translated_query
+            assert "重新生成" in result.warnings[0] and "英文检索式" in result.warnings[0]
+    assert len(calls) == 2 * attempts
+    captured = capsys.readouterr()
+    logs = caplog.text + captured.out + captured.err
+    assert all(
+        value not in logs
+        for value in (
+            "translation-mock-key",
+            "Authorization",
+            "外泌体",
+            "private-response",
+            "messages",
+        )
+    )
+
+
+async def test_partial_fallback(translation_settings, test_settings):
+    for settings, enabled in [(translation_settings, False), (test_settings, True)]:
+        r = await translate_query("外泌体", settings, use_ai=enabled)
+        assert r.fallback_reason == "dictionary_uncovered" and "未完整覆盖" in r.warnings[0]
+    r = await translate_query(
+        "压疮外泌体",
+        translation_settings,
+        use_ai=True,
+        transport=httpx.MockTransport(lambda _: httpx.Response(401)),
+    )
+    assert r.fallback_reason == "ai_service_error" and "Pressure Ulcer" in r.translated_query
+    assert "部分结果" in r.warnings[0] and "核对" in r.warnings[0]
+
+
+@pytest.mark.parametrize(
+    ("tag", "examples"),
+    [
+        (
+            "DRUG_RESISTANT",
+            [
+                "MRSA",
+                "MRSE",
+                "VRE",
+                "VRSA",
+                "ESBL",
+                "CRE",
+                "Drug Resistance, Bacterial",
+                "antimicrobial resistance",
+                "antibiotic resistance",
+                "methicillin-resistant",
+                "multidrug-resistant wound",
+                "耐药菌",
+                "耐万古霉素",
+            ],
+        ),
+        ("POST_OP_SSI", ["surgical site infection", "postoperative wound infection", "术后切口"]),
+        ("DIABETIC_FOOT", ["diabetic foot ulcer", "DFU", "糖尿病足"]),
+        ("PRESSURE_ULCER", ["pressure injury", "pressure ulcers", "压疮"]),
+        ("ZFMs", ["ZFMs", "nanozyme", "纳米酶"]),
+        ("LACS", ["chitosan", "LACS hydrogel", "敷料 LACS"]),
+    ],
+)
+def test_contextual_tags(tag, examples):
+    for term in examples:
+        assert classify(PubMedArticle(pmid="1", title=term)).suggested_wound_tags == [tag], term
+
+
+@pytest.mark.parametrize(
+    "abstract",
+    [
+        "insulin resistance",
+        "insulin-resistant",
+        "vascular resistance",
+        "water-resistant",
+        "chemotherapy resistance",
+        "postoperative pain",
+        "postoperative nausea",
+        "postoperative insulin resistance",
+        "ZFM1 gene",
+        "FLACS cataract surgery",
+        "lacunar stroke (LACS)",
+        "blood pressure",
+        "negative pressure wound therapy",
+    ],
+)
+def test_unrelated_terms(abstract):
+    paper = PubMedArticle(pmid="37836562", title="Study", abstract=abstract)
+    assert classify(paper).suggested_wound_tags == []
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("case-control study", "OBSERVATIONAL_STUDY"),
+        ("cross sectional study", "OBSERVATIONAL_STUDY"),
+        ("caseXcontrol", "OTHER"),
+        ("crossXsectional", "OTHER"),
+        ("nonrandomized trial", "OTHER"),
+    ],
+)
+def test_study_type_boundaries(text, expected):
+    assert classify(PubMedArticle(pmid="1", title=text)).study_type_code == expected
