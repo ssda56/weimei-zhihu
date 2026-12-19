@@ -2,7 +2,8 @@
 
 import contextlib
 import json
-from datetime import timedelta
+from collections.abc import Sequence
+from datetime import datetime
 
 from fastapi import HTTPException, status
 from sqlalchemy import CursorResult, desc, func, or_, select, update
@@ -49,8 +50,76 @@ from app.services.telemetry.consumers.analytics import resolve_wound_current_sta
 
 logger = get_logger(__name__)
 
-# Expected minimum valid readings per 24h window for coverage ring calculation.
-EXPECTED_DAILY_READINGS = 24
+# Number of 1-hour UTC+08:00 natural-day buckets used for daily valid coverage calculation.
+DAILY_COVERAGE_HOURS = 24
+
+
+def compute_today_valid_coverage_pct(
+    valid_timestamps: Sequence[datetime],
+    *,
+    now: datetime,
+) -> float:
+    """Compute UTC+08:00 natural-day valid monitoring coverage across 24 hourly buckets."""
+    now_naive = to_mysql_naive(now) or now
+    day_start = now_naive.replace(hour=0, minute=0, second=0, microsecond=0)
+    covered_hours: set[int] = set()
+    for ts in valid_timestamps:
+        ts_naive = to_mysql_naive(ts) or ts
+        if day_start <= ts_naive <= now_naive:
+            covered_hours.add(ts_naive.hour)
+    return min(
+        100.0,
+        max(0.0, round((len(covered_hours) / float(DAILY_COVERAGE_HOURS)) * 100.0, 1)),
+    )
+
+
+async def _compute_wound_today_valid_coverage_pct(
+    session: AsyncSession,
+    wound_id: int,
+    *,
+    now: datetime,
+) -> float:
+    """Compute today's valid monitoring coverage across all sessions for a wound."""
+    session_ids = list(
+        (
+            await session.scalars(
+                select(MonitoringSession.id).where(MonitoringSession.wound_id == wound_id)
+            )
+        ).all()
+    )
+    if not session_ids:
+        return 0.0
+
+    wound_sources = list(
+        (
+            await session.scalars(
+                select(SensorReading.data_source)
+                .where(
+                    SensorReading.session_id.in_(session_ids),
+                    SensorReading.recorded_at <= now,
+                )
+                .distinct()
+            )
+        ).all()
+    )
+    ctx_mode, allowed_sources = resolve_telemetry_context(wound_sources)
+    if ctx_mode == "EMPTY":
+        return 0.0
+
+    day_start = now.replace(hour=0, minute=0, second=0, microsecond=0)
+    valid_timestamps = list(
+        (
+            await session.scalars(
+                select(SensorReading.recorded_at).where(
+                    SensorReading.session_id.in_(session_ids),
+                    SensorReading.quality_status == "VALID",
+                    SensorReading.recorded_at.between(day_start, now),
+                    SensorReading.data_source.in_(allowed_sources),
+                )
+            )
+        ).all()
+    )
+    return compute_today_valid_coverage_pct(valid_timestamps, now=now)
 
 
 def _parse_json_dict(raw: str) -> dict[str, str]:
@@ -86,7 +155,11 @@ async def _build_wound_summary(session: AsyncSession, wound: Wound) -> WoundSumm
     latest_reading_resp: LatestReadingSummary | None = None
     latest_kinetics_resp: LatestKineticsSummary | None = None
     open_alert_count = 0
-    today_coverage = 0.0
+    today_coverage = await _compute_wound_today_valid_coverage_pct(
+        session,
+        wound.id,
+        now=now,
+    )
 
     if active_sess is not None:
         device = await session.scalar(select(Device).where(Device.id == active_sess.device_id))
@@ -197,20 +270,6 @@ async def _build_wound_summary(session: AsyncSession, wound: Wound) -> WoundSumm
             )
         open_count = await session.scalar(open_alert_stmt)
         open_alert_count = int(open_count or 0)
-
-        since_24h = now - timedelta(hours=24)
-        valid_24h_stmt = select(func.count(SensorReading.id)).where(
-            SensorReading.session_id == active_sess.id,
-            SensorReading.quality_status == "VALID",
-            SensorReading.recorded_at.between(since_24h, now),
-        )
-        if enforce_real:
-            valid_24h_stmt = valid_24h_stmt.where(SensorReading.data_source.in_(allowed_sources))
-        valid_count_24h = await session.scalar(valid_24h_stmt)
-        today_coverage = min(
-            100.0,
-            round((int(valid_count_24h or 0) / EXPECTED_DAILY_READINGS) * 100.0, 1),
-        )
 
     latest_meas = await session.scalar(
         select(WoundMeasurement)
