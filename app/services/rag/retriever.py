@@ -171,6 +171,10 @@ async def retrieve_evidence(
     """Retrieve ranked `LiteratureEvidence[]` via Hybrid (Qdrant+BM25+RRF+Rerank) or BM25-Only."""
     active_settings = settings or get_settings()
     bm25 = get_bm25_index(active_settings)
+    # A repeatable-read snapshot from the FTS probe would hide a deletion
+    # committed during rerank. Only configure fresh API/AI read transactions.
+    if not session.in_transaction() and session.get_bind().dialect.name == "mysql":
+        await session.connection(execution_options={"isolation_level": "READ COMMITTED"})
     total_chunks = await bm25.sync_from_db(session)
     if total_chunks == 0 or not query.strip():
         return []

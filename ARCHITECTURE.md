@@ -238,7 +238,7 @@ class VerificationStatus(StrEnum):
 
 ### 4.2.1 独立医学 RAG 模块设计 (`app/services/rag/`)
 
-迁移 `0008_rag_doc_lifecycle` 将 is_deleted、deleted_at、deleted_by_user_id、deleted_by_name、vector_cleanup_pending 与索引状态分离。仅检索在库且 INDEXED 的文献。回收站保留分块，无自动清空。永久删除级联清理分块，空间由存储引擎复用。SQLite 文献及分块 ID 单调分配，避免历史引用和向量补偿误指。历史报告和消息只在响应中标记来源移除。
+迁移 `0008_rag_doc_lifecycle` 将 is_deleted、deleted_at、deleted_by_user_id、deleted_by_name、vector_cleanup_pending 与索引状态分离。仅检索在库且 INDEXED 的文献。API 与 AI 分支使用独立检索会话，在 MySQL 上以 READ COMMITTED 开启检索事务，确保重排后的分块复查可见期间已提交的删除及升级。回收站保留分块，无自动清空。永久删除级联清理分块，空间由存储引擎复用。SQLite 文献及分块 ID 单调分配，避免历史引用和向量补偿误指。历史报告和消息只在响应中标记来源移除。
 第 17 张表 `t_knowledge_audit_log` 保存操作人、文献快照和待清理向量 ID，doc_id 无外键。离线导入依次匹配 SHA-256、pmid、(source_origin, external_id)、pmcid 和 doi_normalized。pmid 与 external_id 允许 NULL。source_origin 支持 LOCAL_UPLOAD、SEED_BUILTIN、PUBMED_API、EXTERNAL_IMPORT，import_batch_id 标记批次。content_scope 支持 METADATA_ONLY、ABSTRACT_ONLY、FULL_TEXT。仅在库摘要可原位升级全文。未接入 PubMed 网络服务。
 
 

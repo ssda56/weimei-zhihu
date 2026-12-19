@@ -413,6 +413,23 @@ async def test_atomic_rollback(db, test_settings):
     assert list(await db.scalars(select(KnowledgeAuditLog.action))) == ["SOFT_DELETE"]
 
 
+async def test_mysql_retrieval_isolation(db, test_settings):
+    """Check connection options offline, without simulating InnoDB visibility."""
+    with (
+        patch.object(db, "get_bind") as bind,
+        patch.object(db, "connection", new_callable=AsyncMock) as connection,
+        patch.object(MedicalBM25Index, "sync_from_db", return_value=0),
+    ):
+        bind.return_value.dialect.name = "mysql"
+        await retrieve_evidence(db, query="清创", settings=test_settings)
+        connection.assert_awaited_once_with(execution_options={"isolation_level": "READ COMMITTED"})
+        connection.reset_mock()
+        async with db.begin():
+            await retrieve_evidence(db, query="清创", settings=test_settings)
+            connection.assert_not_awaited()
+            assert db.in_transaction()
+
+
 async def test_rerank_interleaving(db, hybrid, transport):
     key = (await put(db, hybrid, "生物膜清创", transport)).doc_id
 
