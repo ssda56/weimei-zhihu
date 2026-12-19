@@ -33,3 +33,13 @@ class IngestResult(BaseModel):
     parent_chunks: int
     child_chunks: int
     status: str
+    vector_status: str = "NOT_CONFIGURED"
+
+
+class VectorReindexResult(BaseModel):
+    """Counts for documents selected for vector repair."""
+
+    total: int = 0
+    indexed: int = 0
+    failed: int = 0
+    skipped: int = 0

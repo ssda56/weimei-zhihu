@@ -17,8 +17,15 @@ from app.schemas.rag import (
     KnowledgeDocumentResponse,
     RagSearchRequest,
     RagSearchResponse,
+    VectorReindexRequest,
+    VectorReindexResult,
 )
-from app.services.rag import DocumentMetadata, ingest_document, retrieve_evidence
+from app.services.rag import (
+    DocumentMetadata,
+    ingest_document,
+    reindex_missing_vectors,
+    retrieve_evidence,
+)
 
 router = APIRouter(prefix="/rag", tags=["rag"])
 
@@ -65,6 +72,7 @@ async def get_rag_documents(
                 doi_or_ref=d.doi_or_ref,
                 chunk_count=chunk_counts.get(d.id, 0),
                 status=d.status,
+                vector_status=d.vector_status,
                 created_at=d.created_at,
             )
         )
@@ -152,3 +160,16 @@ async def post_rag_search(
         else ("hybrid_rrf" if settings.rag_hybrid_enabled else "bm25_offline")
     )
     return RagSearchResponse(mode=mode, latency_ms=elapsed_ms, hits=hits)
+
+
+@router.post("/vectors/reindex", response_model=VectorReindexResult)
+async def post_vector_reindex(
+    _doctor: Annotated[TokenPayload, Depends(require_doctor)],
+    session: Annotated[AsyncSession, Depends(get_db_session)],
+    settings: Annotated[Settings, Depends(get_app_settings)],
+    payload: VectorReindexRequest | None = None,
+) -> VectorReindexResult:
+    options = payload or VectorReindexRequest()
+    return await reindex_missing_vectors(
+        session, settings=settings, doc_id=options.doc_id, force=options.force
+    )

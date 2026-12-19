@@ -5,7 +5,7 @@ from typing import Literal
 
 from pydantic import BaseModel, Field
 
-from app.services.rag.schemas import IngestResult, LiteratureEvidence
+from app.services.rag.schemas import IngestResult, LiteratureEvidence, VectorReindexResult
 
 
 class KnowledgeDocumentResponse(BaseModel):
@@ -22,6 +22,12 @@ class KnowledgeDocumentResponse(BaseModel):
     chunk_count: int = 0
     status: str
     created_at: datetime
+    vector_status: str = "NOT_CONFIGURED"
+
+
+class VectorReindexRequest(BaseModel):
+    doc_id: int | None = Field(default=None, ge=1)
+    force: bool = False
 
 
 class RagSearchRequest(BaseModel):
@@ -47,4 +53,6 @@ __all__ = [
     "LiteratureEvidence",
     "RagSearchRequest",
     "RagSearchResponse",
+    "VectorReindexRequest",
+    "VectorReindexResult",
 ]

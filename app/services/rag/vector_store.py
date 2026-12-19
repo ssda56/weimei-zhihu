@@ -54,6 +54,7 @@ class LocalQdrantVectorStore:
         self._settings = settings
         self._client: Any | None = None
         self._disabled = False
+        self.last_error = ""
 
     def _get_client(self) -> Any | None:
         if self._disabled or not self._settings.rag_hybrid_enabled:
@@ -91,13 +92,16 @@ class LocalQdrantVectorStore:
         transport: httpx.AsyncBaseTransport | None = None,
     ) -> bool:
         """Embed and upsert `(chunk_id, doc_id, text)` tuples into local embedded Qdrant."""
+        self.last_error = ""
         client = self._get_client()
         if client is None or not chunk_records:
+            self.last_error = "向量存储不可用或没有分块"
             return False
 
         texts = [rec[2] for rec in chunk_records]
         vectors = await embed_texts(texts, self._settings, transport=transport)
         if not vectors:
+            self.last_error = "向量生成服务不可用或返回数据无效"
             return False
 
         try:
@@ -115,7 +119,8 @@ class LocalQdrantVectorStore:
             client.upsert(collection_name=self._settings.qdrant_collection, points=points)
             return True
         except Exception as exc:
-            logger.warning("qdrant_upsert_failed", error=str(exc))
+            self.last_error = f"向量写入失败（{type(exc).__name__}）"
+            logger.warning("qdrant_upsert_failed", error=self.last_error)
             return False
 
     async def search(
