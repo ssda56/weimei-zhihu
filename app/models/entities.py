@@ -1,4 +1,4 @@
-"""ORM entities for 微酶智护 (`weimei_db` — 16 canonical clinical, IoT, AI & RAG tables)."""
+"""ORM entities for 微酶智护 (`weimei_db` — 17 canonical clinical, IoT, AI & RAG tables)."""
 
 from datetime import datetime
 from typing import Any
@@ -17,6 +17,7 @@ from sqlalchemy import (
     Text,
     UniqueConstraint,
     event,
+    text,
 )
 from sqlalchemy.dialects import mysql
 from sqlalchemy.ext.compiler import compiles
@@ -512,6 +513,35 @@ class AiMessage(Base):
     ai_session: Mapped["AiSession"] = relationship(back_populates="messages")
 
 
+class KnowledgeAuditLog(Base):
+    __tablename__ = "t_knowledge_audit_log"
+    __table_args__ = (
+        Index("idx_knowledge_audit_doc_created", "doc_id", "created_at"),
+        Index("idx_knowledge_audit_action_created", "action", "created_at"),
+    )
+    id: Mapped[int] = mapped_column(
+        AutoBigInt, nullable=False, primary_key=True, autoincrement=True
+    )
+    doc_id: Mapped[int] = mapped_column(AutoBigInt, nullable=False)
+    file_sha256: Mapped[str] = mapped_column(
+        String(64), nullable=False, server_default="", default=""
+    )
+    doc_title: Mapped[str] = mapped_column(
+        String(256), nullable=False, server_default="", default=""
+    )
+    action: Mapped[str] = mapped_column(String(32), nullable=False)
+    operator_user_id: Mapped[int | None] = mapped_column(
+        AutoBigInt, ForeignKey("t_user.id", ondelete="SET NULL"), nullable=True
+    )
+    operator_name: Mapped[str] = mapped_column(
+        String(64), nullable=False, server_default="", default=""
+    )
+    detail: Mapped[str] = mapped_column(String(512), nullable=False, server_default="", default="")
+    pending_vector_chunk_ids_json: Mapped[str | None] = mapped_column(Text, nullable=True)
+    vector_cleaned_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, nullable=False, default=now_mysql_naive)
+
+
 class KnowledgeDoc(Base):
     """Independent medical & nanozyme RAG document metadata with sha256 deduplication."""
 
@@ -519,7 +549,38 @@ class KnowledgeDoc(Base):
     __table_args__ = (
         Index("idx_knowledge_doc_status_ver", "status", "content_version", "updated_at"),
         Index("idx_doc_assertions_version", "assertions_version", "id"),
+        UniqueConstraint("pmid", name="uq_knowledge_doc_pmid"),
+        UniqueConstraint("source_origin", "external_id", name="uq_knowledge_doc_origin_ext"),
+        Index("idx_knowledge_doc_lifecycle", "is_deleted", "status", "deleted_at", "created_at"),
+        Index("idx_knowledge_doc_pmcid", "pmcid"),
+        Index("idx_knowledge_doc_doi_norm", "doi_normalized"),
+        Index("idx_knowledge_doc_import_batch", "import_batch_id"),
+        {"sqlite_autoincrement": True},
     )
+    is_deleted: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, server_default=text("0"), default=False
+    )
+    deleted_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    deleted_by_user_id: Mapped[int | None] = mapped_column(
+        AutoBigInt, ForeignKey("t_user.id", ondelete="SET NULL"), nullable=True
+    )
+    deleted_by_name: Mapped[str] = mapped_column(
+        String(64), nullable=False, server_default="", default=""
+    )
+    vector_cleanup_pending: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, server_default=text("0"), default=False
+    )
+    source_origin: Mapped[str] = mapped_column(
+        String(32), nullable=False, server_default="LOCAL_UPLOAD", default="LOCAL_UPLOAD"
+    )
+    external_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    pmid: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    pmcid: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    doi_normalized: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    content_scope: Mapped[str] = mapped_column(
+        String(24), nullable=False, server_default="FULL_TEXT", default="FULL_TEXT"
+    )
+    import_batch_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
     assertions_version: Mapped[int] = mapped_column(
         Integer, nullable=False, default=0, server_default="0"
     )
@@ -541,16 +602,16 @@ class KnowledgeDoc(Base):
     )  # INDEXING | INDEXED | FAILED
     content_version: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
     updated_at: Mapped[datetime] = mapped_column(
-        DateTime, nullable=False, default=now_mysql_naive, onupdate=now_mysql_naive
+        DateTime,
+        nullable=False,
+        default=now_mysql_naive,
     )
     vector_status: Mapped[str] = mapped_column(String(24), nullable=False, default="NOT_CONFIGURED")
     vector_error: Mapped[str] = mapped_column(String(512), nullable=False, default="")
     vector_indexed_at: Mapped[datetime | None] = mapped_column(
         DateTime, nullable=True, default=None
     )
-    created_at: Mapped[datetime] = mapped_column(
-        DateTime, nullable=False, default=now_mysql_naive
-    )
+    created_at: Mapped[datetime] = mapped_column(DateTime, nullable=False, default=now_mysql_naive)
 
     chunks: Mapped[list["KnowledgeChunk"]] = relationship(
         back_populates="doc", cascade="all, delete-orphan"
@@ -578,6 +639,7 @@ class KnowledgeChunk(Base):
     __table_args__ = (
         Index("idx_chunk_doc_role", "doc_id", "chunk_role"),
         Index("idx_knowledge_chunk_role_updated", "chunk_role", "updated_at"),
+        {"sqlite_autoincrement": True},
     )
     updated_at: Mapped[datetime] = mapped_column(
         DateTime().with_variant(mysql.DATETIME(fsp=6), "mysql"),

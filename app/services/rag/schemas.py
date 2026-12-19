@@ -1,11 +1,16 @@
 """Public contracts for the independent RAG module."""
 
+from datetime import datetime
+from typing import Annotated
+
 from pydantic import BaseModel, Field, PrivateAttr, computed_field
 
 
 class LiteratureEvidence(BaseModel):
     """Structured citation evidence returned by `retrieve_evidence()` for AI & verifier."""
 
+    source_removed: bool = False
+    source_status_label: str | None = None
     citation_id: int
     doc_id: int
     chunk_id: int
@@ -30,6 +35,11 @@ class IngestResult(BaseModel):
     title: str
     file_sha256: str
     deduplicated: bool
+    in_trash: bool = False
+    upgraded: bool = False
+    matched_by: str = ""
+    content_scope: str = "FULL_TEXT"
+    message: str = ""
     parent_chunks: int
     child_chunks: int
     status: str
@@ -77,3 +87,37 @@ class RagProgress(BaseModel):
         if self.total_chunks:
             return min(99, 100 * self.processed_chunks // self.total_chunks)
         return 0
+
+
+class BatchDeleteRequest(BaseModel):
+    doc_ids: list[Annotated[int, Field(strict=True, ge=1, le=2**63 - 1)]] = Field(
+        min_length=1, max_length=200
+    )
+
+
+class BatchDeleteFailure(BaseModel):
+    doc_id: int
+    reason: str
+
+
+class BatchDeleteResponse(BaseModel):
+    deleted_ids: list[int] = Field(default_factory=list)
+    already_deleted_ids: list[int] = Field(default_factory=list)
+    failed: list[BatchDeleteFailure] = Field(default_factory=list)
+    vector_cleanup_pending_ids: list[int] = Field(default_factory=list)
+
+
+class DocumentLifecycleResponse(BaseModel):
+    doc_id: int
+    is_deleted: bool
+    deleted_at: datetime | None = None
+    deleted_by_name: str = ""
+    deleted_by_user_id: int | None = None
+    vector_cleanup_pending: bool = False
+    message: str = ""
+
+
+class VectorCleanupResult(BaseModel):
+    total: int = 0
+    cleaned: int = 0
+    failed: int = 0

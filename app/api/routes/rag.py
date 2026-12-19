@@ -17,7 +17,7 @@ from fastapi import (
     UploadFile,
     status,
 )
-from sqlalchemy import desc, func, select
+from sqlalchemy import desc, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import get_app_settings, get_current_user, get_db_session, require_doctor
@@ -26,19 +26,29 @@ from app.core.database import DatabaseManager
 from app.core.security import TokenPayload
 from app.models import KnowledgeChunk, KnowledgeDoc
 from app.schemas.rag import (
+    BatchDeleteRequest,
+    BatchDeleteResponse,
+    DocumentLifecycleResponse,
     IngestResult,
+    KnowledgeDocumentPageResponse,
     KnowledgeDocumentResponse,
     RagProgress,
     RagSearchRequest,
     RagSearchResponse,
+    VectorCleanupResult,
     VectorReindexRequest,
     VectorReindexResult,
 )
 from app.services.rag import (
     DocumentMetadata,
+    batch_soft_delete_documents,
+    cleanup_pending_vectors,
     ingest_document,
+    permanent_delete_document,
     reindex_missing_vectors,
+    restore_document,
     retrieve_evidence,
+    soft_delete_document,
 )
 from app.services.rag.ingestion import document_progress
 from app.services.rag.jobs import RagJobs, Work
@@ -58,14 +68,53 @@ router = APIRouter(prefix="/rag", tags=["rag"])
 ALLOWED_EXTENSIONS = (".pdf", ".docx", ".md", ".txt")
 
 
-@router.get("/documents", response_model=list[KnowledgeDocumentResponse])
-async def get_rag_documents(
-    _current_user: Annotated[TokenPayload, Depends(get_current_user)],
-    session: Annotated[AsyncSession, Depends(get_db_session)],
-) -> list[KnowledgeDocumentResponse]:
-    """List indexed medical literature & experimental knowledge documents."""
+Doctor = Annotated[TokenPayload, Depends(require_doctor)]
+DB = Annotated[AsyncSession, Depends(get_db_session)]
+Config = Annotated[Settings, Depends(get_app_settings)]
+
+
+async def _documents(
+    session: AsyncSession,
+    trash: bool,
+    q: str | None,
+    source_origin: str | None,
+    content_scope: str | None,
+    import_batch_id: str | None,
+    page: int | None,
+    page_size: int,
+) -> KnowledgeDocumentPageResponse | list[KnowledgeDocumentResponse]:
+    d = KnowledgeDoc
+    stmt = select(d).where(d.is_deleted.is_(trash))
+    for col, value in (
+        (d.source_origin, source_origin),
+        (d.content_scope, content_scope),
+        (d.import_batch_id, import_batch_id),
+    ):
+        if value:
+            stmt = stmt.where(col == value)
+    if q and q.strip():
+        stmt = stmt.where(
+            or_(
+                *(
+                    c.icontains(q.strip(), autoescape=True)
+                    for c in (
+                        d.title,
+                        d.doi_or_ref,
+                        d.doi_normalized,
+                        d.pmid,
+                        d.pmcid,
+                        d.wound_tags_json,
+                    )
+                )
+            )
+        )
+    if page:
+        total = await session.scalar(stmt.with_only_columns(func.count(d.id)))
+        stmt = stmt.limit(page_size).offset((page - 1) * page_size)
     docs = list(
-        (await session.scalars(select(KnowledgeDoc).order_by(desc(KnowledgeDoc.created_at)))).all()
+        await session.scalars(
+            stmt.order_by(desc(d.deleted_at if trash else d.created_at), desc(d.id))
+        )
     )
     chunk_counts: dict[int, int] = {}
     if docs:
@@ -79,30 +128,123 @@ async def get_rag_documents(
         chunk_counts = {int(doc_id): int(cnt) for doc_id, cnt in rows}
 
     results: list[KnowledgeDocumentResponse] = []
-    for d in docs:
+    for doc in docs:
         try:
-            tags = json.loads(d.wound_tags_json)
+            tags = json.loads(doc.wound_tags_json)
             if not isinstance(tags, list):
                 tags = []
         except (ValueError, TypeError):
             tags = []
         results.append(
             KnowledgeDocumentResponse(
-                id=d.id,
-                file_sha256=d.file_sha256,
-                title=d.title,
-                source_type=d.source_type,
-                evidence_level=d.evidence_level,
+                is_deleted=doc.is_deleted,
+                deleted_at=doc.deleted_at,
+                deleted_by_name=doc.deleted_by_name,
+                vector_cleanup_pending=doc.vector_cleanup_pending,
+                source_origin=doc.source_origin,
+                external_id=doc.external_id,
+                pmid=doc.pmid,
+                pmcid=doc.pmcid,
+                doi_normalized=doc.doi_normalized,
+                content_scope=doc.content_scope,
+                import_batch_id=doc.import_batch_id,
+                id=doc.id,
+                file_sha256=doc.file_sha256,
+                title=doc.title,
+                source_type=doc.source_type,
+                evidence_level=doc.evidence_level,
                 wound_tags=[str(t) for t in tags],
-                year=d.year,
-                doi_or_ref=d.doi_or_ref,
-                chunk_count=chunk_counts.get(d.id, 0),
-                status=d.status,
-                vector_status=d.vector_status,
-                created_at=d.created_at,
+                year=doc.year,
+                doi_or_ref=doc.doi_or_ref,
+                chunk_count=chunk_counts.get(doc.id, 0),
+                status=doc.status,
+                vector_status=doc.vector_status,
+                created_at=doc.created_at,
             )
         )
-    return results
+
+    if page is None:
+        return results
+    counts = dict(
+        (await session.execute(select(d.is_deleted, func.count()).group_by(d.is_deleted))).all()
+    )
+    return KnowledgeDocumentPageResponse(
+        items=results,
+        total=total or 0,
+        page=page,
+        page_size=page_size,
+        active_count=counts.get(False, 0),
+        trash_count=counts.get(True, 0),
+    )
+
+
+@router.get("/documents")
+async def get_rag_documents(
+    session: DB,
+    user: Annotated[TokenPayload, Depends(get_current_user)],
+    q: str | None = None,
+    source_origin: str | None = None,
+    content_scope: str | None = None,
+    import_batch_id: str | None = None,
+    page: int | None = Query(default=None, ge=1),
+    page_size: int = Query(default=20, ge=1, le=100),
+) -> KnowledgeDocumentPageResponse | list[KnowledgeDocumentResponse]:
+    result = await _documents(
+        session, False, q, source_origin, content_scope, import_batch_id, page, page_size
+    )
+
+    return result
+
+
+@router.get("/documents/trash")
+async def get_rag_trash(
+    session: DB,
+    user: Doctor,
+    q: str | None = None,
+    source_origin: str | None = None,
+    content_scope: str | None = None,
+    import_batch_id: str | None = None,
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=20, ge=1, le=100),
+) -> KnowledgeDocumentPageResponse:
+    result = await _documents(
+        session, True, q, source_origin, content_scope, import_batch_id, page, page_size
+    )
+    assert isinstance(result, KnowledgeDocumentPageResponse)
+    return result
+
+
+@router.post("/documents/batch-delete")
+async def batch_delete(
+    payload: BatchDeleteRequest, session: DB, doctor: Doctor, settings: Config
+) -> BatchDeleteResponse:
+    return await batch_soft_delete_documents(session, payload.doc_ids, doctor, settings)
+
+
+@router.post("/vectors/cleanup")
+async def cleanup_vectors(session: DB, doctor: Doctor, settings: Config) -> VectorCleanupResult:
+    return await cleanup_pending_vectors(session, settings)
+
+
+@router.delete("/documents/{doc_id}")
+async def handle_soft_delete_document(
+    doc_id: int, session: DB, doctor: Doctor, settings: Config
+) -> DocumentLifecycleResponse:
+    return await soft_delete_document(session, doc_id, doctor, settings)
+
+
+@router.post("/documents/{doc_id}/restore")
+async def handle_restore_document(
+    doc_id: int, session: DB, doctor: Doctor, settings: Config
+) -> DocumentLifecycleResponse:
+    return await restore_document(session, doc_id, doctor, settings)
+
+
+@router.delete("/documents/{doc_id}/permanent")
+async def handle_permanent_delete_document(
+    doc_id: int, session: DB, doctor: Doctor, settings: Config
+) -> DocumentLifecycleResponse:
+    return await permanent_delete_document(session, doc_id, doctor, settings)
 
 
 @router.post(
@@ -165,6 +307,7 @@ async def post_rag_document(
                     filename=filename,
                     content_bytes=content_bytes,
                     metadata=metadata,
+                    operator=_doctor,
                     settings=settings,
                     progress=job,
                 )
@@ -178,6 +321,7 @@ async def post_rag_document(
             filename=filename,
             content_bytes=content_bytes,
             metadata=metadata,
+            operator=_doctor,
             settings=settings,
         )
     except ValueError as exc:

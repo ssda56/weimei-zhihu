@@ -6,9 +6,14 @@ from typing import Literal
 from pydantic import BaseModel, Field
 
 from app.services.rag.schemas import (
+    BatchDeleteFailure,
+    BatchDeleteRequest,
+    BatchDeleteResponse,
+    DocumentLifecycleResponse,
     IngestResult,
     LiteratureEvidence,
     RagProgress,
+    VectorCleanupResult,
     VectorReindexResult,
 )
 
@@ -16,6 +21,17 @@ from app.services.rag.schemas import (
 class KnowledgeDocumentResponse(BaseModel):
     """Serialized knowledge base document metadata."""
 
+    is_deleted: bool = False
+    deleted_at: datetime | None = None
+    deleted_by_name: str = ""
+    vector_cleanup_pending: bool = False
+    source_origin: str = "LOCAL_UPLOAD"
+    external_id: str | None = None
+    pmid: str | None = None
+    pmcid: str | None = None
+    doi_normalized: str | None = None
+    content_scope: str = "FULL_TEXT"
+    import_batch_id: str | None = None
     id: int
     file_sha256: str
     title: str
@@ -54,6 +70,12 @@ class RagSearchResponse(BaseModel):
 
 
 __all__ = [
+    "BatchDeleteRequest",
+    "BatchDeleteFailure",
+    "BatchDeleteResponse",
+    "DocumentLifecycleResponse",
+    "VectorCleanupResult",
+    "KnowledgeDocumentPageResponse",
     "IngestResult",
     "KnowledgeDocumentResponse",
     "LiteratureEvidence",
@@ -63,3 +85,12 @@ __all__ = [
     "VectorReindexRequest",
     "VectorReindexResult",
 ]
+
+
+class KnowledgeDocumentPageResponse(BaseModel):
+    items: list[KnowledgeDocumentResponse]
+    total: int
+    page: int
+    page_size: int
+    active_count: int
+    trash_count: int

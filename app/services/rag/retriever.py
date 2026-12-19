@@ -1,8 +1,9 @@
 """Hybrid medical retriever: Dense Qdrant + jieba BM25 -> RRF -> Rerank -> Parent."""
 
 import httpx
-from sqlalchemy import select
+from sqlalchemy import and_, select
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import aliased
 
 from app.core.config import Settings, get_settings
 from app.core.logging import get_logger
@@ -93,7 +94,7 @@ async def _validated_dense_items(
             cached[cid] = item
 
     c, d = KnowledgeChunk, KnowledgeDoc
-    eligible = (c.chunk_role == "CHILD", d.status == "INDEXED")
+    eligible = (c.chunk_role == "CHILD", d.status == "INDEXED", d.is_deleted.is_(False))
     if ids - missing:
         rows = await session.execute(
             select(c.id, c.doc_id)
@@ -178,35 +179,30 @@ async def retrieve_evidence(
     bm25_hits = await run_blocking(bm25.search, query, wound_type=wound_type, top_k=candidate_k)
 
     retrieval_mode = "bm25_offline"
-    ranked_candidates = bm25_hits
 
     use_hybrid = active_settings.rag_hybrid_enabled and (
         mode_override is None or mode_override.upper() != "BM25_ONLY"
     )
+    dense_hits: list[tuple[int, float]] = []
     if use_hybrid:
         try:
             vector_store = get_vector_store(active_settings)
             dense_hits = await vector_store.search(query, top_k=candidate_k, transport=transport)
         except Exception as exc:
             logger.warning("dense_search_unavailable", error_type=type(exc).__name__)
-            dense_hits = []
+    # Validate both channels together after the potentially slow embedding request.
+    ids = {cid for cid, _ in dense_hits} | {item.chunk_id for item, _ in bm25_hits}
+    if not ids:
+        return []
+    valid = await _validated_dense_items(session, bm25, bm25_hits, ids)
+    ranked_candidates = [(item, score) for item, score in bm25_hits if item.chunk_id in valid]
+    if use_hybrid:
+        dense_hits = [(cid, score) for cid, score in dense_hits if cid in valid and score > 0]
         if dense_hits:
-            ids = {cid for cid, _ in dense_hits}
-            valid = await _validated_dense_items(session, bm25, bm25_hits, ids)
-            ranked_candidates = [
-                (item, score)
-                for item, score in bm25_hits
-                if item.chunk_id not in ids or item.chunk_id in valid
-            ]
-            dense_hits = [(cid, score) for cid, score in dense_hits if cid in valid and score > 0]
-            if dense_hits:
-                ranked_candidates = _rrf_fuse(
-                    ranked_candidates,
-                    dense_hits,
-                    dense_items=valid,
-                    rrf_k=active_settings.rrf_k,
-                )
-                retrieval_mode = "hybrid_rrf"
+            ranked_candidates = _rrf_fuse(
+                ranked_candidates, dense_hits, dense_items=valid, rrf_k=active_settings.rrf_k
+            )
+            retrieval_mode = "hybrid_rrf"
 
         if ranked_candidates:
             reranked = await _optional_rerank(
@@ -226,21 +222,32 @@ async def retrieve_evidence(
 
     selected = ranked_candidates[:top_k]
 
-    # Expand to PARENT chunks for complete clinical context
-    parent_ids = {item.parent_chunk_id for item, _ in selected if item.parent_chunk_id is not None}
-    parent_map: dict[int, str] = {}
-    if parent_ids:
-        parents = list(
-            (
-                await session.execute(
-                    select(KnowledgeChunk.id, KnowledgeChunk.content).where(
-                        KnowledgeChunk.id.in_(parent_ids)
-                    )
-                )
-            ).all()
+    # Recheck live children after rerank. A parent from another document
+    # must never supply context, even if a stale parent id was cached.
+    c, d, parent = KnowledgeChunk, KnowledgeDoc, aliased(KnowledgeChunk)
+    rows = await session.execute(
+        select(c.id, c.doc_id, parent.content)
+        .select_from(c)
+        .join(d, c.doc_id == d.id)
+        .outerjoin(
+            parent,
+            and_(
+                parent.id == c.parent_chunk_id,
+                parent.doc_id == c.doc_id,
+                parent.chunk_role == "PARENT",
+            ),
         )
-        parent_map = {p.id: p.content for p in parents}
-
+        .where(
+            c.id.in_([item.chunk_id for item, _ in selected]),
+            c.chunk_role == "CHILD",
+            d.status == "INDEXED",
+            d.is_deleted.is_(False),
+        )
+    )
+    contexts = {(cid, doc_id): body for cid, doc_id, body in rows}
+    selected = [
+        (item, score) for item, score in selected if (item.chunk_id, item.doc_id) in contexts
+    ]
     evidences: list[LiteratureEvidence] = []
     for citation_id, (item, raw_score) in enumerate(selected, start=1):
         norm_score = _normalize_relevance_score(
@@ -261,7 +268,7 @@ async def retrieve_evidence(
                 page_ref=item.page_ref,
                 doi_or_ref=item.doi_or_ref,
                 excerpt=item.content,
-                parent_context=parent_map.get(item.parent_chunk_id or -1, item.content),
+                parent_context=contexts[item.chunk_id, item.doc_id] or item.content,
                 supported_assertions=item.supported_assertions,
                 relevance_score=norm_score,
                 retrieval_mode=retrieval_mode,

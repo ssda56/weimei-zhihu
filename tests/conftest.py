@@ -12,7 +12,7 @@ from app.models import Base
 
 @pytest.fixture
 async def sqlite_engine() -> AsyncIterator[AsyncEngine]:
-    """Create all 16 ORM tables in an isolated in-memory SQLite database."""
+    """Create all 17 ORM tables in an isolated in-memory SQLite database."""
     engine = create_async_engine("sqlite+aiosqlite:///:memory:")
     enable_sqlite_foreign_keys(engine)
     async with engine.begin() as conn:

@@ -15,7 +15,7 @@ from typing import Any
 from uuid import uuid4
 
 import jieba
-from sqlalchemy import String, cast, event, func, select, true, update
+from sqlalchemy import String, cast, event, func, inspect, select, true, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import Session
 
@@ -194,7 +194,18 @@ def _touch_documents(session: Session, flush_context: Any, instances: Any) -> No
         elif (
             isinstance(obj, KnowledgeDoc)
             and obj in dirty
-            and session.is_modified(obj, include_collections=False)
+            and any(
+                a.history.has_changes()
+                for a in inspect(obj).attrs
+                if a.key
+                not in {
+                    "chunks",
+                    "vector_status",
+                    "vector_error",
+                    "vector_indexed_at",
+                    "vector_cleanup_pending",
+                }
+            )
         ):
             affected.add(obj.id)
     if affected:
@@ -260,7 +271,7 @@ async def _probe(session: AsyncSession) -> tuple[Any, ...]:
             func.coalesce(func.sum(d.content_version), 0).label("versions"),
             func.coalesce(cast(func.max(d.updated_at), String), "").label("stamp"),
         )
-        .where(d.status == "INDEXED")
+        .where(d.status == "INDEXED", d.is_deleted.is_(False))
         .subquery()
     )
     stmt = select(docs, children).select_from(docs.join(children, true()))
@@ -592,7 +603,9 @@ class MedicalBM25Index:
     ) -> None:
         d, c = KnowledgeDoc, KnowledgeChunk
         rows = await session.execute(
-            select(d.id, d.content_version, d.updated_at).where(d.status == "INDEXED")
+            select(d.id, d.content_version, d.updated_at).where(
+                d.status == "INDEXED", d.is_deleted.is_(False)
+            )
         )
         current = {key: (version, str(stamp)) for key, version, stamp in rows}
         dirty = {key for key, value in current.items() if force or local.get(key) != value}
@@ -629,7 +642,7 @@ class MedicalBM25Index:
             docs = list(
                 await session.scalars(
                     select(d)
-                    .where(d.id.in_(batch), d.status == "INDEXED")
+                    .where(d.id.in_(batch), d.status == "INDEXED", d.is_deleted.is_(False))
                     .execution_options(populate_existing=True)
                 )
             )
