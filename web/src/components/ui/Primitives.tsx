@@ -168,6 +168,7 @@ export function Dialog({
   title,
   description,
   children,
+  closeDisabled = false,
   maxWidth = "max-w-lg",
 }: {
   open: boolean;
@@ -175,16 +176,17 @@ export function Dialog({
   title: string;
   description?: string;
   children: ReactNode;
+  closeDisabled?: boolean;
   maxWidth?: string;
 }) {
   useEffect(() => {
-    if (!open) return;
+    if (!open || closeDisabled) return;
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") onClose();
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [open, onClose]);
+  }, [open, onClose, closeDisabled]);
 
   return (
     <AnimatePresence>
@@ -199,7 +201,7 @@ export function Dialog({
             initial={{ opacity: 0 }}
             animate={{ opacity: 1 }}
             exit={{ opacity: 0 }}
-            onClick={onClose}
+            onClick={closeDisabled ? undefined : onClose}
             className="fixed inset-0 bg-ink-primary/35 backdrop-blur-[2px]"
           />
           <motion.div
@@ -222,6 +224,7 @@ export function Dialog({
               <button
                 type="button"
                 onClick={onClose}
+                disabled={closeDisabled}
                 aria-label="关闭"
                 className="p-1 rounded-lg text-ink-secondary hover:text-ink-primary hover:bg-subtle"
               >

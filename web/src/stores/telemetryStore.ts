@@ -24,7 +24,6 @@ import {
   INITIAL_ALERTS,
   INITIAL_CARE_EVENTS,
   INITIAL_DEVICES,
-  INITIAL_KNOWLEDGE_DOCS,
   INITIAL_MEASUREMENTS,
   INITIAL_PATCHES,
   INITIAL_PATIENTS,
@@ -40,7 +39,6 @@ import type {
   DeviceRecord,
   HexFrameLogEntry,
   KineticsAssessment,
-  KnowledgeDocument,
   MetricQualityMap,
   MonitoringSession,
   PatchRecord,
@@ -151,7 +149,6 @@ interface TelemetryState {
   careEventsByWound: Record<number, CareEvent[]>;
   aiReportsByWound: Record<number, AiReport[]>;
   alerts: AlertRecord[];
-  knowledgeDocs: KnowledgeDocument[];
   hexLogs: HexFrameLogEntry[];
   /** Monotonic tick counter incremented on live pushes */
   liveTick: number;
@@ -190,7 +187,6 @@ interface TelemetryState {
   replacePatchSession: (woundId: number, patchId: number, detail?: string) => Promise<void>;
   refreshPatchEvents: (woundId: number, sessionId: number) => Promise<void>;
   addAiReport: (woundId: number, report: AiReport) => void;
-  addKnowledgeDoc: (doc: KnowledgeDocument) => void;
 }
 
 function initialClinicalData() {
@@ -214,7 +210,6 @@ function initialClinicalData() {
     careEventsByWound: USE_MOCK_DATA ? INITIAL_CARE_EVENTS : {},
     aiReportsByWound: seed ? generateInitialAiReports(seed.readingsByWound, seed.kineticsByWound) : {},
     alerts: USE_MOCK_DATA ? INITIAL_ALERTS : [],
-    knowledgeDocs: USE_MOCK_DATA ? INITIAL_KNOWLEDGE_DOCS : [],
     hexLogs: seed?.hexLogs ?? [],
     liveTick: 0,
   };
@@ -922,12 +917,6 @@ export const useTelemetryStore = create<TelemetryState>((set, get) => ({
         ...state.aiReportsByWound,
         [woundId]: [report, ...(state.aiReportsByWound[woundId] ?? [])],
       },
-    }));
-  },
-
-  addKnowledgeDoc: (doc) => {
-    set((state) => ({
-      knowledgeDocs: [doc, ...state.knowledgeDocs],
     }));
   },
 }));
