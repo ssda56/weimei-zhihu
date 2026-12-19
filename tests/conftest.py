@@ -6,7 +6,7 @@ import pytest
 from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 
 from app.core.config import Settings
-from app.core.database import DatabaseManager
+from app.core.database import DatabaseManager, enable_sqlite_foreign_keys
 from app.models import Base
 
 
@@ -14,6 +14,7 @@ from app.models import Base
 async def sqlite_engine() -> AsyncIterator[AsyncEngine]:
     """Create all 16 ORM tables in an isolated in-memory SQLite database."""
     engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+    enable_sqlite_foreign_keys(engine)
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
     try:

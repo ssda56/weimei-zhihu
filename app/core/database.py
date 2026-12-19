@@ -1,7 +1,9 @@
 """Async SQLAlchemy 2.0 database engine and session management."""
 
 from collections.abc import AsyncIterator
+from typing import Any
 
+from sqlalchemy import event
 from sqlalchemy.ext.asyncio import (
     AsyncEngine,
     AsyncSession,
@@ -10,6 +12,18 @@ from sqlalchemy.ext.asyncio import (
 )
 
 from app.core.config import Settings, get_settings
+
+
+def enable_sqlite_foreign_keys(engine: AsyncEngine) -> None:
+    """Enable SQLite FK enforcement on every new physical connection."""
+
+    @event.listens_for(engine.sync_engine, "connect")
+    def _enable(dbapi_connection: Any, _connection_record: Any) -> None:
+        cursor = dbapi_connection.cursor()
+        try:
+            cursor.execute("PRAGMA foreign_keys=ON")
+        finally:
+            cursor.close()
 
 
 class DatabaseManager:
@@ -23,7 +37,9 @@ class DatabaseManager:
     def _build_engine(self) -> AsyncEngine:
         url = self._settings.build_database_url()
         if self._settings.db_backend == "sqlite":
-            return create_async_engine(url, echo=False)
+            engine = create_async_engine(url, echo=False)
+            enable_sqlite_foreign_keys(engine)
+            return engine
         return create_async_engine(
             url,
             pool_size=4,

@@ -18,6 +18,7 @@ from app.models import (
     Patch,
     Patient,
     SensorReading,
+    User,
     Wound,
     WoundMeasurement,
 )
@@ -101,6 +102,16 @@ async def _create_clean_clinical_wound(
     """Create an isolated wound + device + unused patch + ACTIVE session with zero seed data."""
     now = now_mysql_naive().replace(microsecond=0)
     async with db_manager.sessionmaker() as session:
+        if await session.get(User, _DOCTOR.user_id) is None:
+            session.add(
+                User(
+                    id=_DOCTOR.user_id,
+                    username=_DOCTOR.username,
+                    full_name=_DOCTOR.full_name,
+                    role=_DOCTOR.role.value,
+                    password_hash="!",
+                )
+            )
         patient = Patient(
             patient_code=f"PAT-P006-{code_suffix}",
             name=f"测试患者-{code_suffix}",

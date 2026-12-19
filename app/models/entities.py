@@ -217,7 +217,7 @@ class MonitoringSession(Base):
         UniqueConstraint("wound_id", "active_flag", name="uq_active_session_wound"),
         UniqueConstraint("device_id", "active_flag", name="uq_active_session_device"),
         CheckConstraint(
-            "(status = 'ACTIVE' AND active_flag = 1) "
+            "(status = 'ACTIVE' AND active_flag IS NOT NULL AND active_flag = 1) "
             "OR (status <> 'ACTIVE' AND active_flag IS NULL)",
             name="ck_session_active_flag",
         ),
