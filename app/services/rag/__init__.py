@@ -14,8 +14,8 @@ from app.services.rag.lifecycle import (
     restore_document,
     soft_delete_document,
 )
-from app.services.rag.retriever import retrieve_evidence
-from app.services.rag.schemas import IngestResult, LiteratureEvidence
+from app.services.rag.retriever import retrieve_evidence, retrieve_evidence_detailed
+from app.services.rag.schemas import IngestResult, LiteratureEvidence, RetrievalResult
 
 __all__ = [
     "normalize_doi",
@@ -31,4 +31,6 @@ __all__ = [
     "reindex_missing_vectors",
     "reindex_document_vectors",
     "retrieve_evidence",
+    "retrieve_evidence_detailed",
+    "RetrievalResult",
 ]

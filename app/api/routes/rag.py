@@ -54,7 +54,7 @@ from app.services.rag import (
     permanent_delete_document,
     reindex_missing_vectors,
     restore_document,
-    retrieve_evidence,
+    retrieve_evidence_detailed,
     soft_delete_document,
 )
 from app.services.rag.ingestion import document_progress
@@ -356,7 +356,7 @@ async def post_rag_search(
 ) -> RagSearchResponse:
     """Run standalone hybrid/offline RAG retrieval for clinician inspection (DOCTOR)."""
     started = time.perf_counter()
-    hits = await retrieve_evidence(
+    result = await retrieve_evidence_detailed(
         session,
         query=payload.query,
         wound_type=payload.wound_type,
@@ -365,12 +365,7 @@ async def post_rag_search(
         mode_override=payload.mode,
     )
     elapsed_ms = max(1, int((time.perf_counter() - started) * 1000))
-    mode = (
-        hits[0].retrieval_mode
-        if hits
-        else ("hybrid_rrf" if settings.rag_hybrid_enabled else "bm25_offline")
-    )
-    return RagSearchResponse(mode=mode, latency_ms=elapsed_ms, hits=hits)
+    return RagSearchResponse(latency_ms=elapsed_ms, **result.model_dump())
 
 
 @router.post(

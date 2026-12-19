@@ -14,8 +14,8 @@ from app.services.rag.bm25_index import (
     get_bm25_index,
     indexed_child,
 )
-from app.services.rag.pubmed_query import links
-from app.services.rag.schemas import LiteratureEvidence
+from app.services.rag.pubmed_query import links, private_query, translate_retrieval_query
+from app.services.rag.schemas import LiteratureEvidence, RetrievalResult
 from app.services.rag.vector_store import get_vector_store
 from app.services.rag.workers import run_blocking
 
@@ -169,8 +169,39 @@ async def retrieve_evidence(
     mode_override: str | None = None,
     transport: httpx.AsyncBaseTransport | None = None,
 ) -> list[LiteratureEvidence]:
-    """Retrieve ranked `LiteratureEvidence[]` via Hybrid (Qdrant+BM25+RRF+Rerank) or BM25-Only."""
+    result = await retrieve_evidence_detailed(
+        session,
+        query=query,
+        wound_type=wound_type,
+        top_k=top_k,
+        settings=settings,
+        mode_override=mode_override,
+        transport=transport,
+    )
+    return result.hits
+
+
+async def retrieve_evidence_detailed(
+    session: AsyncSession,
+    *,
+    query: str,
+    wound_type: str | None = None,
+    top_k: int = 5,
+    settings: Settings | None = None,
+    mode_override: str | None = None,
+    transport: httpx.AsyncBaseTransport | None = None,
+) -> RetrievalResult:
     active_settings = settings or get_settings()
+    plan = await translate_retrieval_query(query, active_settings, transport=transport)
+    result = RetrievalResult(
+        original_query=query,
+        translated_query=plan.english_query,
+        translation_source=plan.translation_source,
+        cross_lingual=plan.cross_lingual,
+    )
+    queries = [query]
+    if plan.english_query and plan.english_query != query:
+        queries.append(plan.english_query)
     bm25 = get_bm25_index(active_settings)
     # A repeatable-read snapshot from the FTS probe would hide a deletion
     # committed during rerank. Only configure fresh API/AI read transactions.
@@ -178,27 +209,38 @@ async def retrieve_evidence(
         await session.connection(execution_options={"isolation_level": "READ COMMITTED"})
     total_chunks = await bm25.sync_from_db(session)
     if total_chunks == 0 or not query.strip():
-        return []
+        return result
 
     candidate_k = min(max(top_k * 3, 12), 40)
-    bm25_hits = await run_blocking(bm25.search, query, wound_type=wound_type, top_k=candidate_k)
+    result.recall_sources.append("BM25")
+    best: dict[int, tuple[IndexedChildChunk, float]] = {}
+    for text in queries:
+        for item, score in await run_blocking(
+            bm25.search, text, wound_type=wound_type, top_k=candidate_k
+        ):
+            if item.chunk_id not in best or score > best[item.chunk_id][1]:
+                best[item.chunk_id] = (item, score)
+    bm25_hits = sorted(best.values(), key=lambda pair: pair[1], reverse=True)[:candidate_k]
 
-    retrieval_mode = "bm25_offline"
-
-    use_hybrid = active_settings.rag_hybrid_enabled and (
-        mode_override is None or mode_override.upper() != "BM25_ONLY"
+    use_hybrid = (
+        not private_query(query)
+        and active_settings.rag_hybrid_enabled
+        and (mode_override is None or mode_override.upper() != "BM25_ONLY")
     )
     dense_hits: list[tuple[int, float]] = []
     if use_hybrid:
         try:
             vector_store = get_vector_store(active_settings)
-            dense_hits = await vector_store.search(query, top_k=candidate_k, transport=transport)
+            result.recall_sources.append("Dense")
+            dense_hits = await vector_store.search_many(
+                queries, top_k=candidate_k, transport=transport
+            )
         except Exception as exc:
             logger.warning("dense_search_unavailable", error_type=type(exc).__name__)
     # Validate both channels together after the potentially slow embedding request.
     ids = {cid for cid, _ in dense_hits} | {item.chunk_id for item, _ in bm25_hits}
     if not ids:
-        return []
+        return result
     valid = await _validated_dense_items(session, bm25, bm25_hits, ids)
     ranked_candidates = [(item, score) for item, score in bm25_hits if item.chunk_id in valid]
     if use_hybrid:
@@ -207,23 +249,23 @@ async def retrieve_evidence(
             ranked_candidates = _rrf_fuse(
                 ranked_candidates, dense_hits, dense_items=valid, rrf_k=active_settings.rrf_k
             )
-            retrieval_mode = "hybrid_rrf"
+            result.mode = "hybrid_rrf"
 
         if ranked_candidates:
+            if active_settings.rerank_api_key and active_settings.rerank_base_url:
+                result.recall_sources.append("Rerank")
             reranked = await _optional_rerank(
-                query,
+                f"{query} ({queries[1]})" if len(queries) > 1 else query,
                 ranked_candidates[: min(max(top_k * 2, 8), 16)],
                 active_settings,
                 transport=transport,
             )
             if reranked is not None:
                 ranked_candidates = reranked
-                retrieval_mode = (
-                    "hybrid_rrf_rerank" if retrieval_mode == "hybrid_rrf" else "bm25_rerank"
-                )
+                result.mode = "hybrid_rrf_rerank" if result.mode == "hybrid_rrf" else "bm25_rerank"
 
     if not ranked_candidates:
-        return []
+        return result
 
     selected = ranked_candidates[:top_k]
 
@@ -257,7 +299,7 @@ async def retrieve_evidence(
     for citation_id, (item, raw_score) in enumerate(selected, start=1):
         norm_score = _normalize_relevance_score(
             raw_score,
-            retrieval_mode=retrieval_mode,
+            retrieval_mode=result.mode,
             rrf_k=active_settings.rrf_k,
         )
         evidences.append(
@@ -285,8 +327,9 @@ async def retrieve_evidence(
                 parent_context=contexts[item.chunk_id, item.doc_id] or item.content,
                 supported_assertions=item.supported_assertions,
                 relevance_score=norm_score,
-                retrieval_mode=retrieval_mode,
+                retrieval_mode=result.mode,
             )
         )
 
-    return evidences
+    result.hits = evidences
+    return result

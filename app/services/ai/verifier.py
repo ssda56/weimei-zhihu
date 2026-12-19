@@ -1094,6 +1094,40 @@ def _check_layer2_citations(
     )
 
 
+# ASCII boundaries keep short markers (pH, ROS) separate from English words
+# while allowing them to adjoin Chinese text.
+_TOPICS = tuple(
+    re.compile(pattern, re.I | re.ASCII)
+    for pattern in (
+        r"\bph\b",
+        r"\b(?:ros|reactive oxygen species)\b",
+        r"\blacs\b",
+        r"\bzfms?\b",
+        r"\b(?:pod|peroxidase)\b",
+        r"\b(?:sod|superoxide dismutase)\b",
+        r"\bmrsa\b",
+        r"感染|\b(?:infections?|infected|sepsis)\b",
+        r"愈合|\b(?:healing|wound repair)\b",
+        r"糖尿病|\b(?:diabetes|diabetic)\b",
+        r"压疮|压力性损伤|\b(?:pressure ulcers?|pressure injur(?:y|ies)|decubitus)\b",
+        r"切口|\b(?:surgical site|surgical wounds?|incisions?|postoperative)\b",
+        r"渗出|\bexudates?\b",
+        r"清创|\bdebridement\b",
+        r"换药|\b(?:dressings?|bandages?)\b",
+        r"温度|发烧|发热|\b(?:temperature|fever|febrile|thermal)\b",
+        r"血糖|\b(?:glucose|glycemic|hyperglycemia)\b",
+        r"纳米酶|\bnanozymes?\b",
+        r"稳定|\b(?:stable|stability)\b",
+        r"生物膜|\bbiofilms?\b",
+    )
+)
+
+
+def topics_align(statement: str, evidence: str) -> bool:
+    topics = [pattern for pattern in _TOPICS if pattern.search(statement)]
+    return not topics or any(pattern.search(evidence) for pattern in topics)
+
+
 def _check_layer3_entailment(
     verified_claims: list[DraftClaim],
     gt: ClinicalGroundTruth,
@@ -1137,33 +1171,7 @@ def _check_layer3_entailment(
                 if claim_neg in stmt and ev_pos in ev_text:
                     contradictions.append(f"引用 [{cid}]：{desc}")
 
-            stmt_terms = {
-                t
-                for t in (
-                    "ph",
-                    "ros",
-                    "lacs",
-                    "zfms",
-                    "pod",
-                    "sod",
-                    "mrsa",
-                    "感染",
-                    "愈合",
-                    "糖尿病",
-                    "压疮",
-                    "切口",
-                    "渗出",
-                    "清创",
-                    "换药",
-                    "温度",
-                    "血糖",
-                    "纳米酶",
-                    "稳定",
-                    "生物膜",
-                )
-                if t in stmt.lower()
-            }
-            if stmt_terms and not any(t in ev_text.lower() for t in stmt_terms):
+            if not topics_align(stmt, ev_text):
                 contradictions.append(f"引用 [{cid}]《{ev.title}》与论断主题缺乏直接语义支撑")
 
     if contradictions:

@@ -39,6 +39,19 @@ class LiteratureEvidence(BaseModel):
     retrieval_mode: str = "bm25_offline"
 
 
+TranslationSource = Literal["none", "dictionary", "ai", "cache", "fallback"]
+
+
+class RetrievalResult(BaseModel):
+    mode: str = "bm25_offline"
+    hits: list[LiteratureEvidence] = Field(default_factory=list)
+    original_query: str = ""
+    translated_query: str | None = None
+    translation_source: TranslationSource = "none"
+    cross_lingual: bool = False
+    recall_sources: list[str] = Field(default_factory=list)
+
+
 class IngestResult(BaseModel):
     """Document ingestion outcome."""
 
