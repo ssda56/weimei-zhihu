@@ -45,7 +45,8 @@ import type {
   MonitoringSession,
   PatchRecord,
   PatientRecord,
-  RagSearchHit,
+  RagSearchResult,
+  RagTranslationSource,
   SensorReading,
   SimulatorScenario,
   VerificationResult,
@@ -381,24 +382,42 @@ export async function generateAiReportApi(woundId: number): Promise<AiReport> {
   return mapAiReport(raw);
 }
 
+// Uploads and PubMed imports can change retrieval without a deletion/restoration callback.
+const ragIndexEvents = new EventTarget();
+
+export function subscribeToRagImports(reset: () => void) {
+  ragIndexEvents.addEventListener("import", reset);
+  return () => ragIndexEvents.removeEventListener("import", reset);
+}
+
 export async function searchRagApi(
   query: string,
   mode: "HYBRID" | "BM25_ONLY",
-): Promise<{ mode: "HYBRID" | "BM25_ONLY"; latencyMs: number; hits: RagSearchHit[] }> {
+): Promise<RagSearchResult> {
   if (!USE_MOCK_DATA) {
     const raw = await apiFetch<{
-      mode: string;
-      latency_ms: number;
-      hits: Record<string, unknown>[];
+      mode?: string;
+      latency_ms?: number;
+      original_query?: string;
+      translated_query?: string | null;
+      translation_source?: RagTranslationSource;
+      cross_lingual?: boolean;
+      recall_sources?: string[];
+      hits?: Record<string, unknown>[];
     }>("/rag/search", {
       method: "POST",
       token: currentToken(),
-      body: JSON.stringify({ query, mode, top_k: 5 }),
+      body: JSON.stringify({ query, mode, top_k: 8 }),
     });
     return {
-      mode: raw.mode.toUpperCase().includes("HYBRID") ? "HYBRID" : "BM25_ONLY",
-      latencyMs: Number(raw.latency_ms ?? 0),
-      hits: (raw.hits ?? []).map(mapEvidenceToRagHit),
+      mode: raw.mode ?? "",
+      latencyMs: Number.isFinite(raw.latency_ms) ? Number(raw.latency_ms) : 0,
+      originalQuery: raw.original_query ?? query,
+      translatedQuery: raw.translated_query ?? null,
+      translationSource: raw.translation_source ?? "none",
+      crossLingual: raw.cross_lingual === true,
+      recallSources: Array.isArray(raw.recall_sources) ? raw.recall_sources : [],
+      hits: Array.isArray(raw.hits) ? raw.hits.map(mapEvidenceToRagHit) : [],
     };
   }
   await new Promise((r) => setTimeout(r, 260));
@@ -411,7 +430,16 @@ export async function searchRagApi(
           h.parentContext.toLowerCase().includes(q),
       )
     : MOCK_RAG_SEARCH_HITS;
-  return { mode, latencyMs: 34, hits: filtered.length > 0 ? filtered : MOCK_RAG_SEARCH_HITS };
+  return {
+    mode,
+    latencyMs: 34,
+    originalQuery: query,
+    translatedQuery: null,
+    translationSource: "none",
+    crossLingual: false,
+    recallSources: [],
+    hits: filtered.length > 0 ? filtered : MOCK_RAG_SEARCH_HITS,
+  };
 }
 
 export async function uploadKnowledgeDocApi(
@@ -444,6 +472,9 @@ export async function uploadKnowledgeDocApi(
   });
   if (!Number.isInteger(raw.doc_id) || typeof raw.title !== "string") {
     throw new Error("无法确认上传结果，请刷新文献列表核对。");
+  }
+  if (!raw.in_trash && (!raw.deduplicated || raw.upgraded)) {
+    ragIndexEvents.dispatchEvent(new Event("import"));
   }
   return {
     docId: Number(raw.doc_id),
@@ -830,6 +861,9 @@ async function pubMedJob(path: string, body?: unknown): Promise<PubMedImportJob>
         r.items.some((i) => i.status === "QUEUED" || i.status === "FETCHING")))
   ) {
     throw new Error("批次结果不完整，请刷新知识库核对。");
+  }
+  if (done && r.items.some((i) => i.status === "IMPORTED" || i.status === "UPGRADED")) {
+    ragIndexEvents.dispatchEvent(new Event("import"));
   }
   return {
     jobId: r.job_id,

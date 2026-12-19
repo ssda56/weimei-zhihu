@@ -461,6 +461,19 @@ export interface KnowledgeDocument extends AcademicMetadata {
   createdAt: string;
 }
 
+export type RagTranslationSource = "none" | "dictionary" | "ai" | "cache" | "fallback";
+
+export interface RagSearchResult {
+  mode: string;
+  latencyMs: number;
+  originalQuery: string;
+  translatedQuery: string | null;
+  translationSource: RagTranslationSource;
+  crossLingual: boolean;
+  recallSources: string[];
+  hits: RagSearchHit[];
+}
+
 export interface RagSearchHit extends AcademicMetadata {
   chunkId: number;
   docId: number;
