@@ -9,9 +9,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import Settings
 from app.core.database import DatabaseManager
-from app.core.security import TokenPayload, UserRole, create_access_token
+from app.core.security import TokenPayload, UserRole, create_access_token, hash_password
 from app.main import create_app
-from app.models import Device, MonitoringSession, Patch, Patient, SensorReading, Wound
+from app.models import Device, MonitoringSession, Patch, Patient, SensorReading, User, Wound
 from app.models.base import MYSQL_TZ
 from app.schemas.clinical import MonitoringSessionCreateRequest
 from app.services import clinical_service
@@ -21,13 +21,26 @@ from app.services.clinical_service import (
     create_monitoring_session,
 )
 
-_DOCTOR = TokenPayload(
-    user_id=1,
-    username="dr.lin",
-    full_name="林舒言 副主任医师",
-    role=UserRole.DOCTOR,
-    linked_patient_id=None,
-)
+
+async def _create_doctor_token(session: AsyncSession, *, suffix: str) -> TokenPayload:
+    """Persist a DOCTOR user in `t_user` and return a TokenPayload backed by its real ID."""
+    user = User(
+        username=f"dr.cov.{suffix.lower()}",
+        password_hash=hash_password("WeimeiDoctor#2026"),
+        full_name="林舒言 副主任医师",
+        role=UserRole.DOCTOR.value,
+        linked_patient_id=None,
+        is_active=True,
+    )
+    session.add(user)
+    await session.flush()
+    return TokenPayload(
+        user_id=user.id,
+        username=user.username,
+        full_name=user.full_name,
+        role=UserRole.DOCTOR,
+        linked_patient_id=user.linked_patient_id,
+    )
 
 
 async def _create_wound_fixture(
@@ -168,6 +181,7 @@ async def test_today_coverage_high_frequency_3s_sampling(
     monkeypatch.setattr(clinical_service, "now_mysql_naive", lambda: fixed_now)
 
     async with db_manager.sessionmaker() as session:
+        doctor = await _create_doctor_token(session, suffix="hf")
         wound, _device, ms = await _create_wound_fixture(
             session,
             suffix="HF",
@@ -194,7 +208,7 @@ async def test_today_coverage_high_frequency_3s_sampling(
 
     # Verify HTTP API contract exposes the exact same value
     app = create_app(settings=test_settings, db=db_manager)
-    token = create_access_token(_DOCTOR, test_settings)
+    token = create_access_token(doctor, test_settings)
     headers = {"Authorization": f"Bearer {token}"}
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
         resp = await client.get("/api/v1/patients", headers=headers)
@@ -213,6 +227,7 @@ async def test_today_coverage_cross_session_patch_swap_and_no_active_session(
     monkeypatch.setattr(clinical_service, "now_mysql_naive", lambda: fixed_now)
 
     async with db_manager.sessionmaker() as session:
+        doctor = await _create_doctor_token(session, suffix="swap")
         wound, device, old_ms = await _create_wound_fixture(
             session,
             suffix="SWAP",
@@ -269,7 +284,7 @@ async def test_today_coverage_cross_session_patch_swap_and_no_active_session(
         # Swap patch atomically -> old_ms becomes CLOSED, new_ms becomes ACTIVE
         new_sess_resp = await create_monitoring_session(
             session,
-            _DOCTOR,
+            doctor,
             MonitoringSessionCreateRequest(
                 wound_id=wound.id,
                 device_id=device.id,
@@ -537,6 +552,7 @@ async def test_today_coverage_zero_and_full_24_buckets_end_to_end(
     monkeypatch.setattr(clinical_service, "now_mysql_naive", lambda: fixed_now)
 
     async with db_manager.sessionmaker() as session:
+        doctor = await _create_doctor_token(session, suffix="full")
         wound, device, old_ms = await _create_wound_fixture(
             session,
             suffix="FULL",
@@ -567,7 +583,7 @@ async def test_today_coverage_zero_and_full_24_buckets_end_to_end(
 
         new_sess_resp = await create_monitoring_session(
             session,
-            _DOCTOR,
+            doctor,
             MonitoringSessionCreateRequest(
                 wound_id=wound.id,
                 device_id=device.id,
@@ -590,7 +606,7 @@ async def test_today_coverage_zero_and_full_24_buckets_end_to_end(
         assert (await _build_wound_summary(session, wound)).today_valid_coverage_pct == 100.0
 
     app = create_app(settings=test_settings, db=db_manager)
-    token = create_access_token(_DOCTOR, test_settings)
+    token = create_access_token(doctor, test_settings)
     headers = {"Authorization": f"Bearer {token}"}
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
         resp = await client.get("/api/v1/patients", headers=headers)
