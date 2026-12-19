@@ -1,5 +1,7 @@
 """Hybrid medical retriever: Dense Qdrant + jieba BM25 -> RRF -> Rerank -> Parent."""
 
+import asyncio
+
 import httpx
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -165,13 +167,15 @@ async def retrieve_evidence(
 ) -> list[LiteratureEvidence]:
     """Retrieve ranked `LiteratureEvidence[]` via Hybrid (Qdrant+BM25+RRF+Rerank) or BM25-Only."""
     active_settings = settings or get_settings()
-    bm25 = get_bm25_index()
+    bm25 = get_bm25_index(active_settings)
     total_chunks = await bm25.sync_from_db(session)
     if total_chunks == 0 or not query.strip():
         return []
 
     candidate_k = max(top_k * 3, 12)
-    bm25_hits = bm25.search(query, wound_type=wound_type, top_k=candidate_k)
+    bm25_hits = await asyncio.to_thread(
+        bm25.search, query, wound_type=wound_type, top_k=candidate_k
+    )
 
     retrieval_mode = "bm25_offline"
     ranked_candidates = bm25_hits
