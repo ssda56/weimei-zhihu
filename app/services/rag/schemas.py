@@ -1,6 +1,6 @@
 """Public contracts for the independent RAG module."""
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, PrivateAttr, computed_field
 
 
 class LiteratureEvidence(BaseModel):
@@ -43,3 +43,37 @@ class VectorReindexResult(BaseModel):
     indexed: int = 0
     failed: int = 0
     skipped: int = 0
+
+
+class RagProgress(BaseModel):
+    """A process-local job snapshot or a document status reconstructed from storage."""
+
+    job_id: str | None = None
+    doc_id: int | None = None
+    stage: str = "QUEUED"
+    status: str | None = None
+    vector_status: str | None = None
+    total_chunks: int = 0
+    processed_chunks: int = 0
+    error: str = ""
+
+    _batch_total: int | None = PrivateAttr(default=None)
+    _completed_chunks: int = PrivateAttr(default=0)
+
+    def snapshot(self) -> "RagProgress":
+        if self._batch_total is None:
+            return self.model_copy()
+        return self.model_copy(
+            update={
+                "total_chunks": self._batch_total,
+                "processed_chunks": self._completed_chunks + self.processed_chunks,
+            }
+        )
+
+    @computed_field
+    def progress_pct(self) -> int:
+        if self.stage == "COMPLETED":
+            return 100
+        if self.total_chunks:
+            return min(99, 100 * self.processed_chunks // self.total_chunks)
+        return 0

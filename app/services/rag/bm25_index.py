@@ -22,6 +22,7 @@ from sqlalchemy.orm import Session
 from app.core.config import Settings
 from app.models import KnowledgeChunk, KnowledgeDoc
 from app.models.base import now_mysql_naive
+from app.services.rag.workers import run_blocking
 
 # Register specialized nanozyme & wound-care vocabulary so jieba keeps terms intact.
 MEDICAL_DOMAIN_TERMS: tuple[str, ...] = (
@@ -557,23 +558,27 @@ class MedicalBM25Index:
         with self._read_lock:
             return self._count() if fp == self._fingerprint else None
 
-    async def sync_from_db(self, session: AsyncSession, *, force: bool = False) -> int:
+    async def sync_from_db(
+        self, session: AsyncSession, *, force: bool = False, release_reads: bool = False
+    ) -> int:
         raw = await _probe(session)
+        if release_reads:
+            await session.commit()
         fp = tuple(str(x) for x in raw)
         if not force and (self._reader is not self._writer or not self._sync_lock.locked()):
-            count = await asyncio.to_thread(self._matching_count, fp)
+            count = await run_blocking(self._matching_count, fp)
             if count is not None:
                 return count
         async with self._sync_lock:
             try:
-                previous, local, counts = await asyncio.to_thread(self._begin)
+                previous, local, counts = await run_blocking(self._begin)
                 if force or previous != fp:
-                    await self._refresh(session, previous, local, counts, fp, force)
-                await asyncio.to_thread(self._finish, fp)
+                    await self._refresh(session, previous, local, counts, fp, force, release_reads)
+                await run_blocking(self._finish, fp)
             except BaseException:
-                await asyncio.to_thread(self._finish, None)
+                await run_blocking(self._finish, None)
                 raise
-            return await asyncio.to_thread(self._count)
+            return await run_blocking(self._count)
 
     async def _refresh(
         self,
@@ -583,6 +588,7 @@ class MedicalBM25Index:
         counts: dict[int, int],
         fp: tuple[Any, ...],
         force: bool,
+        release_reads: bool,
     ) -> None:
         d, c = KnowledgeDoc, KnowledgeChunk
         rows = await session.execute(
@@ -614,7 +620,9 @@ class MedicalBM25Index:
                 ).all()
             )
             dirty.update(key for key in current if counts.get(key) != totals.get(key, 0))
-        await asyncio.to_thread(self._remove, deleted | dirty)
+        if release_reads:
+            await session.commit()
+        await run_blocking(self._remove, deleted | dirty)
         ids = sorted(dirty)
         for start in range(0, len(ids), 25):
             batch = ids[start : start + 25]
@@ -632,7 +640,9 @@ class MedicalBM25Index:
                     .execution_options(populate_existing=True)
                 )
             )
-            await asyncio.to_thread(self._write_batch, docs, chunks)
+            if release_reads:
+                await session.commit()
+            await run_blocking(self._write_batch, docs, chunks)
 
     def search(
         self, query: str, *, wound_type: str | None = None, top_k: int = 10

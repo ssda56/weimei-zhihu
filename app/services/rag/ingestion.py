@@ -1,13 +1,17 @@
 """Medical document ingestion: PDF/DOCX/MD parsing, sha256 deduplication & Parent-Child chunking."""
 
+import asyncio
 import hashlib
 import io
 import json
 import re
 from dataclasses import dataclass
+from functools import lru_cache
+from typing import Any
+from weakref import WeakValueDictionary
 
 import httpx
-from sqlalchemy import func, select, update
+from sqlalchemy import func, insert, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import Settings, get_settings
@@ -15,8 +19,9 @@ from app.core.logging import get_logger
 from app.models import KnowledgeChunk, KnowledgeDoc
 from app.models.base import now_mysql_naive
 from app.services.rag.bm25_index import get_bm25_index
-from app.services.rag.schemas import IngestResult, VectorReindexResult
-from app.services.rag.vector_store import LocalQdrantVectorStore
+from app.services.rag.schemas import IngestResult, RagProgress, VectorReindexResult
+from app.services.rag.vector_store import get_vector_store
+from app.services.rag.workers import run_blocking
 
 logger = get_logger(__name__)
 
@@ -266,6 +271,110 @@ def _split_into_parent_child(
     return blocks
 
 
+def _prepare(text: str) -> list[tuple[dict[str, Any], list[dict[str, Any]]]]:
+    def row(section: str, page: str, body: str, role: str) -> dict[str, Any]:
+        return dict(
+            section_title=section,
+            page_ref=page,
+            content=body,
+            chunk_role=role,
+            supported_assertions_json=json.dumps(_extract_assertions(body), ensure_ascii=False),
+            token_count=len(body),
+        )
+
+    return [
+        (
+            row(section, page, parent, "PARENT"),
+            [row(section, page, child, "CHILD") for child in children],
+        )
+        for section, page, parent, children in _split_into_parent_child(text)
+    ]
+
+
+async def _insert_chunks(
+    session: AsyncSession, doc_id: int, blocks: list[tuple[dict[str, Any], list[dict[str, Any]]]]
+) -> int:
+    # ORM flush of generated primary keys can emit one INSERT per parent even
+    # with add_all. Use executemany and read back only this new document's ids.
+    statement = insert(KnowledgeChunk)
+    parents = [dict(parent, doc_id=doc_id) for parent, _ in blocks]
+    for i in range(0, len(parents), 500):
+        await session.execute(statement, parents[i : i + 500])
+    ids = await session.scalars(
+        select(KnowledgeChunk.id)
+        .where(KnowledgeChunk.doc_id == doc_id, KnowledgeChunk.chunk_role == "PARENT")
+        .order_by(KnowledgeChunk.id)
+    )
+    batch = []
+    count = 0
+    for parent_id, (_, children) in zip(ids, blocks, strict=True):
+        for child in children:
+            batch.append(dict(child, doc_id=doc_id, parent_chunk_id=parent_id))
+            count += 1
+            if len(batch) == 500:
+                await session.execute(statement, batch)
+                batch = []
+    if batch:
+        await session.execute(statement, batch)
+    return count
+
+
+async def document_progress(
+    session: AsyncSession, doc_id: int, settings: Settings
+) -> RagProgress | None:
+    doc = await session.get(KnowledgeDoc, doc_id, populate_existing=True)
+    if not doc:
+        return None
+    ids = list(
+        await session.scalars(
+            select(KnowledgeChunk.id).where(
+                KnowledgeChunk.doc_id == doc_id, KnowledgeChunk.chunk_role == "CHILD"
+            )
+        )
+    )
+    state = doc.vector_status
+    result = RagProgress(
+        doc_id=doc_id, status=doc.status, vector_status=state, total_chunks=len(ids)
+    )
+    error = doc.vector_error
+    await session.commit()
+    if result.status == "FAILED" or state == "FAILED":
+        result.stage = "FAILED"
+        result.error = "索引构建失败，可重新提交"
+    elif result.status != "INDEXED":
+        result.stage = "INDEXING_BM25"
+    elif state == "PENDING":
+        result.stage = "EMBEDDING"
+    else:
+        result.stage = "COMPLETED"
+        result.processed_chunks = len(ids)
+    if state in {"PENDING", "FAILED"}:
+        saved = re.search(r"(\d+)/(\d+)", error)
+        if saved:
+            result.processed_chunks = min(int(saved[1]), len(ids))
+        if settings.rag_hybrid_enabled:
+            try:
+                result.processed_chunks = len(
+                    await get_vector_store(settings).get_existing_chunk_ids(ids)
+                )
+            except Exception:
+                logger.warning("rag_progress_using_last_checkpoint", doc_id=doc_id)
+    return result
+
+
+# Hold a lock only while the corresponding digest or document is in flight.
+_inflight: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
+
+
+def _lock(key: str) -> asyncio.Lock:
+    return _inflight.setdefault(key, asyncio.Lock())
+
+
+@lru_cache(maxsize=8)
+def _repair_slots(loop: asyncio.AbstractEventLoop) -> asyncio.Semaphore:
+    return asyncio.Semaphore(2)
+
+
 async def reindex_document_vectors(
     session: AsyncSession,
     doc_id: int,
@@ -273,40 +382,53 @@ async def reindex_document_vectors(
     settings: Settings,
     force: bool = False,
     transport: httpx.AsyncBaseTransport | None = None,
+    progress: RagProgress | None = None,
 ) -> str:
-    """Repair one indexed document without holding a transaction across embedding I/O."""
-    doc = await session.get(KnowledgeDoc, doc_id, populate_existing=True)
-    if doc is None or doc.status != "INDEXED":
-        raise ValueError("Document is not indexed")
-    if not settings.rag_hybrid_enabled or (not force and doc.vector_status == "INDEXED"):
+    """Return the connection before waiting on Qdrant or the embedding provider."""
+    async with _lock(f"doc:{doc_id}"), _repair_slots(asyncio.get_running_loop()):
+        doc = await session.get(KnowledgeDoc, doc_id, populate_existing=True)
+        if doc is None or doc.status != "INDEXED":
+            raise ValueError("Document is not indexed")
+        if not settings.rag_hybrid_enabled or (not force and doc.vector_status == "INDEXED"):
+            await session.commit()
+            return doc.vector_status
+        rows = await session.execute(
+            select(KnowledgeChunk.id, KnowledgeChunk.content)
+            .where(KnowledgeChunk.doc_id == doc_id, KnowledgeChunk.chunk_role == "CHILD")
+            .order_by(KnowledgeChunk.id)
+        )
+        records = [(cid, doc_id, body) for cid, body in rows]
+        doc.vector_status = "PENDING"
+        doc.vector_error = ""
+        doc.vector_indexed_at = None
+        await session.commit()
+        job = progress or RagProgress()
+        job.doc_id = doc_id
+        job.status = "INDEXED"
+        job.stage = "EMBEDDING"
+        job.vector_status = "PENDING"
+        job.total_chunks = len(records)
+        job.processed_chunks = 0
+
+        def checkpoint(done: int) -> None:
+            job.processed_chunks = done
+
+        error = ""
+        try:
+            store = get_vector_store(settings)
+            if not await store.upsert_chunks(
+                records, force=force, transport=transport, progress=checkpoint
+            ):
+                error = store.last_error or "向量生成失败"
+        except Exception as exc:
+            error = f"向量索引异常（{type(exc).__name__}）"
+        doc.vector_status = "FAILED" if error else "INDEXED"
+        doc.vector_error = f"{job.processed_chunks}/{len(records)} {error}"[:500] if error else ""
+        doc.vector_indexed_at = None if error else now_mysql_naive()
+        job.vector_status = doc.vector_status
+        job.error = doc.vector_error
+        await session.commit()
         return doc.vector_status
-
-    rows = await session.execute(
-        select(KnowledgeChunk.id, KnowledgeChunk.content)
-        .where(KnowledgeChunk.doc_id == doc_id, KnowledgeChunk.chunk_role == "CHILD")
-        .order_by(KnowledgeChunk.id)
-    )
-    records = [(cid, doc_id, content) for cid, content in rows]
-    doc.vector_status = "PENDING"
-    doc.vector_error = ""
-    doc.vector_indexed_at = None
-    await session.commit()
-
-    error = ""
-    try:
-        store = LocalQdrantVectorStore(settings)
-        if not records:
-            error = "没有可建立向量索引的子分块"
-        elif not await store.upsert_chunks(records, transport=transport):
-            error = store.last_error or "向量生成或写入失败"
-    except Exception as exc:
-        # Do not expose upstream URLs, credentials or document content.
-        error = f"向量索引异常（{type(exc).__name__}）"
-    doc.vector_status = "FAILED" if error else "INDEXED"
-    doc.vector_error = error[:500]
-    doc.vector_indexed_at = None if error else now_mysql_naive()
-    await session.commit()
-    return doc.vector_status
 
 
 async def reindex_missing_vectors(
@@ -316,6 +438,7 @@ async def reindex_missing_vectors(
     doc_id: int | None = None,
     force: bool = False,
     transport: httpx.AsyncBaseTransport | None = None,
+    progress: RagProgress | None = None,
 ) -> VectorReindexResult:
     stmt = select(KnowledgeDoc.id).where(KnowledgeDoc.status == "INDEXED")
     if doc_id is not None:
@@ -323,18 +446,30 @@ async def reindex_missing_vectors(
     if not force:
         stmt = stmt.where(KnowledgeDoc.vector_status != "INDEXED")
     ids = (await session.scalars(stmt.order_by(KnowledgeDoc.id))).all()
+    if progress and len(ids) > 1:
+        progress._batch_total = await session.scalar(
+            select(func.count(KnowledgeChunk.id)).where(
+                KnowledgeChunk.doc_id.in_(stmt), KnowledgeChunk.chunk_role == "CHILD"
+            )
+        )
+    await session.commit()
     result = VectorReindexResult(total=len(ids))
     if not settings.rag_hybrid_enabled:
         result.skipped = len(ids)
         return result
     for target in ids:
+        if progress and progress._batch_total is not None:
+            progress._completed_chunks += progress.processed_chunks
+            progress.processed_chunks = 0
         state = await reindex_document_vectors(
-            session, target, settings=settings, force=force, transport=transport
+            session, target, settings=settings, force=force, transport=transport, progress=progress
         )
         if state == "INDEXED":
             result.indexed += 1
         else:
             result.failed += 1
+    if progress and result.failed and not progress.error:
+        progress.error = f"{result.failed} 篇文献向量补建失败"
     return result
 
 
@@ -346,11 +481,30 @@ async def ingest_document(
     metadata: DocumentMetadata,
     settings: Settings | None = None,
     transport: httpx.AsyncBaseTransport | None = None,
+    progress: RagProgress | None = None,
 ) -> IngestResult:
     """Ingest PDF/DOCX/MD document with sha256 deduplication and Parent-Child chunking."""
     active_settings = settings or get_settings()
-    file_sha256 = hashlib.sha256(content_bytes).hexdigest()
+    job = progress or RagProgress()
+    job.stage = "PARSING"
+    file_sha256 = await run_blocking(lambda: hashlib.sha256(content_bytes).hexdigest())
 
+    async with _lock(file_sha256):
+        return await _ingest(
+            session, filename, content_bytes, metadata, active_settings, transport, job, file_sha256
+        )
+
+
+async def _ingest(
+    session: AsyncSession,
+    filename: str,
+    content_bytes: bytes,
+    metadata: DocumentMetadata,
+    active_settings: Settings,
+    transport: httpx.AsyncBaseTransport | None,
+    job: RagProgress,
+    file_sha256: str,
+) -> IngestResult:
     existing = await session.scalar(
         select(KnowledgeDoc)
         .where(KnowledgeDoc.file_sha256 == file_sha256)
@@ -379,13 +533,17 @@ async def ingest_document(
             )
             or 0
         )
+        job.doc_id = existing.id
+        job.total_chunks = child_cnt
+        job.processed_chunks = child_cnt
+        await session.commit()
         if (
             active_settings.rag_hybrid_enabled
             and existing.status == "INDEXED"
             and existing.vector_status != "INDEXED"
         ):
             await reindex_document_vectors(
-                session, existing.id, settings=active_settings, transport=transport
+                session, existing.id, settings=active_settings, transport=transport, progress=job
             )
         logger.info("rag_doc_deduplicated", doc_id=existing.id, sha256=file_sha256[:12])
         return IngestResult(
@@ -399,10 +557,15 @@ async def ingest_document(
             vector_status=existing.vector_status,
         )
 
-    extracted = extract_text_from_bytes(filename, content_bytes)
+    await session.commit()
+    extracted = await run_blocking(extract_text_from_bytes, filename, content_bytes)
     if not extracted:
         raise ValueError("Document contains no extractable text")
 
+    job.stage = "CHUNKING"
+    blocks = await run_blocking(_prepare, extracted)
+    if not blocks:
+        raise ValueError("Document contains no extractable text")
     doc = KnowledgeDoc(
         file_sha256=file_sha256,
         title=metadata.title.strip(),
@@ -417,54 +580,26 @@ async def ingest_document(
     session.add(doc)
     await session.flush()
 
-    blocks = _split_into_parent_child(extracted)
-    parent_count = 0
-    child_count = 0
-
-    for sec_title, page_ref, parent_text, child_texts in blocks:
-        parent_chunk = KnowledgeChunk(
-            doc_id=doc.id,
-            parent_chunk_id=None,
-            chunk_role="PARENT",
-            section_title=sec_title,
-            page_ref=page_ref,
-            content=parent_text,
-            supported_assertions_json=json.dumps(
-                _extract_assertions(parent_text), ensure_ascii=False
-            ),
-            token_count=len(parent_text),
-        )
-        session.add(parent_chunk)
-        await session.flush()
-        parent_count += 1
-
-        for c_text in child_texts:
-            child_chunk = KnowledgeChunk(
-                doc_id=doc.id,
-                parent_chunk_id=parent_chunk.id,
-                chunk_role="CHILD",
-                section_title=sec_title,
-                page_ref=page_ref,
-                content=c_text,
-                supported_assertions_json=json.dumps(
-                    _extract_assertions(c_text), ensure_ascii=False
-                ),
-                token_count=len(c_text),
-            )
-            session.add(child_chunk)
-            child_count += 1
-
+    parent_count = len(blocks)
+    child_count = await _insert_chunks(session, doc.id, blocks)
+    del blocks, extracted
+    job.total_chunks = child_count
     doc.status = "INDEXED"
     doc.vector_status = "PENDING" if active_settings.rag_hybrid_enabled else "NOT_CONFIGURED"
     await session.commit()
 
     # Refresh offline BM25 index
-    await get_bm25_index(active_settings).sync_from_db(session)
+    job.doc_id = doc.id
+    job.stage = "INDEXING_BM25"
+    job.status = doc.status
+    job.vector_status = doc.vector_status
+    await get_bm25_index(active_settings).sync_from_db(session, release_reads=True)
+    job.processed_chunks = child_count
 
     # Optionally index into embedded Qdrant when hybrid embedding key is configured
     if active_settings.rag_hybrid_enabled:
         await reindex_document_vectors(
-            session, doc.id, settings=active_settings, transport=transport
+            session, doc.id, settings=active_settings, transport=transport, progress=job
         )
 
     logger.info(

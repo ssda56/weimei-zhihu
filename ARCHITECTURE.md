@@ -197,7 +197,7 @@ app/
     │   ├── schemas.py              # LiteratureEvidence / IngestResult / VectorReindexResult 契约
     │   ├── ingestion.py            # PDF/MD/DOCX 解析 + 医学小数/单位断句保护 + sha256去重与缺失向量自愈 + Parent-Child 分块
     │   ├── bm25_index.py           # content_version + 轻量级 1-row 探针 + jieba 中文医学术语加权 BM25 索引 (无命中返回空)
-    │   ├── vector_store.py         # 本地嵌入式 Qdrant (./data/qdrant) + OpenAI兼容 Embedding + 失败状态回报
+    │   ├── vector_store.py         # 嵌入式或独立服务 Qdrant + OpenAI兼容 Embedding + 失败状态回报
     │   └── retriever.py            # Hybrid 检索 (BM25 ∪ Dense RRF 融合 + Dense 独有候选回表核验 + 绝对相关性映射 -> Parent扩展)
     └── ai/
         ├── schemas.py              # StructuredClinicalDraft / VerificationStatus / VerificationResult
@@ -241,8 +241,10 @@ class VerificationStatus(StrEnum):
   - `t_knowledge_doc` 维护 `content_version`（ORM `before_flush` 自动递增）与 `updated_at`；每次检索以单条 SQL 聚合文献版本和 CHILD 索引元数据。SQLite 触发器维护文献版本，MySQL 以分块 DATETIME(6) 自动更新时间捕获带外修改。按文献差集分批同步本地 SQLite FTS5 索引（RAG_BM25_INDEX_PATH，WAL），由 jieba 分词并对有限候选做医学加权。索引含完整论文，按源库权限保护并为每个源库配置独立路径。
   - BM25 无正分命中直接返回空列表（绝不返回 0.05 兜底候选再归一化成虚假高分），并使用单调绝对相关性映射。
 - **双模式检索（在线混合 + 离线降级 + 向量自愈）**：
-  - **Hybrid 模式**：本地嵌入式 Qdrant (`./data/qdrant`) 向量检索与 `jieba` 中文医学 BM25 取 **ID 并集进行 RRF 倒数排名融合**（对 Dense 独有候选批量回表核验有效 `CHILD` + `INDEXED` 状态，丢弃过期/删除条目；BM25 无命中时不阻断有效 Dense 结果）→ 可选 `gte-rerank` 精排与相关性拒答阈值 (`RERANK_REFUSAL_THRESHOLD`) → 扩展至 `PARENT` 分块提供完整上下文。
-  - **独立向量状态与幂等修复**：`t_knowledge_doc` 独立记录 `vector_status`（`NOT_CONFIGURED` / `INDEXED` / `FAILED`）、`vector_error` 与 `vector_indexed_at`；Embedding/Qdrant 写入失败时 BM25 始终保持可用，重复上传相同 SHA-256 文献或调用 `POST /api/v1/rag/vectors/reindex` 可幂等补建缺失向量。
+  - **Hybrid 模式**：Qdrant 向量检索与 `jieba` 中文医学 BM25 各取最多 40 个候选，取 **ID 并集进行 RRF 倒数排名融合**（对 Dense 独有候选批量回表核验有效 `CHILD` + `INDEXED` 状态，丢弃过期/删除条目；BM25 无命中时不阻断有效 Dense 结果）→ 可选 `gte-rerank` 精排最多 16 个候选，执行相关性拒答阈值 (`RERANK_REFUSAL_THRESHOLD`) → 扩展至 `PARENT` 分块提供完整上下文。
+  - **独立向量状态与幂等修复**：`t_knowledge_doc` 独立记录 `vector_status`（`NOT_CONFIGURED` / `PENDING` / `INDEXED` / `FAILED`）、`vector_error` 与 `vector_indexed_at`；Embedding/Qdrant 写入失败时 BM25 始终保持可用，重复上传相同 SHA-256 文献或调用 `POST /api/v1/rag/vectors/reindex` 可幂等补建缺失向量。
+  - **部署与资源隔离**：进程内复用 Qdrant 客户端。单进程可用嵌入式目录，多进程请统一配置独立服务 `QDRANT_URL` 和可选密钥 `QDRANT_API_KEY`。新建服务端集合时 `QDRANT_ON_DISK` 与 `QDRANT_QUANTIZATION_ENABLED` 默认开启。解析、FTS5 与同步向量操作共用 `RAG_MAX_WORKER_THREADS`（默认 2）线程池。单文件上限 `RAG_MAX_UPLOAD_BYTES`（默认 20 MiB）。
+  - **分批与恢复**：`EMBEDDING_BATCH_SIZE`、`EMBEDDING_MAX_BATCH_CHARS`、`EMBEDDING_MAX_CONCURRENCY`、`EMBEDDING_MAX_RETRIES` 默认分别为 32、24000、2、3。每批按 CHILD ID 写入，网络等待前释放导入事务。普通补建跳过已有点，切换模型或刷新已有点须使用 force。每进程最多接纳 8 个未完成任务，同时运行 2 个，队列满时返回 429。任务队列与最近 500 个完成记录仅在本进程内，重启后按文献状态及已有向量恢复进度，未完成任务需重新提交。
   - **BM25-Only 离线兜底**：未配置 Embedding Key 或比赛现场断网时，自动无缝切换纯本地 `jieba` BM25 + 纳米酶/创面术语加权检索，零外网依赖。
 - **预置核心权威语料**：系统初始化自动入库 ZFMs 纳米酶稳定性/抗菌促愈实验数据、4% LACS 三响应释药动力学数据、IWGDF 糖尿病足溃疡指南、术后切口感染 (SSI) 防控共识与压疮护理规范。
 
@@ -330,9 +332,11 @@ class VerificationStatus(StrEnum):
 | **告警** | `GET /api/v1/alerts` | 授权用户 | 查询活跃/历史告警列表 |
 | | `PATCH /api/v1/alerts/{id}` | `DOCTOR` | 确认 (`ACKNOWLEDGED`) 或解除 (`RESOLVED`) 告警 |
 | **知识库 (RAG)** | `GET /api/v1/rag/documents` | 登录用户 | 查看医学文献与实验报告知识库列表及文本/向量双维度索引状态 (`status` / `vector_status`) |
-| | `POST /api/v1/rag/documents` | `DOCTOR` | 上传 PDF/MD/DOCX 文献 -> `sha256` 去重（支持缺失向量自动修复）-> Parent-Child 分块与混合索引入库 |
+| | `POST /api/v1/rag/documents` | `DOCTOR` | 上传 PDF/MD/DOCX 文献 -> `sha256` 去重（支持缺失向量自动修复）-> Parent-Child 分块与混合索引入库。默认同步返回 201，表单或查询参数 `async_mode=true` 返回 202，文件超限返回 413 |
+| | `GET /api/v1/rag/jobs/{job_id}` | `DOCTOR` | 上传或向量修复指定 async_mode=true 时返回 202 和 job_id，可按 ID 查询阶段及脱敏进度 |
+| | `GET /api/v1/rag/documents/{doc_id}/progress` | `DOCTOR` | 查询文本与向量索引状态和分块进度 |
 | | `POST /api/v1/rag/search` | `DOCTOR` | 独立调试混合检索效果（返回原文片段、证据等级与绝对相关性分数） |
-| | `POST /api/v1/rag/vectors/reindex` | `DOCTOR` | 幂等补建 `vector_status != 'INDEXED'` 文献的缺失向量索引（离线未配置 Embedding 时安全跳过） |
+| | `POST /api/v1/rag/vectors/reindex` | `DOCTOR` | 幂等补建 `vector_status != 'INDEXED'` 文献的缺失向量索引（离线未配置 Embedding 时安全跳过）。请求体支持 `doc_id`、`force`、`async_mode` |
 | **AI 决策** | `GET /api/v1/ai/status` | 登录用户 | 返回 LLM 与 RAG 检索模式状态（在线混合 / 本地离线降级） |
 | | `GET /api/v1/ai/sessions` | 登录用户 | 获取当前用户的历史 AI 会话列表 (`t_ai_session`) |
 | | `POST /api/v1/ai/chat/stream` | 授权用户 | **Verify-Before-Emit SSE 接口**（携带 `wound_id` 与可选 `ai_session_id`），LLM 等待期每 3s 发送 `: keepalive` 心跳防断流，严格按序推送：`stage`（各节点实时点亮）→ `verification`（六态判定与五层明细）→ `verified_chunk`（已校验正文/受限摘要/证据不足提示）→ `charts`（ECharts Spec）→ `citations`（含原文片段）→ `done`；任一环节（含持久化）失败时发送 `error` 终止事件并回收后台任务，严禁伪装完成 |

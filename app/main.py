@@ -1,6 +1,5 @@
 """FastAPI application entrypoint and lifespan manager for 微酶智护 (`weimei-zhihu`)."""
 
-import asyncio
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -15,6 +14,9 @@ from app.core.database import DatabaseManager
 from app.core.logging import configure_logging, get_logger
 from app.services.rag.bm25_index import close_bm25_index, get_bm25_index
 from app.services.rag.ingestion import rebuild_knowledge_assertions
+from app.services.rag.jobs import RagJobs
+from app.services.rag.vector_store import close_vector_stores
+from app.services.rag.workers import run_blocking, start_workers, stop_workers
 from app.services.seed_service import seed_demo_data_if_empty
 from app.services.telemetry.adapters.mqtt_adapter import MqttTelemetryAdapter
 from app.services.telemetry.adapters.sim_adapter import SimulatorAdapter
@@ -43,7 +45,8 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     app.state.simulator_adapter = simulator
     app.state.mqtt_adapter = mqtt_adapter
 
-    await asyncio.to_thread(get_bm25_index, settings)
+    start_workers(settings.rag_max_worker_threads)
+    await run_blocking(get_bm25_index, settings)
     await mqtt_adapter.start()
     if settings.auto_seed_demo_data:
         try:
@@ -69,7 +72,10 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     try:
         yield
     finally:
-        await asyncio.to_thread(close_bm25_index)
+        await app.state.rag_jobs.close()
+        await run_blocking(close_vector_stores)
+        await run_blocking(close_bm25_index)
+        await stop_workers()
         await simulator.shutdown_all()
         await mqtt_adapter.stop()
         await db.close()
@@ -87,6 +93,7 @@ def create_app(
         description=("ZFMs 纳米酶智能促愈贴片五维可视化监测与 Verify-Before-Emit AI 临床决策平台"),
         lifespan=lifespan,
     )
+    app.state.rag_jobs = RagJobs()
     if settings is not None:
         app.state.settings = settings
     if db is not None:
