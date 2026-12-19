@@ -35,6 +35,7 @@ import type {
   PubMedImportRequestItem,
   PubMedImportItemProgress,
   PubMedQueryTranslation,
+  PubMedTranslationFallbackReason,
   PubMedSearchParams,
   PubMedSearchResult,
   DocumentLifecycleResult,
@@ -746,6 +747,7 @@ export async function translatePubMedQueryApi(
     original_query: string;
     translated_query: string;
     translation_mode: string;
+    fallback_reason?: PubMedTranslationFallbackReason | null;
     matched_terms: string[];
     direct_identifiers: Record<string, string>;
     warnings: string[];
@@ -754,6 +756,7 @@ export async function translatePubMedQueryApi(
     originalQuery: r.original_query,
     translatedQuery: r.translated_query,
     translationMode: r.translation_mode,
+    fallbackReason: r.fallback_reason ?? null,
     matchedTerms: r.matched_terms,
     directIdentifiers: r.direct_identifiers,
     warnings: r.warnings,
