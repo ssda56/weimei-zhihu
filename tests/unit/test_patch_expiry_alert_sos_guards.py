@@ -15,7 +15,17 @@ from app.core.config import Settings
 from app.core.database import DatabaseManager
 from app.core.security import TokenPayload, UserRole
 from app.main import create_app
-from app.models import Alert, Base, CareEvent, Device, MonitoringSession, Patch, Patient, Wound
+from app.models import (
+    Alert,
+    Base,
+    CareEvent,
+    Device,
+    MonitoringSession,
+    Patch,
+    Patient,
+    User,
+    Wound,
+)
 from app.models.base import now_mysql_naive
 from app.schemas.telemetry import AlertUpdateRequest, SosCreateRequest
 from app.services import clinical_service
@@ -321,6 +331,19 @@ async def test_p1_10_alert_monotonic_transitions_idempotency_and_terminal_guard(
         role=UserRole.DOCTOR,
         linked_patient_id=None,
     )
+
+    async with db_manager.sessionmaker() as s:
+        for doctor in (doc1, doc2):
+            s.add(
+                User(
+                    id=doctor.user_id,
+                    username=doctor.username,
+                    full_name=doctor.full_name,
+                    role=doctor.role.value,
+                    password_hash="!",
+                )
+            )
+        await s.commit()
 
     # 1. OPEN -> ACKNOWLEDGED by doc1 (writes ack metadata + broadcasts 1 event)
     async with db_manager.sessionmaker() as s:

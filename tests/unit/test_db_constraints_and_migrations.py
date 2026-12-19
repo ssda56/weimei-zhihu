@@ -1,0 +1,328 @@
+"""Offline SQLite contract tests on migrated databases.
+
+SQLite verifies relational constraints and rollback. VARCHAR(64) metadata and SOS
+truncation protect metric_value, but strict-mode overlength rejection and InnoDB
+SELECT ... FOR UPDATE across connections require separate live MySQL 8.4 tests.
+"""
+
+from collections.abc import Iterator
+from pathlib import Path
+
+import pytest
+import sqlalchemy as sa
+from alembic.config import Config
+from alembic.script import ScriptDirectory
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.ext.asyncio import AsyncEngine
+
+from alembic import command
+from app.core.config import Settings, get_settings
+from app.core.database import DatabaseManager
+from app.models import Base
+from app.services.alert_service import ALERT_METRIC_VALUE_MAX_LEN, _build_sos_metric_value
+
+V5 = "0005_schema_cleanup_rag_metadata"
+HEAD = "0006_session_flag_check"
+TABLES = Base.metadata.tables
+sessions = TABLES["t_monitoring_session"]
+readings = TABLES["t_sensor_reading"]
+patients = TABLES["t_patient"]
+wounds = TABLES["t_wound"]
+devices = TABLES["t_device"]
+reports = TABLES["t_ai_report"]
+
+
+@pytest.fixture
+def migration(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> Iterator[tuple[Config, sa.Engine]]:
+    path = tmp_path / "migrated.db"
+    monkeypatch.setenv("DB_BACKEND", "sqlite")
+    monkeypatch.setenv("SQLITE_PATH", str(path))
+    get_settings.cache_clear()
+    root = Path(__file__).resolve().parents[2]
+    cfg = Config(str(root / "alembic.ini"))
+    cfg.set_main_option("script_location", str(root / "alembic"))
+    cfg.set_main_option("path_separator", "os")
+    engine = sa.create_engine(f"sqlite:///{path.as_posix()}")
+    try:
+        yield cfg, engine
+    finally:
+        engine.dispose()
+        get_settings.cache_clear()
+
+
+@pytest.fixture
+def migrated(migration: tuple[Config, sa.Engine]) -> sa.Engine:
+    cfg, engine = migration
+    command.upgrade(cfg, "head")
+    return engine
+
+
+@pytest.fixture
+def db(migrated: sa.Engine) -> Iterator[sa.Connection]:
+    with migrated.connect() as conn:
+        conn.exec_driver_sql("PRAGMA foreign_keys=ON")
+        assert conn.exec_driver_sql("PRAGMA foreign_keys").scalar_one() == 1
+        yield conn
+
+
+async def test_foreign_keys_per_connection(
+    sqlite_engine: AsyncEngine, test_settings: Settings, tmp_path: Path
+) -> None:
+    async with sqlite_engine.connect() as conn:
+        assert (await conn.exec_driver_sql("PRAGMA foreign_keys")).scalar_one() == 1
+    runtime = DatabaseManager(
+        test_settings.model_copy(update={"sqlite_path": tmp_path / "runtime.db"})
+    )
+    try:
+        async with runtime.engine.connect() as first, runtime.engine.connect() as second:
+            for conn in (first, second):
+                assert (await conn.exec_driver_sql("PRAGMA foreign_keys")).scalar_one() == 1
+    finally:
+        await runtime.close()
+
+
+def _foreign_keys(i: sa.Inspector, table: str) -> set[tuple]:
+    return {
+        (
+            tuple(k["constrained_columns"]),
+            k["referred_table"],
+            tuple(k["referred_columns"]),
+            k["options"].get("ondelete", "NO ACTION").upper(),
+        )
+        for k in i.get_foreign_keys(table)
+    }
+
+
+def _unique(i: sa.Inspector, table: str) -> set[tuple]:
+    keys = [tuple(k["column_names"]) for k in i.get_unique_constraints(table)]
+    keys.extend(tuple(k["column_names"]) for k in i.get_indexes(table) if k["unique"])
+    assert len(keys) == len(set(keys)), (table, keys)
+    return set(keys)
+
+
+def _compare_schema(engine: sa.Engine, orm: sa.Engine, revision: str) -> None:
+    with engine.connect() as conn:
+        assert (
+            conn.exec_driver_sql("SELECT version_num FROM alembic_version").scalar_one() == revision
+        )
+    actual, expected = sa.inspect(engine), sa.inspect(orm)
+    tables = set(actual.get_table_names()) - {"alembic_version"}
+    assert len(tables) == 16
+    assert tables == set(expected.get_table_names()) == set(TABLES)
+    for name in tables:
+        assert {c["name"]: c["nullable"] for c in actual.get_columns(name)} == {
+            c["name"]: c["nullable"] for c in expected.get_columns(name)
+        }, name
+        assert _foreign_keys(actual, name) == _foreign_keys(expected, name), name
+        assert _unique(actual, name) == _unique(expected, name), name
+    for table, col in {
+        "t_user": "username",
+        "t_patient": "patient_code",
+        "t_wound": "wound_code",
+        "t_patch": "patch_sn",
+        "t_device": "device_uid",
+        "t_knowledge_doc": "file_sha256",
+    }.items():
+        assert (col,) in _unique(actual, table)
+        assert all(idx["column_names"] != [col] for idx in actual.get_indexes(table))
+    for inspector in (actual, expected):
+        fields = {c["name"]: c["type"] for c in inspector.get_columns("t_alert")}
+        assert fields["metric_value"].length == ALERT_METRIC_VALUE_MAX_LEN == 64
+    assert len(_build_sos_metric_value(["症状" * 100])) <= 64
+
+
+def test_full_chain_and_orm(migration: tuple[Config, sa.Engine], tmp_path: Path) -> None:
+    cfg, engine = migration
+    scripts = ScriptDirectory.from_config(cfg)
+    chain = list(reversed(list(scripts.walk_revisions())))
+    assert [s.revision for s in chain] == [
+        "0001_initial_schema",
+        "0002_session_active_uniqueness",
+        "0003_nullable_report_risk_score",
+        "0004_sensor_reading_seq_epoch",
+        V5,
+        HEAD,
+    ]
+    assert Path(chain[4].path).name == "0005_schema_cleanup_and_rag_metadata.py"
+    orm = sa.create_engine(f"sqlite:///{tmp_path.as_posix()}/orm.db")
+    try:
+        Base.metadata.create_all(orm)
+        command.upgrade(cfg, "head")
+        _compare_schema(engine, orm, HEAD)
+        for source in (engine, orm):
+            assert "ck_session_active_flag" in {
+                c["name"] for c in sa.inspect(source).get_check_constraints(sessions.name)
+            }
+            with source.connect() as conn:
+                conn.exec_driver_sql("PRAGMA foreign_keys=ON")
+                _seed(conn)
+                _check_flags(conn)
+        command.downgrade(cfg, V5)
+        _compare_schema(engine, orm, V5)
+    finally:
+        orm.dispose()
+
+
+def _patient(code: str) -> sa.Insert:
+    return patients.insert().values(
+        patient_code=code, name="测试", age=55, gender="男", ward="A", attending_doctor="医生"
+    )
+
+
+def _wound(patient: int, code: str) -> sa.Insert:
+    return wounds.insert().values(
+        patient_id=patient, wound_code=code, wound_type="DIABETIC_FOOT", wound_site="足"
+    )
+
+
+def _seed(conn: sa.Connection) -> None:
+    conn.execute(_patient("P"))
+    for i in (1, 2):
+        conn.execute(_wound(1, f"W{i}"))
+        conn.execute(devices.insert().values(device_uid=f"D{i}"))
+        conn.execute(TABLES["t_patch"].insert().values(patch_sn=f"S{i}", batch_no="B"))
+
+
+def _session(wound: int, device: int, status: str = "ACTIVE", flag: int | None = 1) -> sa.Insert:
+    return sessions.insert().values(
+        wound_id=wound, device_id=device, patch_id=device, status=status, active_flag=flag
+    )
+
+
+def _reading(epoch: int) -> sa.Insert:
+    return readings.insert().values(
+        session_id=1,
+        seq_epoch=epoch,
+        seq_no=0,
+        ph_value=7,
+        ros_umol=0,
+        glucose_mmol=5,
+        temp_c=36,
+        humidity_pct=65,
+        conductivity_ms=5.8,
+    )
+
+
+def _check_flags(conn: sa.Connection) -> None:
+    for status, flag in [("ACTIVE", None), ("CLOSED", 1)]:
+        with pytest.raises(IntegrityError, match="CHECK constraint failed: ck_session_active_flag"):
+            conn.execute(_session(1, 1, status, flag))
+
+
+def test_foreign_keys_and_delete_rules(db: sa.Connection) -> None:
+    for attempted in (
+        _wound(1, "missing"),
+        _reading(0),
+        TABLES["t_knowledge_chunk"].insert().values(doc_id=1, content="测试"),
+    ):
+        with pytest.raises(IntegrityError, match="FOREIGN KEY"):
+            db.execute(attempted)
+    _seed(db)
+    db.execute(_session(1, 1))
+    with pytest.raises(IntegrityError, match="FOREIGN KEY"):
+        db.execute(devices.delete().where(devices.c.id == 1))
+    assert db.scalar(sa.select(sa.func.count()).select_from(wounds)) == 2
+    db.execute(patients.delete())
+    assert db.scalar(sa.select(wounds.c.id)) is None
+    assert db.scalar(sa.select(sessions.c.id)) is None
+
+
+def test_active_uniqueness(db: sa.Connection) -> None:
+    _seed(db)
+    _check_flags(db)
+    db.execute(_session(1, 1))
+    for wound, device, key in [(1, 2, "wound_id"), (2, 1, "device_id")]:
+        with pytest.raises(
+            IntegrityError, match=f"UNIQUE constraint failed: t_monitoring_session.{key}"
+        ):
+            db.execute(_session(wound, device))
+    for _ in range(2):
+        db.execute(_session(1, 1, "CLOSED", None))
+
+
+def test_scores_and_sequence_epochs(db: sa.Connection) -> None:
+    _seed(db)
+    db.execute(_session(1, 1))
+    for score in (None, 0, 15):
+        db.execute(
+            reports.insert().values(
+                wound_id=1,
+                wound_stage="INFECTION",
+                infection_risk_score=score,
+                lacs_release_advice="观察",
+                summary_md="报告",
+                model_used="test",
+            )
+        )
+    assert db.scalars(sa.select(reports.c.infection_risk_score).order_by(reports.c.id)).all() == [
+        None,
+        0,
+        15,
+    ]
+    db.execute(_reading(0))
+    with pytest.raises(
+        IntegrityError, match="UNIQUE constraint failed: t_sensor_reading.session_id"
+    ):
+        db.execute(_reading(0))
+    db.execute(_reading(1))
+    assert db.execute(
+        sa.select(readings.c.seq_epoch, readings.c.seq_no).order_by(readings.c.id)
+    ).all() == [(0, 0), (1, 0)]
+
+
+def test_rollback(db: sa.Connection) -> None:
+    db.commit()
+    with pytest.raises(RuntimeError, match="abort"), db.begin():
+        db.execute(_patient("rollback"))
+        assert db.scalar(sa.select(patients.c.id)) == 1
+        raise RuntimeError("abort")
+    with db.engine.connect() as other:
+        assert other.scalar(sa.select(sa.func.count()).select_from(patients)) == 0
+
+
+def test_upgrade_from_populated_0005(migration: tuple[Config, sa.Engine], tmp_path: Path) -> None:
+    cfg, engine = migration
+    command.upgrade(cfg, V5)
+    orm = sa.create_engine(f"sqlite:///{tmp_path.as_posix()}/reference.db")
+    try:
+        Base.metadata.create_all(orm)
+        _compare_schema(engine, orm, V5)
+    finally:
+        orm.dispose()
+    with engine.begin() as conn:
+        conn.exec_driver_sql("PRAGMA foreign_keys=ON")
+        _seed(conn)
+        conn.execute(_session(1, 1, "ACTIVE", None))
+        conn.execute(_session(1, 1, "CLOSED", 1))
+        conn.execute(_reading(0))
+    command.upgrade(cfg, "head")
+    with engine.connect() as conn:
+        assert conn.exec_driver_sql("PRAGMA foreign_key_check").all() == []
+        assert conn.scalar(sa.select(readings.c.session_id)) == 1
+        assert conn.scalars(sa.select(sessions.c.active_flag).order_by(sessions.c.id)).all() == [
+            1,
+            None,
+        ]
+        _check_flags(conn)
+
+
+@pytest.mark.parametrize(("wound", "device", "key"), [(1, 2, "wound_id"), (2, 1, "device_id")])
+def test_ambiguous_active_history_stops_upgrade(
+    migration: tuple[Config, sa.Engine], wound: int, device: int, key: str
+) -> None:
+    cfg, engine = migration
+    command.upgrade(cfg, V5)
+    with engine.begin() as conn:
+        conn.exec_driver_sql("PRAGMA foreign_keys=ON")
+        _seed(conn)
+        conn.execute(_session(1, 1))
+        conn.execute(_session(wound, device, "ACTIVE", None))
+    with pytest.raises(RuntimeError, match=f"duplicate ACTIVE sessions for {key}"):
+        command.upgrade(cfg, "head")
+    with engine.connect() as conn:
+        assert conn.exec_driver_sql("SELECT version_num FROM alembic_version").scalar_one() == V5
+        assert conn.execute(
+            sa.select(sessions.c.status, sessions.c.active_flag).order_by(sessions.c.id)
+        ).all() == [("ACTIVE", 1), ("ACTIVE", None)]
