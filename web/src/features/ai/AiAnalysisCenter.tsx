@@ -10,6 +10,7 @@ import {
 import { generateAiReportApi, USE_MOCK_DATA } from "@/api/service";
 import {
   EVIDENCE_LEVEL_LABELS,
+  limitedScopeLabel,
   WOUND_STAGE_LABELS,
   WOUND_TYPE_LABELS,
   type AiMessage,
@@ -352,10 +353,15 @@ function WoundAiWorkspace({ wound, patientName }: { wound: WoundRecord; patientN
                               <div className="flex items-center justify-between gap-1">
                                 <span className="px-1.5 py-0.2 rounded-full bg-blue-50 text-blue-700 border border-blue-200 text-[10px] font-bold">
                                   [{cite.id}]
+                                  {limitedScopeLabel(cite.contentScope) && (
+                                    <span className="ml-1 rounded bg-amber-50 px-1 text-amber-900">
+                                      {limitedScopeLabel(cite.contentScope)}
+                                    </span>
+                                  )}
                                   {cite.sourceRemoved && <span className="ml-1 text-amber-800">已移出</span>}
                                 </span>
                                 <span className="text-[10px] font-mono text-ink-secondary">
-                                  {EVIDENCE_LEVEL_LABELS[cite.evidenceLevel] ?? "证据等级未标注"} · {cite.year}
+                                  {EVIDENCE_LEVEL_LABELS[cite.evidenceLevel] ?? "证据等级未标注"}{cite.year ? " · " + cite.year : ""}
                                 </span>
                               </div>
                               <div className="text-xs font-semibold text-ink-primary line-clamp-2 leading-snug">

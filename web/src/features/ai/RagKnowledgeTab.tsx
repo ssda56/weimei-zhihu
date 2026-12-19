@@ -1,3 +1,4 @@
+import { AcademicLinks, EvidenceScope } from "./AcademicInfo";
 import { useRef, useState } from "react";
 import { Database, Search, Sparkles } from "lucide-react";
 import { searchRagApi } from "@/api/service";
@@ -141,12 +142,13 @@ export function RagKnowledgeTab({ onSourceChange }: { onSourceChange: SourceChan
                       重排 {hit.rerankScore.toFixed(3)}
                     </span>
                   </div>
+                  <EvidenceScope scope={hit.contentScope} />
+                  <AcademicLinks article={hit} compact />
                   <div className="text-[10px] text-ink-secondary font-mono flex items-center gap-2 flex-wrap">
                     <span>{EVIDENCE_LEVEL_LABELS[hit.evidenceLevel] ?? "证据等级未标注"}</span>
-                    <span>·</span>
-                    <span>
-                      {hit.sectionTitle} ({hit.pageRef})
-                    </span>
+                    {(hit.sectionTitle || hit.pageRef) && (
+                      <span>· {[hit.sectionTitle, hit.pageRef].filter(Boolean).join(" · ")}</span>
+                    )}
                     <span>·</span>
                     <span className="tabular-nums">融合 {hit.rrfScore.toFixed(4)}</span>
                   </div>

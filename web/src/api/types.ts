@@ -259,7 +259,23 @@ export interface VerificationResult {
   missingDataItems?: string[];
 }
 
-export interface LiteratureCitation {
+export interface AcademicMetadata {
+  authors?: string[];
+  journal?: string;
+  publicationTypes?: string[];
+  meshTerms?: string[];
+  fulltextLicense?: string;
+  contentScope?: string;
+  sourceOrigin?: string;
+  pmid?: string | null;
+  pmcid?: string | null;
+  doiNormalized?: string | null;
+  pubmedUrl?: string | null;
+  pmcUrl?: string | null;
+  doiUrl?: string | null;
+}
+
+export interface LiteratureCitation extends AcademicMetadata {
   sourceRemoved?: boolean;
   sourceStatusLabel?: string | null;
   id: number;
@@ -375,11 +391,15 @@ export const VECTOR_STATUS_LABELS: Record<string, string> = {
   INDEXING: "语义索引中",
 };
 export const SOURCE_ORIGIN_LABELS: Record<string, string> = {
-  LOCAL_UPLOAD: "本地上传", SEED_BUILTIN: "预置文献", PUBMED_API: "外部文献",
+  LOCAL_UPLOAD: "本地上传", SEED_BUILTIN: "预置文献", PUBMED_API: "PubMed 权威文献", EXTERNAL_IMPORT: "外部来源",
 };
 export const CONTENT_SCOPE_LABELS: Record<string, string> = {
-  FULL_TEXT: "全文", ABSTRACT_ONLY: "仅摘要",
+  FULL_TEXT: "全文", ABSTRACT_ONLY: "仅摘要", METADATA_ONLY: "仅元数据",
 };
+
+export function limitedScopeLabel(scope?: string) {
+  return scope === "ABSTRACT_ONLY" || scope === "METADATA_ONLY" ? CONTENT_SCOPE_LABELS[scope] : "";
+}
 
 export interface KnowledgeDocumentPage {
   items: KnowledgeDocument[];
@@ -420,18 +440,13 @@ export interface UploadKnowledgeResult {
   status: string;
 }
 
-export interface KnowledgeDocument {
+export interface KnowledgeDocument extends AcademicMetadata {
   isDeleted?: boolean;
   deletedAt?: string | null;
   deletedByName?: string;
   vectorCleanupPending?: boolean;
   vectorStatus?: string;
-  sourceOrigin?: string;
   externalId?: string | null;
-  pmid?: string | null;
-  pmcid?: string | null;
-  doiNormalized?: string | null;
-  contentScope?: string;
   importBatchId?: string | null;
   id: number;
   fileSha256: string;
@@ -446,7 +461,7 @@ export interface KnowledgeDocument {
   createdAt: string;
 }
 
-export interface RagSearchHit {
+export interface RagSearchHit extends AcademicMetadata {
   chunkId: number;
   docId: number;
   docTitle: string;
@@ -543,3 +558,109 @@ export const VERIFICATION_META: Record<
     description: "五层校验器服务响应超时或不可用，按安全红线禁止伪装通过并显式降级提示。",
   },
 };
+
+export const PUBMED_STUDY_TYPE_LABELS = {
+  CLINICAL_GUIDELINE: "临床实践指南",
+  META_ANALYSIS: "Meta 分析",
+  SYSTEMATIC_REVIEW: "系统综述",
+  RCT: "随机对照试验",
+  OBSERVATIONAL_STUDY: "观察性研究",
+  ANIMAL_STUDY: "动物实验",
+  IN_VITRO_STUDY: "体外实验",
+  OTHER: "其他研究",
+};
+export const PUBMED_LOCAL_STATUS_LABELS = {
+  NOT_IMPORTED: "未入库",
+  IN_LIBRARY: "已入库",
+  IN_TRASH: "在回收站",
+  UPGRADABLE_ABSTRACT: "可升级为全文",
+};
+export const PUBMED_IMPORT_ITEM_STATUS_LABELS = {
+  QUEUED: "排队中",
+  FETCHING: "获取中",
+  IMPORTED: "已入库",
+  UPGRADED: "已升级全文",
+  DUPLICATE: "已存在",
+  IN_TRASH: "在回收站",
+  FAILED: "导入失败",
+};
+export const PUBMED_TRANSLATION_LABELS: Record<string, string> = {
+  dictionary_mesh: "医学词典 + MeSH 主题词",
+  ai_assisted: "AI 辅助转换",
+  passthrough_english: "英文原式",
+  direct_identifier: "文献标识符直达",
+};
+export const PUBMED_TAG_LABELS: Record<string, string> = {
+  DIABETIC_FOOT: "糖尿病足",
+  POST_OP_SSI: "术后切口感染",
+  PRESSURE_ULCER: "压力性损伤",
+  DRUG_RESISTANT: "耐药感染",
+  ZFMs: "纳米酶",
+  LACS: "壳聚糖",
+};
+
+export interface PubMedQueryTranslation {
+  originalQuery: string;
+  translatedQuery: string;
+  translationMode: string;
+  matchedTerms: string[];
+  directIdentifiers: Record<string, string>;
+  warnings: string[];
+}
+export interface PubMedSearchParams {
+  query: string;
+  translatedQuery: string;
+  yearFrom?: number;
+  yearTo?: number;
+  studyTypes: (keyof typeof PUBMED_STUDY_TYPE_LABELS)[];
+  fulltextOnly: boolean;
+  sort: "relevance" | "pub_date";
+  page: number;
+  pageSize: number;
+}
+export interface PubMedSearchItem extends AcademicMetadata {
+  pmid: string;
+  title: string;
+  year: number;
+  abstract: string;
+  studyTypeCode: keyof typeof PUBMED_STUDY_TYPE_LABELS;
+  studyTypeLabel: string;
+  suggestedSourceType: KnowledgeDocument["sourceType"];
+  suggestedEvidenceLevel: KnowledgeDocument["evidenceLevel"];
+  suggestedWoundTags: string[];
+  cautionNote: string;
+  fulltextAvailable: boolean;
+  localStatus: keyof typeof PUBMED_LOCAL_STATUS_LABELS;
+  localDocId: number | null;
+  localContentScope: string | null;
+}
+export interface PubMedSearchResult {
+  total: number;
+  page: number;
+  pageSize: number;
+  translatedQuery: string;
+  items: PubMedSearchItem[];
+}
+export interface PubMedImportRequestItem {
+  pmid: string;
+  sourceType?: KnowledgeDocument["sourceType"] | null;
+  evidenceLevel?: KnowledgeDocument["evidenceLevel"] | null;
+  woundTags?: string[] | null;
+  allowContentUpgrade?: boolean;
+}
+export interface PubMedImportItemProgress extends PubMedImportRequestItem {
+  status: keyof typeof PUBMED_IMPORT_ITEM_STATUS_LABELS;
+  docId: number | null;
+  contentScope: string | null;
+  fulltextLicense: string;
+  error: string;
+}
+export interface PubMedImportJob {
+  jobId: string;
+  importBatchId: string;
+  status: "QUEUED" | "FETCHING" | "COMPLETED" | "FAILED";
+  total: number;
+  completed: number;
+  failed: number;
+  items: PubMedImportItemProgress[];
+}

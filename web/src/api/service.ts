@@ -1,3 +1,4 @@
+import { PUBMED_IMPORT_ITEM_STATUS_LABELS } from "@/api/types";
 import { apiFetch } from "@/api/client";
 import {
   mapAiReport,
@@ -10,6 +11,7 @@ import {
   mapEvidenceToCitation,
   mapEvidenceToRagHit,
   mapKnowledgeDoc,
+  mapPubMedHit,
   mapMeasurement,
   mapPatch,
   mapPatientsPayload,
@@ -29,6 +31,12 @@ import type {
   KineticsAssessment,
   KnowledgeDocument,
   KnowledgeDocumentPage,
+  PubMedImportJob,
+  PubMedImportRequestItem,
+  PubMedImportItemProgress,
+  PubMedQueryTranslation,
+  PubMedSearchParams,
+  PubMedSearchResult,
   DocumentLifecycleResult,
   BatchDeleteResult,
   UploadKnowledgeResult,
@@ -702,3 +710,164 @@ export async function streamAiAnalysis(
   callbacks.onStage([...steps]);
   callbacks.onDone(totalDurationMs);
 }
+
+const pubMedUnavailable = "PubMed 在线服务暂时不可用，本地医学知识库与离线检索不受影响";
+
+async function pubMedRequest<T>(path: string, body?: unknown): Promise<T> {
+  try {
+    return await apiFetch<T>("/rag/pubmed/" + path, {
+      token: currentToken(),
+      method: body === undefined ? "GET" : "POST",
+      body: body === undefined ? undefined : JSON.stringify(body),
+      signal: AbortSignal.timeout(60000),
+    });
+  } catch (err) {
+    const message = err instanceof Error ? err.message : "";
+    const status = message.match(/^API (\d+):/)?.[1];
+    if (status === "401" || status === "403") throw new Error("请使用医护账号重新登录。");
+    if (status === "404") throw new Error("未找到导入批次，请刷新知识库核对入库情况。");
+    if (status === "409") throw new Error("当前批次没有可重试的失败篇目。");
+    if (status === "429") throw new Error("文献任务队列已满，请稍后重试。");
+    if (status === "422")
+      throw new Error(
+        path === "import"
+          ? "请核对文献标识符、标签或减少单批导入数量。"
+          : "请仅输入医学检索词或文献标识符，并核对年份与检索式。",
+      );
+    throw new Error(pubMedUnavailable);
+  }
+}
+
+export async function translatePubMedQueryApi(
+  query: string,
+  useAi = false,
+): Promise<PubMedQueryTranslation> {
+  const r = await pubMedRequest<{
+    original_query: string;
+    translated_query: string;
+    translation_mode: string;
+    matched_terms: string[];
+    direct_identifiers: Record<string, string>;
+    warnings: string[];
+  }>("translate-query", { query, use_ai: useAi });
+  return {
+    originalQuery: r.original_query,
+    translatedQuery: r.translated_query,
+    translationMode: r.translation_mode,
+    matchedTerms: r.matched_terms,
+    directIdentifiers: r.direct_identifiers,
+    warnings: r.warnings,
+  };
+}
+
+export async function searchPubMedApi(p: PubMedSearchParams): Promise<PubMedSearchResult> {
+  const r = await pubMedRequest<{
+    total: number;
+    page: number;
+    page_size: number;
+    translated_query: string;
+    items: Record<string, unknown>[];
+  }>("search", {
+    query: p.query,
+    translated_query: p.translatedQuery,
+    year_from: p.yearFrom,
+    year_to: p.yearTo,
+    study_types: p.studyTypes,
+    fulltext_only: p.fulltextOnly,
+    sort: p.sort,
+    page: p.page,
+    page_size: p.pageSize,
+  });
+  if (!Array.isArray(r?.items)) throw new Error(pubMedUnavailable);
+  return {
+    total: r.total,
+    page: r.page,
+    pageSize: r.page_size,
+    translatedQuery: r.translated_query,
+    items: r.items.map(mapPubMedHit),
+  };
+}
+
+async function pubMedJob(path: string, body?: unknown): Promise<PubMedImportJob> {
+  const r = await pubMedRequest<{
+    job_id: string;
+    import_batch_id: string;
+    status: PubMedImportJob["status"];
+    total: number;
+    completed: number;
+    failed: number;
+    items: {
+      pmid: string;
+      source_type: PubMedImportRequestItem["sourceType"];
+      evidence_level: PubMedImportRequestItem["evidenceLevel"];
+      wound_tags: string[] | null;
+      allow_content_upgrade: boolean;
+      status: PubMedImportItemProgress["status"];
+      doc_id: number | null;
+      content_scope: string | null;
+      fulltext_license: string;
+      error: string;
+    }[];
+  }>(path, body);
+  if (
+    !r?.job_id ||
+    !Array.isArray(r.items) ||
+    !r.total ||
+    r.total !== r.items.length ||
+    !["QUEUED", "FETCHING", "COMPLETED", "FAILED"].includes(r.status)
+  ) {
+    throw new Error("未能确认导入进度，请核对知识库。");
+  }
+  const done = r.status === "COMPLETED" || r.status === "FAILED";
+  if (
+    r.items.some((i) => !Object.hasOwn(PUBMED_IMPORT_ITEM_STATUS_LABELS, i.status)) ||
+    (done &&
+      (r.completed !== r.total ||
+        r.failed !== r.items.filter((i) => i.status === "FAILED").length ||
+        r.items.some((i) => i.status === "QUEUED" || i.status === "FETCHING")))
+  ) {
+    throw new Error("批次结果不完整，请刷新知识库核对。");
+  }
+  return {
+    jobId: r.job_id,
+    importBatchId: r.import_batch_id,
+    status: r.status,
+    total: r.total,
+    completed: r.completed,
+    failed: r.failed,
+    items: r.items.map((i) => ({
+      pmid: i.pmid,
+      sourceType: i.source_type,
+      evidenceLevel: i.evidence_level,
+      woundTags: i.wound_tags,
+      allowContentUpgrade: i.allow_content_upgrade,
+      status: i.status,
+      docId: i.doc_id,
+      contentScope: i.content_scope,
+      fulltextLicense: i.fulltext_license,
+      error:
+        i.status !== "FAILED"
+          ? ""
+          : i.error === "任务中断，可重试"
+            ? i.error
+            : "导入失败，请核对 PMID 或稍后重试",
+    })),
+  };
+}
+
+export function importPubMedDocsApi(items: PubMedImportRequestItem[]) {
+  return pubMedJob("import", {
+    async_mode: true,
+    items: items.map((i) => ({
+      pmid: i.pmid,
+      source_type: i.sourceType,
+      evidence_level: i.evidenceLevel,
+      wound_tags: i.woundTags,
+      allow_content_upgrade: i.allowContentUpgrade,
+    })),
+  });
+}
+export const fetchPubMedImportJobApi = (id: string) =>
+  pubMedJob("import-jobs/" + encodeURIComponent(id));
+export const retryPubMedImportJobApi = (id: string) =>
+  pubMedJob("import-jobs/" + encodeURIComponent(id) + "/retry", {});
