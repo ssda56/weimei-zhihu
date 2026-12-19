@@ -4,6 +4,7 @@ from datetime import datetime
 from typing import Any
 
 from sqlalchemy import (
+    DDL,
     Boolean,
     CheckConstraint,
     DateTime,
@@ -15,8 +16,12 @@ from sqlalchemy import (
     String,
     Text,
     UniqueConstraint,
+    event,
 )
+from sqlalchemy.dialects import mysql
+from sqlalchemy.ext.compiler import compiles
 from sqlalchemy.orm import Mapped, mapped_column, relationship, validates
+from sqlalchemy.sql.functions import FunctionElement
 
 from app.models.base import AutoBigInt, Base, now_mysql_naive
 
@@ -511,6 +516,13 @@ class KnowledgeDoc(Base):
     """Independent medical & nanozyme RAG document metadata with sha256 deduplication."""
 
     __tablename__ = "t_knowledge_doc"
+    __table_args__ = (
+        Index("idx_knowledge_doc_status_ver", "status", "content_version", "updated_at"),
+        Index("idx_doc_assertions_version", "assertions_version", "id"),
+    )
+    assertions_version: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default="0"
+    )
 
     id: Mapped[int] = mapped_column(AutoBigInt, primary_key=True, autoincrement=True)
     file_sha256: Mapped[str] = mapped_column(String(64), unique=True, nullable=False)
@@ -545,11 +557,33 @@ class KnowledgeDoc(Base):
     )
 
 
+class _ChunkTimestamp(FunctionElement[datetime]):
+    inherit_cache = True
+
+
+@compiles(_ChunkTimestamp)
+def _chunk_default(element: Any, compiler: Any, **kw: Any) -> str:
+    return "CURRENT_TIMESTAMP"
+
+
+@compiles(_ChunkTimestamp, "mysql")
+def _mysql_chunk_default(element: Any, compiler: Any, **kw: Any) -> str:
+    return "CURRENT_TIMESTAMP(6) ON UPDATE CURRENT_TIMESTAMP(6)"
+
+
 class KnowledgeChunk(Base):
     """Parent-Child medical literature chunk for hybrid retrieval & citation entailment."""
 
     __tablename__ = "t_knowledge_chunk"
-    __table_args__ = (Index("idx_chunk_doc_role", "doc_id", "chunk_role"),)
+    __table_args__ = (
+        Index("idx_chunk_doc_role", "doc_id", "chunk_role"),
+        Index("idx_knowledge_chunk_role_updated", "chunk_role", "updated_at"),
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime().with_variant(mysql.DATETIME(fsp=6), "mysql"),
+        nullable=False,
+        server_default=_ChunkTimestamp(),
+    )
 
     id: Mapped[int] = mapped_column(AutoBigInt, primary_key=True, autoincrement=True)
     doc_id: Mapped[int] = mapped_column(
@@ -568,3 +602,15 @@ class KnowledgeChunk(Base):
     token_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
 
     doc: Mapped["KnowledgeDoc"] = relationship(back_populates="chunks")
+
+
+event.listen(
+    KnowledgeChunk.__table__,
+    "after_create",
+    DDL("""CREATE TRIGGER trg_chunk_version AFTER UPDATE ON t_knowledge_chunk
+BEGIN
+    UPDATE t_knowledge_doc SET content_version = content_version + 1,
+        assertions_version = 0, updated_at = datetime('now', '+8 hours')
+    WHERE id IN (OLD.doc_id, NEW.doc_id);
+END""").execute_if(dialect="sqlite"),
+)

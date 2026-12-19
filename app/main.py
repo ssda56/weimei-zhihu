@@ -1,5 +1,6 @@
 """FastAPI application entrypoint and lifespan manager for 微酶智护 (`weimei-zhihu`)."""
 
+import asyncio
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -12,6 +13,7 @@ from app.api.routes import router as api_router
 from app.core.config import Settings, get_settings
 from app.core.database import DatabaseManager
 from app.core.logging import configure_logging, get_logger
+from app.services.rag.bm25_index import close_bm25_index, get_bm25_index
 from app.services.rag.ingestion import rebuild_knowledge_assertions
 from app.services.seed_service import seed_demo_data_if_empty
 from app.services.telemetry.adapters.mqtt_adapter import MqttTelemetryAdapter
@@ -41,8 +43,8 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     app.state.simulator_adapter = simulator
     app.state.mqtt_adapter = mqtt_adapter
 
+    await asyncio.to_thread(get_bm25_index, settings)
     await mqtt_adapter.start()
-
     if settings.auto_seed_demo_data:
         try:
             await seed_demo_data_if_empty(db, settings)
@@ -51,7 +53,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
 
     try:
         async with db.sessionmaker() as rag_session:
-            rebuilt_chunks = await rebuild_knowledge_assertions(rag_session)
+            rebuilt_chunks = await rebuild_knowledge_assertions(rag_session, only_outdated=True)
             if rebuilt_chunks > 0:
                 logger.info("startup_rag_assertions_healed", updated_chunks=rebuilt_chunks)
     except Exception as exc:
@@ -64,11 +66,13 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         ai_llm_enabled=settings.ai_llm_enabled,
         rag_hybrid_enabled=settings.rag_hybrid_enabled,
     )
-    yield
-
-    await simulator.shutdown_all()
-    await mqtt_adapter.stop()
-    await db.close()
+    try:
+        yield
+    finally:
+        await asyncio.to_thread(close_bm25_index)
+        await simulator.shutdown_all()
+        await mqtt_adapter.stop()
+        await db.close()
     logger.info("weimei_zhihu_stopped")
 
 

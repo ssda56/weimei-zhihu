@@ -5,6 +5,7 @@ __pycache__/
 .mypy_cache/
 .ruff_cache/
 .env
+data/rag_bm25.sqlite3*
 data/*.db
 data/*.db-shm
 data/*.db-wal

@@ -22,7 +22,8 @@ from app.models import Base
 from app.services.alert_service import ALERT_METRIC_VALUE_MAX_LEN, _build_sos_metric_value
 
 V5 = "0005_schema_cleanup_rag_metadata"
-HEAD = "0006_session_flag_check"
+V6 = "0006_session_flag_check"
+HEAD = "0007_rag_index_scalability"
 TABLES = Base.metadata.tables
 sessions = TABLES["t_monitoring_session"]
 readings = TABLES["t_sensor_reading"]
@@ -112,9 +113,30 @@ def _compare_schema(engine: sa.Engine, orm: sa.Engine, revision: str) -> None:
     assert len(tables) == 16
     assert tables == set(expected.get_table_names()) == set(TABLES)
     for name in tables:
-        assert {c["name"]: c["nullable"] for c in actual.get_columns(name)} == {
-            c["name"]: c["nullable"] for c in expected.get_columns(name)
-        }, name
+        columns = {c["name"]: c["nullable"] for c in expected.get_columns(name)}
+        additions = {"t_knowledge_doc": "assertions_version", "t_knowledge_chunk": "updated_at"}
+        if revision in (V5, V6) and name in additions:
+            assert columns.pop(additions[name]) is False
+        assert {c["name"]: c["nullable"] for c in actual.get_columns(name)} == columns, name
+        if revision == HEAD and name in additions:
+            for inspector in (actual, expected):
+                indexes = {
+                    idx["name"]: idx["column_names"]
+                    for idx in inspector.get_indexes(name)
+                    if not idx["unique"]
+                }
+                if name == "t_knowledge_doc":
+                    assert indexes["idx_knowledge_doc_status_ver"] == [
+                        "status",
+                        "content_version",
+                        "updated_at",
+                    ]
+                    assert indexes["idx_doc_assertions_version"] == ["assertions_version", "id"]
+                else:
+                    assert indexes["idx_knowledge_chunk_role_updated"] == [
+                        "chunk_role",
+                        "updated_at",
+                    ]
         assert _foreign_keys(actual, name) == _foreign_keys(expected, name), name
         assert _unique(actual, name) == _unique(expected, name), name
     for table, col in {
@@ -143,6 +165,7 @@ def test_full_chain_and_orm(migration: tuple[Config, sa.Engine], tmp_path: Path)
         "0003_nullable_report_risk_score",
         "0004_sensor_reading_seq_epoch",
         V5,
+        V6,
         HEAD,
     ]
     assert Path(chain[4].path).name == "0005_schema_cleanup_and_rag_metadata.py"
@@ -159,6 +182,8 @@ def test_full_chain_and_orm(migration: tuple[Config, sa.Engine], tmp_path: Path)
                 conn.exec_driver_sql("PRAGMA foreign_keys=ON")
                 _seed(conn)
                 _check_flags(conn)
+        command.downgrade(cfg, V6)
+        _compare_schema(engine, orm, V6)
         command.downgrade(cfg, V5)
         _compare_schema(engine, orm, V5)
     finally:
@@ -326,3 +351,44 @@ def test_ambiguous_active_history_stops_upgrade(
         assert conn.execute(
             sa.select(sessions.c.status, sessions.c.active_flag).order_by(sessions.c.id)
         ).all() == [("ACTIVE", 1), ("ACTIVE", None)]
+
+
+def test_rag_upgrade_preserves_parent_child(migration: tuple[Config, sa.Engine]) -> None:
+    cfg, engine = migration
+    command.upgrade(cfg, V6)
+    with engine.begin() as conn:
+        conn.exec_driver_sql("PRAGMA foreign_keys=ON")
+        conn.exec_driver_sql("""INSERT INTO t_knowledge_doc
+            (file_sha256,title,source_type,evidence_level,wound_tags_json,year,
+             doi_or_ref,status,created_at) VALUES ('sha','title','SOP','LEVEL_2','[]',
+             2025,'','INDEXED',CURRENT_TIMESTAMP)""")
+        conn.exec_driver_sql("""INSERT INTO t_knowledge_chunk
+            (id,doc_id,parent_chunk_id,chunk_role,section_title,page_ref,content,
+             supported_assertions_json,token_count) VALUES
+             (1,1,NULL,'PARENT','','','root','[]',1),(2,1,1,'CHILD','','','text','[]',1)""")
+    for target in (HEAD, V6, HEAD):
+        if target == V6:
+            command.downgrade(cfg, target)
+        else:
+            command.upgrade(cfg, target)
+        with engine.begin() as conn:
+            conn.exec_driver_sql("PRAGMA foreign_keys=ON")
+            assert conn.exec_driver_sql("PRAGMA foreign_key_check").all() == []
+            assert (
+                conn.exec_driver_sql(
+                    "SELECT parent_chunk_id FROM t_knowledge_chunk WHERE id=2"
+                ).scalar_one()
+                == 1
+            )
+            if target == HEAD:
+                version, old = conn.exec_driver_sql(
+                    "SELECT assertions_version, content_version FROM t_knowledge_doc"
+                ).one()
+                assert version == 0
+                conn.exec_driver_sql(
+                    "UPDATE t_knowledge_chunk SET content=content || 'x' WHERE id=2"
+                )
+                assert (
+                    conn.exec_driver_sql("SELECT content_version FROM t_knowledge_doc").scalar_one()
+                    > old
+                )

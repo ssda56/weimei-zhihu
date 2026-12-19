@@ -1,19 +1,25 @@
-"""Offline Chinese medical BM25 index using `jieba` + `rank-bm25`."""
+"""Offline Chinese medical BM25 index using jieba and a local SQLite FTS5 index."""
 
+import asyncio
 import json
 import re
-import zlib
+import sqlite3
+import threading
+from collections import Counter, OrderedDict
+from collections.abc import Iterator, MutableMapping
 from dataclasses import dataclass
+from datetime import datetime
 from functools import lru_cache
+from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 import jieba
-from rank_bm25 import BM25Okapi
-from sqlalchemy import ColumnElement, LargeBinary, String, cast, event, func, select, update
-from sqlalchemy.engine import Connection
+from sqlalchemy import String, cast, event, func, select, true, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import Session
 
+from app.core.config import Settings
 from app.models import KnowledgeChunk, KnowledgeDoc
 from app.models.base import now_mysql_naive
 
@@ -136,6 +142,8 @@ def tokenize_medical_text(text: str) -> list[str]:
             continue
         if _TOKEN_RE.fullmatch(cleaned) and (len(cleaned) > 1 or cleaned.isalnum()):
             tokens.append(cleaned)
+            if cleaned.endswith("倍") and cleaned[:-1].isdigit():
+                tokens.append(cleaned[:-1])
     return tokens
 
 
@@ -166,14 +174,25 @@ class IndexedChildChunk:
 
 @event.listens_for(Session, "before_flush")
 def _touch_documents(session: Session, flush_context: Any, instances: Any) -> None:
-    """Increment once per affected document per flush, atomically across workers."""
+    """Invalidate modified documents, including ORM changes on MySQL without triggers."""
     affected: set[int] = set()
-    for obj in session.new.union(session.dirty).union(session.deleted):
+    dirty = session.dirty
+    outdated = {
+        obj.doc_id for obj in dirty if isinstance(obj, KnowledgeChunk) and session.is_modified(obj)
+    }
+    if outdated and session.get_bind().dialect.name != "sqlite":
+        session.execute(
+            update(KnowledgeDoc).where(KnowledgeDoc.id.in_(outdated)).values(assertions_version=0)
+        )
+    for obj in session.new.union(dirty).union(session.deleted):
         if isinstance(obj, KnowledgeChunk) and obj.doc_id is not None:
+            if obj in dirty and session.get_bind().dialect.name == "sqlite":
+                # The update trigger also touches the previous owner on reassignment.
+                continue
             affected.add(obj.doc_id)
         elif (
             isinstance(obj, KnowledgeDoc)
-            and obj in session.dirty
+            and obj in dirty
             and session.is_modified(obj, include_collections=False)
         ):
             affected.add(obj.id)
@@ -220,106 +239,429 @@ def indexed_child(
     )
 
 
-def _sqlite_crc(conn: Connection) -> None:
-    if not conn.info.get("rag_crc32"):
-        conn.connection.create_function("rag_crc32", 1, zlib.crc32, deterministic=True)
-        conn.info["rag_crc32"] = True
-
-
 async def _probe(session: AsyncSession) -> tuple[Any, ...]:
-    """Only one aggregate row crosses the result boundary, even for out-of-band edits."""
+    """One result row. Both aggregates use only metadata and indexed CHILD keys."""
     c, d = KnowledgeChunk, KnowledgeDoc
-    fields = (d.title, d.wound_tags_json, c.section_title, c.content, c.supported_assertions_json)
-    columns: list[ColumnElement[Any]] = [
-        func.count(c.id),
-        func.coalesce(func.max(c.id), 0),
-        func.coalesce(func.sum(c.id), 0),
-        func.count(d.id.distinct()),
-        func.coalesce(func.sum(d.content_version), 0),
-        func.coalesce(cast(func.max(d.updated_at), String), ""),
-        func.coalesce(func.sum(sum(func.length(f) for f in fields)), 0),
-    ]
-    if session.get_bind().dialect.name == "mysql":
-        columns.append(func.bit_xor(func.crc32(func.concat_ws("|", c.id, *fields))))
-    else:
-        await (await session.connection()).run_sync(_sqlite_crc)
-        joined: ColumnElement[str] = cast(c.id, String)
-        for field in fields:
-            joined = joined + "|" + field
-        columns.append(func.sum(func.rag_crc32(cast(joined, LargeBinary))))
-    stmt = (
-        select(*columns)
-        .select_from(c)
-        .join(d, c.doc_id == d.id)
-        .where(c.chunk_role == "CHILD", d.status == "INDEXED")
+    children = (
+        select(
+            func.count().label("n"),
+            func.coalesce(func.max(c.id), 0).label("last_id"),
+            func.max(c.updated_at).label("stamp"),
+        )
+        .where(c.chunk_role == "CHILD")
+        .subquery()
     )
+    docs = (
+        select(
+            func.count().label("n"),
+            func.coalesce(func.max(d.id), 0).label("last_id"),
+            func.coalesce(func.sum(d.id), 0).label("ids"),
+            func.coalesce(func.sum(d.content_version), 0).label("versions"),
+            func.coalesce(cast(func.max(d.updated_at), String), "").label("stamp"),
+        )
+        .where(d.status == "INDEXED")
+        .subquery()
+    )
+    stmt = select(docs, children).select_from(docs.join(children, true()))
     return tuple((await session.execute(stmt)).one())
 
 
-class MedicalBM25Index:
-    """Zero-network offline BM25 index over `t_knowledge_chunk(chunk_role='CHILD')`."""
+_SCHEMA_VERSION = "1"
+_SCHEMA = """
+CREATE TABLE IF NOT EXISTS index_meta(key TEXT PRIMARY KEY,value TEXT);
+CREATE TABLE IF NOT EXISTS indexed_docs(
+ doc_id INTEGER PRIMARY KEY, content_version INTEGER, updated_at TEXT, chunk_count INTEGER,
+ title TEXT, source_type TEXT, evidence_level TEXT, year INTEGER,
+ doi_or_ref TEXT, wound_tags_json TEXT);
+CREATE TABLE IF NOT EXISTS indexed_chunks(
+ chunk_id INTEGER PRIMARY KEY,doc_id INTEGER,parent_chunk_id INTEGER,section_title TEXT,
+ page_ref TEXT,content TEXT,supported_assertions_json TEXT);
+CREATE INDEX IF NOT EXISTS idx_indexed_chunks_doc ON indexed_chunks(doc_id);
+CREATE VIRTUAL TABLE IF NOT EXISTS chunks_fts USING fts5(
+ chunk_id UNINDEXED,tokens,tokenize="unicode61 remove_diacritics 0 tokenchars '%._-'");
+"""
 
-    def __init__(self) -> None:
-        self._items: list[IndexedChildChunk] = []
-        self._items_by_id: dict[int, IndexedChildChunk] = {}
-        self._bm25: BM25Okapi | None = None
-        self._fingerprint: tuple[Any, ...] = ()
+_ITEM_SQL = """
+SELECT c.chunk_id,c.doc_id,c.parent_chunk_id,d.title,d.source_type,d.evidence_level,
+ d.year,d.doi_or_ref,d.wound_tags_json,c.section_title,c.page_ref,c.content,
+ c.supported_assertions_json,f.tokens
+FROM indexed_chunks c JOIN indexed_docs d ON d.doc_id=c.doc_id
+JOIN chunks_fts f ON f.rowid=c.chunk_id
+"""
+
+
+def _item(row: sqlite3.Row) -> IndexedChildChunk:
+    return IndexedChildChunk(
+        row[0],
+        row[1],
+        row[2],
+        row[3],
+        row[4],
+        row[5],
+        row[6],
+        row[7],
+        _strings(row[8]),
+        row[9],
+        row[10],
+        row[11],
+        _strings(row[12]),
+        row[13].split(),
+    )
+
+
+class _ItemLookup(MutableMapping[int, IndexedChildChunk]):
+    """Read through by id. Only explicit overrides and evictions occupy Python memory."""
+
+    def __init__(self, index: "MedicalBM25Index") -> None:
+        self.index = index
+        self.overrides: OrderedDict[int, IndexedChildChunk | None] = OrderedDict()
+
+    def __getitem__(self, key: int) -> IndexedChildChunk:
+        if key in self.overrides:
+            item = self.overrides[key]
+            if item is None:
+                raise KeyError(key)
+            return item
+        with self.index._read_lock:
+            row = self.index._reader.execute(_ITEM_SQL + " WHERE c.chunk_id=?", (key,)).fetchone()
+        if row is None:
+            raise KeyError(key)
+        return _item(row)
+
+    def _remember(self, key: int, value: IndexedChildChunk | None) -> None:
+        self.overrides[key] = value
+        if len(self.overrides) > 256:
+            self.overrides.popitem(last=False)
+
+    def __setitem__(self, key: int, value: IndexedChildChunk) -> None:
+        # Restoring an evicted snapshot should not pin another copy of its text.
+        self.overrides.pop(key, None)
+        if self.get(key) != value:
+            self._remember(key, value)
+
+    def __delitem__(self, key: int) -> None:
+        if key not in self:
+            raise KeyError(key)
+        self._remember(key, None)
+
+    def __iter__(self) -> Iterator[int]:
+        with self.index._read_lock:
+            for (key,) in self.index._reader.execute("SELECT chunk_id FROM indexed_chunks"):
+                if key not in self.overrides:
+                    yield key
+        yield from (k for k, v in self.overrides.items() if v is not None)
+
+    def __len__(self) -> int:
+        return sum(1 for _ in self) if self.overrides else self.index._count()
+
+
+def _open_index(path: str) -> sqlite3.Connection:
+    conn = sqlite3.connect(path, timeout=60, check_same_thread=False)
+    conn.row_factory = sqlite3.Row
+    try:
+        tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        if (
+            tables
+            and "index_meta" not in tables
+            and not tables.intersection({"indexed_docs", "chunks_fts"})
+        ):
+            raise ValueError("Refusing to replace a non-index SQLite database")
+        conn.execute("PRAGMA journal_mode=WAL")
+        if tables:
+            meta = dict(conn.execute("SELECT key,value FROM index_meta"))
+            if (
+                meta.get("schema_version") != _SCHEMA_VERSION
+                or not {"indexed_docs", "indexed_chunks", "chunks_fts"} <= tables
+            ):
+                raise sqlite3.DatabaseError("Incompatible FTS schema")
+            if "fingerprint" in meta:
+                try:
+                    fp = json.loads(meta["fingerprint"])
+                    if not isinstance(fp, list) or len(fp) != 8:
+                        raise ValueError
+                    for number in (0, 1, 2, 3, 5, 6):
+                        int(fp[number])
+                    if fp[7] != "None":
+                        datetime.fromisoformat(fp[7])
+                except (ValueError, TypeError) as exc:
+                    raise sqlite3.DatabaseError("Invalid index fingerprint") from exc
+            conn.execute(_ITEM_SQL + " LIMIT 0")
+        else:
+            with conn:
+                conn.executescript("BEGIN IMMEDIATE;" + _SCHEMA)
+                conn.execute(
+                    "INSERT OR IGNORE INTO index_meta VALUES('schema_version',?)",
+                    (_SCHEMA_VERSION,),
+                )
+        return conn
+    except BaseException:
+        conn.close()
+        raise
+
+
+def _connect(path: str) -> sqlite3.Connection:
+    if path == ":memory:":
+        return _open_index(path)
+    file = Path(path)
+    file.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        return _open_index(path)
+    except sqlite3.DatabaseError as exc:
+        # Never treat lock contention, permissions, or a full disk as corruption.
+        if getattr(exc, "sqlite_errorcode", None) not in (
+            None,
+            sqlite3.SQLITE_CORRUPT,
+            sqlite3.SQLITE_NOTADB,
+            sqlite3.SQLITE_ERROR,
+        ):
+            raise
+        backup = file.with_name(f"{file.name}.invalid-{uuid4().hex}")
+        for suffix in ("", "-wal", "-shm"):
+            old = Path(path + suffix)
+            if old.exists():
+                old.rename(str(backup) + suffix)
+        return _open_index(path)
+
+
+class MedicalBM25Index:
+    """A derived FTS5 snapshot. WAL readers see the previous generation until commit."""
+
+    def __init__(self, path: Path | str = ":memory:") -> None:
+        self.path = str(path)
+        self._sync_lock = asyncio.Lock()
+        self._write_lock = threading.RLock()
+        self._writer = _connect(self.path)
+        self._read_lock = threading.RLock()
+        if self.path == ":memory:":
+            self._reader = self._writer
+            self._read_lock = self._write_lock
+        else:
+            self._reader = sqlite3.connect(self.path, check_same_thread=False)
+            self._reader.row_factory = sqlite3.Row
+        self._items_by_id = _ItemLookup(self)
+
+    def close(self) -> None:
+        with self._write_lock, self._read_lock:
+            self._reader.close()
+            if self._writer is not self._reader:
+                self._writer.close()
 
     def clear(self) -> None:
-        self._items = []
-        self._items_by_id = {}
-        self._bm25 = None
-        self._fingerprint = ()
+        with self._write_lock, self._writer:
+            for table in ("chunks_fts", "indexed_chunks", "indexed_docs"):
+                self._writer.execute(f"DELETE FROM {table}")
+            self._writer.execute("DELETE FROM index_meta WHERE key='fingerprint'")
+            self._items_by_id.overrides.clear()
+
+    @property
+    def _fingerprint(self) -> tuple[Any, ...]:
+        with self._read_lock:
+            return self._read_fp(self._reader)
+
+    @staticmethod
+    def _read_fp(conn: sqlite3.Connection) -> tuple[Any, ...]:
+        row = conn.execute("SELECT value FROM index_meta WHERE key='fingerprint'").fetchone()
+        return tuple(json.loads(row[0])) if row else ()
+
+    def _count(self) -> int:
+        with self._read_lock:
+            return int(
+                self._reader.execute(
+                    "SELECT COALESCE(SUM(chunk_count),0) FROM indexed_docs"
+                ).fetchone()[0]
+            )
 
     def get_item_by_chunk_id(self, chunk_id: int) -> IndexedChildChunk | None:
-        """Return an indexed CHILD chunk snapshot by its database `chunk_id`."""
         return self._items_by_id.get(chunk_id)
 
+    def _remove(self, ids: set[int]) -> None:
+        with self._write_lock:
+            args = [(i,) for i in ids]
+            self._writer.executemany(
+                """DELETE FROM chunks_fts WHERE rowid IN
+                (SELECT chunk_id FROM indexed_chunks WHERE doc_id=?)""",
+                args,
+            )
+            self._writer.executemany("DELETE FROM indexed_chunks WHERE doc_id=?", args)
+            self._writer.executemany("DELETE FROM indexed_docs WHERE doc_id=?", args)
+
+    def _write_batch(self, docs: list[KnowledgeDoc], chunks: list[KnowledgeChunk]) -> None:
+        by_id = {d.id: d for d in docs}
+        counts = Counter(c.doc_id for c in chunks)
+        tokens = []
+        for c in chunks:
+            item = indexed_child(c, by_id[c.doc_id], tokenize=True)
+            tokens.append((c.id, c.id, " ".join(item.tokens)))
+        with self._write_lock:
+            self._writer.executemany(
+                "INSERT INTO indexed_docs VALUES(?,?,?,?,?,?,?,?,?,?)",
+                (
+                    (
+                        d.id,
+                        d.content_version,
+                        str(d.updated_at),
+                        counts[d.id],
+                        d.title,
+                        d.source_type,
+                        d.evidence_level,
+                        d.year,
+                        d.doi_or_ref,
+                        d.wound_tags_json,
+                    )
+                    for d in docs
+                ),
+            )
+            self._writer.executemany(
+                "INSERT INTO indexed_chunks VALUES(?,?,?,?,?,?,?)",
+                (
+                    (
+                        c.id,
+                        c.doc_id,
+                        c.parent_chunk_id,
+                        c.section_title,
+                        c.page_ref,
+                        c.content,
+                        c.supported_assertions_json,
+                    )
+                    for c in chunks
+                ),
+            )
+            self._writer.executemany(
+                "INSERT INTO chunks_fts(rowid,chunk_id,tokens) VALUES(?,?,?)", tokens
+            )
+
+    def _begin(self) -> tuple[tuple[Any, ...], dict[int, tuple[int, str]], dict[int, int]]:
+        with self._write_lock:
+            self._writer.execute("BEGIN IMMEDIATE")
+            rows = self._writer.execute(
+                "SELECT doc_id,content_version,updated_at,chunk_count FROM indexed_docs"
+            ).fetchall()
+            return (
+                self._read_fp(self._writer),
+                {r[0]: (r[1], r[2]) for r in rows},
+                {r[0]: r[3] for r in rows},
+            )
+
+    def _finish(self, fp: tuple[Any, ...] | None) -> None:
+        with self._write_lock:
+            if fp is None:
+                self._writer.rollback()
+                return
+            with self._writer:
+                self._writer.execute(
+                    "INSERT OR REPLACE INTO index_meta VALUES('fingerprint',?)", (json.dumps(fp),)
+                )
+            self._items_by_id.overrides.clear()
+
+    def _matching_count(self, fp: tuple[Any, ...]) -> int | None:
+        with self._read_lock:
+            return self._count() if fp == self._fingerprint else None
+
     async def sync_from_db(self, session: AsyncSession, *, force: bool = False) -> int:
-        """Synchronize the BM25 index from DB if chunks/assertions changed or `force=True`."""
-        fp = await _probe(session)
-        count = int(fp[0])
-        if not force and fp == self._fingerprint and (self._bm25 is not None or count == 0):
-            return count
+        raw = await _probe(session)
+        fp = tuple(str(x) for x in raw)
+        if not force and (self._reader is not self._writer or not self._sync_lock.locked()):
+            count = await asyncio.to_thread(self._matching_count, fp)
+            if count is not None:
+                return count
+        async with self._sync_lock:
+            try:
+                previous, local, counts = await asyncio.to_thread(self._begin)
+                if force or previous != fp:
+                    await self._refresh(session, previous, local, counts, fp, force)
+                await asyncio.to_thread(self._finish, fp)
+            except BaseException:
+                await asyncio.to_thread(self._finish, None)
+                raise
+            return await asyncio.to_thread(self._count)
+
+    async def _refresh(
+        self,
+        session: AsyncSession,
+        previous: tuple[Any, ...],
+        local: dict[int, tuple[int, str]],
+        counts: dict[int, int],
+        fp: tuple[Any, ...],
+        force: bool,
+    ) -> None:
+        d, c = KnowledgeDoc, KnowledgeChunk
         rows = await session.execute(
-            select(KnowledgeChunk, KnowledgeDoc)
-            .join(KnowledgeDoc, KnowledgeChunk.doc_id == KnowledgeDoc.id)
-            .where(KnowledgeChunk.chunk_role == "CHILD", KnowledgeDoc.status == "INDEXED")
-            .order_by(KnowledgeChunk.id)
-            .execution_options(populate_existing=True)
+            select(d.id, d.content_version, d.updated_at).where(d.status == "INDEXED")
         )
-        items = [indexed_child(chunk, doc, tokenize=True) for chunk, doc in rows]
-        corpus = [item.tokens or ["empty"] for item in items]
-        self._items = items
-        self._items_by_id = {item.chunk_id: item for item in items}
-        self._bm25 = BM25Okapi(corpus) if corpus else None
-        self._fingerprint = fp
-        return count
+        current = {key: (version, str(stamp)) for key, version, stamp in rows}
+        dirty = {key for key, value in current.items() if force or local.get(key) != value}
+        deleted = local.keys() - current.keys()
+        if previous and session.get_bind().dialect.name == "mysql" and previous[-1] != "None":
+            newer = (
+                select(c.doc_id)
+                .where(c.chunk_role == "CHILD", c.updated_at > datetime.fromisoformat(previous[-1]))
+                .distinct()
+            )
+            dirty.update(set(current).intersection(await session.scalars(newer)))
+        # Raw deletes have no timestamp. Reconcile per-document counts from the
+        # (doc_id, chunk_role) covering index when the global cardinality changes.
+        if previous and (
+            int(fp[5]) < int(previous[5])
+            or (previous[5:7] != fp[5:7] and not (current.keys() - local.keys()))
+        ):
+            totals = dict(
+                (
+                    await session.execute(
+                        select(c.doc_id, func.count())
+                        .where(c.chunk_role == "CHILD")
+                        .group_by(c.doc_id)
+                    )
+                ).all()
+            )
+            dirty.update(key for key in current if counts.get(key) != totals.get(key, 0))
+        await asyncio.to_thread(self._remove, deleted | dirty)
+        ids = sorted(dirty)
+        for start in range(0, len(ids), 25):
+            batch = ids[start : start + 25]
+            docs = list(
+                await session.scalars(
+                    select(d)
+                    .where(d.id.in_(batch), d.status == "INDEXED")
+                    .execution_options(populate_existing=True)
+                )
+            )
+            chunks = list(
+                await session.scalars(
+                    select(c)
+                    .where(c.doc_id.in_([doc.id for doc in docs]), c.chunk_role == "CHILD")
+                    .execution_options(populate_existing=True)
+                )
+            )
+            await asyncio.to_thread(self._write_batch, docs, chunks)
 
     def search(
-        self,
-        query: str,
-        *,
-        wound_type: str | None = None,
-        top_k: int = 10,
+        self, query: str, *, wound_type: str | None = None, top_k: int = 10
     ) -> list[tuple[IndexedChildChunk, float]]:
-        """Score CHILD chunks using BM25 + gated medical acronym & wound-type boosts."""
-        if not self._items or self._bm25 is None:
+        unique_q_tokens = list(dict.fromkeys(_query_tokens(query)))
+        if not unique_q_tokens or top_k <= 0:
             return []
-
-        q_tokens = _query_tokens(query)
-        if not q_tokens:
-            return []
-
-        unique_q_tokens = list(dict.fromkeys(q_tokens))
-        raw_scores = self._bm25.get_scores(q_tokens)
+        match = " OR ".join('"' + token.replace('"', '""') + '"' for token in unique_q_tokens)
+        # FTS5 rank defaults to bm25(chunks_fts). Materialize only rowids and
+        # ranks first so that the full text is fetched for at most M candidates.
+        with self._read_lock:
+            rows = self._reader.execute(
+                """
+                WITH hits AS MATERIALIZED (
+                  SELECT rowid,rank FROM chunks_fts WHERE chunks_fts MATCH ?
+                  ORDER BY rank LIMIT ?
+                )
+                """
+                + _ITEM_SQL.replace("f.tokens", "f.tokens,h.rank")
+                + " JOIN hits h ON h.rowid=c.chunk_id ORDER BY h.rank",
+                (match, max(top_k * 8, 80)),
+            ).fetchall()
         wound_upper = wound_type.upper() if wound_type else None
         q_lower = query.lower()
         active_acronyms = [(term, pat) for term, pat in _KEY_BIOMED_ACRONYMS if pat.search(q_lower)]
-
         scored: list[tuple[IndexedChildChunk, float]] = []
-        for item, base_score in zip(self._items, raw_scores, strict=True):
-            bm25_raw = max(0.0, float(base_score))
+        for row in rows:
+            item = _item(row)
+            bm25_raw = max(0.0, -float(row[-1]))
             item_token_set = set(item.tokens)
             matched_tokens = [tok for tok in unique_q_tokens if tok in item_token_set]
 
@@ -329,10 +671,10 @@ class MedicalBM25Index:
                 if pat.search(text_lower):
                     acronym_boost += 0.6
 
-            # Small-corpus BM25Okapi IDF can clamp to 0 when df >= N/2; recover real token hits
+            # FTS5 floors common-term IDF at 1e-6. Recover overlap
             # strictly when genuine vocabulary tokens overlap.
             small_corpus_overlap = 0.0
-            if bm25_raw == 0.0 and matched_tokens:
+            if bm25_raw < 0.001 and matched_tokens:
                 meaningful_hits = [tok for tok in matched_tokens if len(tok) >= 2]
                 if meaningful_hits:
                     small_corpus_overlap = round(
@@ -354,9 +696,23 @@ class MedicalBM25Index:
         return scored[:top_k]
 
 
-_global_bm25_index = MedicalBM25Index()
+_global_bm25_index: MedicalBM25Index | None = None
 
 
-def get_bm25_index() -> MedicalBM25Index:
-    """Return the shared in-process BM25 index instance."""
+def get_bm25_index(settings: Settings | None = None) -> MedicalBM25Index:
+    """Use the configured lifespan index, or a private memory database for tests."""
+    global _global_bm25_index
+    path = (
+        str(settings.rag_bm25_index_path) if settings and settings.app_env != "test" else ":memory:"
+    )
+    if _global_bm25_index is None or (settings and path != _global_bm25_index.path):
+        close_bm25_index()
+        _global_bm25_index = MedicalBM25Index(path)
     return _global_bm25_index
+
+
+def close_bm25_index() -> None:
+    global _global_bm25_index
+    if _global_bm25_index is not None:
+        _global_bm25_index.close()
+        _global_bm25_index = None

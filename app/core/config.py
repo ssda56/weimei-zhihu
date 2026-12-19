@@ -53,6 +53,7 @@ class Settings(BaseSettings):
     ai_max_repair_retries: int = 1
 
     # Independent Medical RAG Module (auto-falls back to offline BM25 when embedding unset)
+    rag_bm25_index_path: Path = Path("./data/rag_bm25.sqlite3")
     qdrant_local_path: Path = Path("./data/qdrant")
     qdrant_collection: str = "weimei_medical_chunks"
     embedding_base_url: str | None = "https://dashscope.aliyuncs.com/compatible-mode/v1"

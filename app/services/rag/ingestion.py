@@ -7,7 +7,7 @@ import re
 from dataclasses import dataclass
 
 import httpx
-from sqlalchemy import func, select
+from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import Settings, get_settings
@@ -142,24 +142,60 @@ def _extract_assertions(chunk_text: str) -> list[str]:
     return assertions or ([_strip_list_prefix(chunk_text)[:180]] if chunk_text.strip() else [])
 
 
-async def rebuild_knowledge_assertions(session: AsyncSession) -> int:
-    """Idempotently rebuild `supported_assertions_json` for all chunks and refresh BM25."""
-    chunks = list(
-        (await session.scalars(select(KnowledgeChunk).order_by(KnowledgeChunk.id.asc()))).all()
-    )
-    updated_count = 0
-    for chunk in chunks:
-        rebuilt_json = json.dumps(_extract_assertions(chunk.content), ensure_ascii=False)
-        if chunk.supported_assertions_json != rebuilt_json:
-            chunk.supported_assertions_json = rebuilt_json
-            updated_count += 1
+CURRENT_ASSERTIONS_VERSION = 2
 
-    if updated_count > 0:
+
+async def rebuild_knowledge_assertions(
+    session: AsyncSession, *, only_outdated: bool = False
+) -> int:
+    """Checkpoint completed documents and bound chunk memory even for large papers."""
+    last_doc = updated = 0
+    while True:
+        # A repaired batch leaves the version range, so the next range scan
+        # starts at the first remaining stale id without OFFSET or skipped rows.
+        stmt = select(KnowledgeDoc.id)
+        if only_outdated:
+            stmt = stmt.where(
+                KnowledgeDoc.assertions_version < CURRENT_ASSERTIONS_VERSION
+            ).order_by(KnowledgeDoc.assertions_version, KnowledgeDoc.id)
+        else:
+            stmt = stmt.where(KnowledgeDoc.id > last_doc).order_by(KnowledgeDoc.id)
+        ids = list(await session.scalars(stmt.limit(25)))
+        if not ids:
+            break
+        last_doc = ids[-1]
+        last_chunk = 0
+        while True:
+            chunks = (
+                await session.scalars(
+                    select(KnowledgeChunk)
+                    .where(KnowledgeChunk.doc_id.in_(ids), KnowledgeChunk.id > last_chunk)
+                    .order_by(KnowledgeChunk.id)
+                    .limit(256)
+                )
+            ).all()
+            if not chunks:
+                break
+            for chunk in chunks:
+                rebuilt = json.dumps(_extract_assertions(chunk.content), ensure_ascii=False)
+                if chunk.supported_assertions_json != rebuilt:
+                    chunk.supported_assertions_json = rebuilt
+                    updated += 1
+            last_chunk = chunks[-1].id
+            await session.flush()
+        await session.execute(
+            update(KnowledgeDoc)
+            .where(
+                KnowledgeDoc.id.in_(ids),
+                KnowledgeDoc.assertions_version < CURRENT_ASSERTIONS_VERSION,
+            )
+            .values(assertions_version=CURRENT_ASSERTIONS_VERSION)
+        )
         await session.commit()
-        await get_bm25_index().sync_from_db(session, force=True)
-        logger.info("rag_assertions_rebuilt", updated_chunks=updated_count)
-
-    return updated_count
+    if updated:
+        await get_bm25_index().sync_from_db(session)
+        logger.info("rag_assertions_rebuilt", updated_chunks=updated)
+    return updated
 
 
 def _split_into_parent_child(
@@ -375,6 +411,7 @@ async def ingest_document(
         wound_tags_json=json.dumps(metadata.wound_tags or [], ensure_ascii=False),
         year=metadata.year,
         doi_or_ref=metadata.doi_or_ref.strip(),
+        assertions_version=CURRENT_ASSERTIONS_VERSION,
         status="INDEXING",
     )
     session.add(doc)
@@ -422,7 +459,7 @@ async def ingest_document(
     await session.commit()
 
     # Refresh offline BM25 index
-    await get_bm25_index().sync_from_db(session, force=True)
+    await get_bm25_index(active_settings).sync_from_db(session)
 
     # Optionally index into embedded Qdrant when hybrid embedding key is configured
     if active_settings.rag_hybrid_enabled:
