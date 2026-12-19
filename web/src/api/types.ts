@@ -599,7 +599,14 @@ export const PUBMED_TAG_LABELS: Record<string, string> = {
   LACS: "壳聚糖",
 };
 
+export type PubMedTranslationFallbackReason =
+  | "ai_timeout"
+  | "ai_service_error"
+  | "ai_invalid_response"
+  | "dictionary_uncovered";
+
 export interface PubMedQueryTranslation {
+  fallbackReason?: PubMedTranslationFallbackReason | null;
   originalQuery: string;
   translatedQuery: string;
   translationMode: string;

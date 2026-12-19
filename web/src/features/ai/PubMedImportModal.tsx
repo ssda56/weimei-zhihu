@@ -15,7 +15,7 @@ import {
   type PubMedSearchResult,
 } from "@/api/types";
 import { Button, Dialog } from "@/components/ui/Primitives";
-import { PubMedSearchForm } from "./PubMedSearchForm";
+import { GENERATING_QUERY, PubMedSearchForm } from "./PubMedSearchForm";
 import { canImport, PubMedArticleCard, suggestion } from "./PubMedArticleCard";
 import { EvidenceScope } from "./AcademicInfo";
 
@@ -119,6 +119,7 @@ export function PubMedImportModal({
   }
   async function search(request: PubMedSearchParams) {
     reset();
+    setBusy((current) => current === GENERATING_QUERY ? "正在检索 PubMed…" : current);
     const data = await searchPubMedApi(request);
     setParams(request);
     setResult(data);
@@ -219,7 +220,7 @@ export function PubMedImportModal({
   return (
     <Dialog open title="从 PubMed 导入" maxWidth="max-w-5xl" closeDisabled={locked} onClose={close}>
       <div className="text-xs space-y-3 tabular-nums accent-brand">
-        {busy && (
+        {busy && busy !== GENERATING_QUERY && (
           <p role="status" className="text-brand">
             {busy}
           </p>
@@ -250,7 +251,12 @@ export function PubMedImportModal({
           </div>
         )}
         <fieldset disabled={!!busy || running} className="space-y-3 min-w-0">
-          <PubMedSearchForm run={run} search={search} reset={reset} />
+          <PubMedSearchForm
+            generating={busy === GENERATING_QUERY}
+            run={run}
+            search={search}
+            reset={reset}
+          />
           {job && (
             <Progress
               job={job}

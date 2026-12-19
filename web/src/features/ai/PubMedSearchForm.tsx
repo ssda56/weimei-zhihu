@@ -1,13 +1,33 @@
 import { useState } from "react";
-import { Search, Languages } from "lucide-react";
+import { Search, Languages, Loader2 } from "lucide-react";
 import { translatePubMedQueryApi } from "@/api/service";
 import {
   PUBMED_STUDY_TYPE_LABELS,
   PUBMED_TRANSLATION_LABELS,
   type PubMedQueryTranslation,
   type PubMedSearchParams,
+  type PubMedTranslationFallbackReason,
 } from "@/api/types";
 import { Button } from "@/components/ui/Primitives";
+
+export const GENERATING_QUERY = "正在生成英文检索式…";
+
+const fallbackMessages: Record<PubMedTranslationFallbackReason, string> = {
+  ai_timeout: "AI 辅助转换超时。",
+  ai_service_error: "AI 辅助转换服务暂时不可用。",
+  ai_invalid_response: "AI 返回的检索式无效。",
+  dictionary_uncovered: "医学词典未覆盖输入的术语。",
+};
+
+function generationError(message: string, retained: boolean) {
+  return new Error(
+    [
+      message,
+      retained ? "已保留当前检索式。" : "",
+      message.includes("请重新生成") ? "" : "请重新生成。",
+    ].filter(Boolean).join(" "),
+  );
+}
 
 const field =
   "border border-hairline rounded-lg bg-surface focus:border-brand outline-none px-2 py-1.5";
@@ -17,10 +37,12 @@ type Filters = Pick<
 >;
 
 export function PubMedSearchForm({
+  generating,
   search,
   reset,
   run,
 }: {
+  generating: boolean;
   search: (params: PubMedSearchParams) => Promise<void>;
   reset: () => void;
   run: (label: string, task: () => Promise<void>) => void;
@@ -28,6 +50,8 @@ export function PubMedSearchForm({
   const [query, setQuery] = useState("");
   const [preview, setPreview] = useState<PubMedQueryTranslation>();
   const [expression, setExpression] = useState("");
+  const [manualEdited, setManualEdited] = useState(false);
+  const [retryGeneration, setRetryGeneration] = useState(false);
   const [ai, setAi] = useState(false);
   const [filters, setFilters] = useState<Filters>({
     sort: "relevance",
@@ -41,16 +65,40 @@ export function PubMedSearchForm({
   function clear() {
     setPreview(undefined);
     setExpression("");
+    setManualEdited(false);
+    setRetryGeneration(false);
     reset();
   }
   function submit(onlyTranslate: boolean) {
-    run(onlyTranslate ? "正在生成检索式…" : "正在检索 PubMed…", async () => {
+    const translate = !preview || onlyTranslate;
+    run(translate ? GENERATING_QUERY : "正在检索 PubMed…", async () => {
       let term = expression.trim().replace(/\s+/g, " ");
-      if (!preview || onlyTranslate) {
-        const result = await translatePubMedQueryApi(query.trim(), ai);
+      if (translate) {
+        let result: PubMedQueryTranslation;
+        try {
+          result = await translatePubMedQueryApi(query.trim(), ai);
+        } catch (error) {
+          setRetryGeneration(true);
+          const message = error instanceof Error && !(error instanceof TypeError)
+            ? error.message
+            : "检索式生成服务暂时不可用。";
+          throw generationError(message, !!term);
+        }
+        const nextTerm = result.translatedQuery.trim();
+        const aiFailed = result.fallbackReason?.startsWith("ai_");
+        if (!nextTerm || (aiFailed && term)) {
+          setRetryGeneration(true);
+          const message =
+            result.warnings[0]?.trim() ||
+            (result.fallbackReason && fallbackMessages[result.fallbackReason]) ||
+            "未生成有效的英文检索式。";
+          throw generationError(message, !!term);
+        }
+        setRetryGeneration(false);
         setPreview(result);
-        setExpression(result.translatedQuery);
-        term = result.translatedQuery.trim();
+        setExpression(nextTerm);
+        setManualEdited(false);
+        term = nextTerm;
       }
       if (onlyTranslate) return;
       if (!term) throw new Error("请补充英文检索式后再检索。");
@@ -65,6 +113,11 @@ export function PubMedSearchForm({
       });
     });
   }
+  function regenerate() {
+    reset();
+    submit(true);
+  }
+  const aiFallback = preview?.fallbackReason?.startsWith("ai_");
   return (
     <form
       className="space-y-2"
@@ -96,7 +149,7 @@ export function PubMedSearchForm({
             checked={ai}
             onChange={(e) => {
               setAi(e.target.checked);
-              clear();
+              reset();
             }}
           />{" "}
           AI 辅助转换
@@ -105,24 +158,27 @@ export function PubMedSearchForm({
           type="button"
           size="sm"
           variant="secondary"
-          disabled={!query.trim()}
-          onClick={() => {
-            reset();
-            submit(true);
-          }}
+          disabled={generating || !query.trim()}
+          onClick={regenerate}
         >
-          <Languages size={15} />
-          生成英文检索式
+          {generating ? <Loader2 size={15} className="animate-spin" /> : <Languages size={15} />}
+          {generating ? "生成中…" : "生成英文检索式"}
         </Button>
         <Button type="submit" size="sm" disabled={!query.trim()}>
           <Search size={15} />
           {preview ? "按当前检索式检索" : "检索"}
         </Button>
       </div>
+      {generating && (
+        <p role="status" aria-busy="true" className="text-brand">
+          {ai ? "正在通过 AI 生成英文检索式，请稍候…" : GENERATING_QUERY}
+        </p>
+      )}
       {preview && (
         <details open className="bg-subtle rounded-xl p-2">
           <summary className="cursor-pointer text-brand">
             检索式预览 · {PUBMED_TRANSLATION_LABELS[preview.translationMode] ?? "医学词转换"}
+            {manualEdited && " · 已手动编辑"}
             {[...new Set(preview.matchedTerms)].map((term) => (
               <span key={term} className="inline-block ml-2 bg-brand-soft px-2 rounded-full">
                 {term}
@@ -137,17 +193,29 @@ export function PubMedSearchForm({
             value={expression}
             onChange={(e) => {
               setExpression(e.target.value);
+              setManualEdited(true);
               reset();
             }}
           />
-          {preview.warnings.length > 0 && (
-            <p className="text-amber-800">部分术语未覆盖，请核对检索式。</p>
-          )}
           {preview.translationMode === "direct_identifier" &&
             expression === preview.translatedQuery && (
               <p>按标识符直接定位文献，不应用关键词筛选条件。</p>
             )}
         </details>
+      )}
+      {!generating && (retryGeneration || aiFallback || !!preview?.warnings.length) && (
+        <div className="space-y-1 rounded-lg bg-amber-50 p-2 text-amber-900">
+          {aiFallback && <strong>AI 转换未完成，已采用医学词典结果，请核对检索范围。</strong>}
+          {preview?.warnings.map((warning, index) => <p key={index}>{warning}</p>)}
+          {aiFallback && preview?.fallbackReason && !preview.warnings.length && (
+            <p>{fallbackMessages[preview.fallbackReason]}</p>
+          )}
+          {(retryGeneration || aiFallback) && (
+            <Button type="button" size="xs" variant="outline" onClick={regenerate}>
+              重新生成
+            </Button>
+          )}
+        </div>
       )}
       <div className="flex items-center gap-2 flex-wrap">
         <span>发表年份</span>
