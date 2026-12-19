@@ -18,6 +18,7 @@ from app.services.rag.schemas import (
     PubMedSearch,
     PubMedTranslation,
     RagProgress,
+    RetrievalResult,
     VectorCleanupResult,
     VectorReindexResult,
 )
@@ -74,12 +75,10 @@ class RagSearchRequest(BaseModel):
     mode: Literal["HYBRID", "BM25_ONLY"] | None = None
 
 
-class RagSearchResponse(BaseModel):
+class RagSearchResponse(RetrievalResult):
     """Structured RAG search result with retrieval mode and latency."""
 
-    mode: str
     latency_ms: int
-    hits: list[LiteratureEvidence] = Field(default_factory=list)
 
 
 __all__ = [

@@ -334,26 +334,47 @@ class LocalQdrantVectorStore:
             self._last_error.set(f"向量索引失败（{type(exc).__name__}）")
             return False
 
+    async def search_many(
+        self,
+        queries: list[str],
+        *,
+        top_k: int = 10,
+        transport: httpx.AsyncBaseTransport | None = None,
+    ) -> list[tuple[int, float]]:
+        unique = list(dict.fromkeys(q.strip() for q in queries if q.strip()))
+        if not unique:
+            return []
+        return await self.search(unique, top_k=top_k, transport=transport)
+
     async def search(
-        self, query: str, *, top_k: int = 10, transport: httpx.AsyncBaseTransport | None = None
+        self,
+        query: str | list[str],
+        *,
+        top_k: int = 10,
+        transport: httpx.AsyncBaseTransport | None = None,
     ) -> list[tuple[int, float]]:
         if not self._settings.rag_hybrid_enabled:
             return []
-
-        def query_points(client: Any) -> list[tuple[int, float]]:
-            if not client.collection_exists(self._name):
-                return []
-            result = client.query_points(collection_name=self._name, query=vector, limit=top_k)
-            return [
-                (int((p.payload or {}).get("chunk_id", p.id)), float(p.score))
-                for p in result.points
-            ]
-
         try:
-            vectors = await embed_texts([query], self._settings, transport=transport)
+            vectors = await embed_texts(
+                [query] if isinstance(query, str) else query, self._settings, transport=transport
+            )
             if not vectors:
                 return []
-            vector = vectors[0]
+
+            def query_points(client: Any) -> list[tuple[int, float]]:
+                if not client.collection_exists(self._name):
+                    return []
+                scores: dict[int, float] = {}
+                for vector in vectors or []:
+                    points = client.query_points(
+                        collection_name=self._name, query=vector, limit=top_k
+                    )
+                    for point in points.points:
+                        key = int((point.payload or {}).get("chunk_id", point.id))
+                        scores[key] = max(scores.get(key, float("-inf")), float(point.score))
+                return sorted(scores.items(), key=lambda pair: pair[1], reverse=True)[:top_k]
+
             return await run_blocking(self._call, query_points)
         except Exception as exc:
             logger.warning("qdrant_search_failed_degrading_bm25", reason=type(exc).__name__)

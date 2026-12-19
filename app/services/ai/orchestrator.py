@@ -35,6 +35,7 @@ from app.services.ai.trend_service import TrendAnalysisResult, analyze_wound_tre
 from app.services.ai.verifier import (
     ClinicalGroundTruth,
     render_verified_markdown_from_claims,
+    topics_align,
     verify_clinical_draft,
 )
 from app.services.data_provenance import SourcePolicy
@@ -72,30 +73,6 @@ def _format_sse(event: str, data: Any) -> str:
     return f"event: {event}\ndata: {payload}\n\n"
 
 
-_TOPICAL_CHECK_TERMS: tuple[str, ...] = (
-    "ph",
-    "ros",
-    "lacs",
-    "zfms",
-    "pod",
-    "sod",
-    "mrsa",
-    "感染",
-    "愈合",
-    "糖尿病",
-    "压疮",
-    "切口",
-    "渗出",
-    "清创",
-    "换药",
-    "温度",
-    "血糖",
-    "纳米酶",
-    "稳定",
-    "生物膜",
-)
-
-
 def _select_aligned_citation_ids(
     statement: str,
     evidences: list[LiteratureEvidence],
@@ -103,8 +80,6 @@ def _select_aligned_citation_ids(
     limit: int = 2,
 ) -> list[int]:
     """Select retrieved citation IDs that share topical overlap with `statement`."""
-    stmt_lower = statement.lower()
-    stmt_terms = {t for t in _TOPICAL_CHECK_TERMS if t in stmt_lower}
     selected: list[int] = []
     for ev in evidences:
         if ev.content_scope == "METADATA_ONLY":
@@ -114,7 +89,7 @@ def _select_aligned_citation_ids(
         ev_text = (
             f"{ev.title} {ev.excerpt} {ev.parent_context} {' '.join(ev.supported_assertions)}"
         ).lower()
-        if not stmt_terms or any(t in ev_text for t in stmt_terms):
+        if topics_align(statement, ev_text):
             selected.append(ev.citation_id)
     return selected
 
