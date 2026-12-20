@@ -6,14 +6,79 @@ import {
   EVIDENCE_LEVEL_LABELS,
   SOURCE_TYPE_LABELS,
   type PubMedSearchItem,
+  type PubMedImportMode,
   type PubMedImportRequestItem,
 } from "@/api/types";
 import { Button } from "@/components/ui/Primitives";
 import { AcademicLinks, Bibliography, EvidenceScope } from "./AcademicInfo";
 
-export function canImport(a: PubMedSearchItem) {
-  return a.localStatus === "NOT_IMPORTED" || a.localStatus === "UPGRADABLE_ABSTRACT";
+function unavailable(a: PubMedSearchItem) {
+  return a.fulltextStatus === "ABSTRACT_ONLY" || a.fulltextStatus === "METADATA_ONLY";
 }
+
+export function canImport(a: PubMedSearchItem, mode: PubMedImportMode) {
+  if (a.localStatus !== "NOT_IMPORTED") return false;
+  if (mode === "ABSTRACT_ONLY") return !!a.abstract.trim();
+  return mode !== "FULLTEXT_ONLY" || !unavailable(a);
+}
+
+function FulltextBadge({
+  article,
+  checking,
+  verify,
+}: {
+  article: PubMedSearchItem;
+  checking: boolean;
+  verify: () => void;
+}) {
+  const pill = "inline-flex items-center gap-1.5 rounded-full px-2 py-1 text-[11px] font-medium";
+  const dot = "h-1.5 w-1.5 shrink-0 rounded-full bg-current";
+  switch (article.fulltextStatus) {
+    case "VERIFIED":
+      return (
+        <span
+          className={
+            pill + " bg-brand-soft text-emerald-800 [[data-theme=roadshow-dark]_&]:text-brand"
+          }
+        >
+          <span className={dot} />
+          已验证可获取全文
+        </span>
+      );
+    case "UNVERIFIED":
+      return (
+        <button
+          type="button"
+          onClick={verify}
+          disabled={checking}
+          aria-busy={checking}
+          title="通过补充渠道核验全文"
+          className={
+            pill +
+            " bg-blue-50 text-blue-800 hover:bg-blue-100 [[data-theme=roadshow-dark]_&]:bg-blue-950 [[data-theme=roadshow-dark]_&]:text-blue-200 focus-visible:ring-2"
+          }
+        >
+          <span className={dot} />
+          {checking ? "核验中…" : "存在全文链接，待验证"}
+        </button>
+      );
+    case "ABSTRACT_ONLY":
+      return (
+        <span
+          className={
+            pill +
+            " bg-amber-50 text-amber-900 [[data-theme=roadshow-dark]_&]:bg-amber-950 [[data-theme=roadshow-dark]_&]:text-amber-200"
+          }
+        >
+          <span className={dot + " text-amber-500"} />
+          仅摘要可用
+        </span>
+      );
+    case "METADATA_ONLY":
+      return <span className="text-ink-secondary">预计仅保存题录信息，不含摘要与全文</span>;
+  }
+}
+
 export function suggestion(a: PubMedSearchItem): PubMedImportRequestItem {
   return {
     pmid: a.pmid,
@@ -26,6 +91,9 @@ export function suggestion(a: PubMedSearchItem): PubMedImportRequestItem {
 
 export function PubMedArticleCard({
   article: a,
+  mode,
+  checking,
+  verify,
   review,
   change,
   checked,
@@ -34,6 +102,9 @@ export function PubMedArticleCard({
   restore,
 }: {
   article: PubMedSearchItem;
+  mode: PubMedImportMode;
+  checking: boolean;
+  verify: () => void;
   review: PubMedImportRequestItem;
   change: (v: PubMedImportRequestItem) => void;
   checked: boolean;
@@ -41,8 +112,20 @@ export function PubMedArticleCard({
   submit: () => void;
   restore: (id: number) => void;
 }) {
-  const eligible = canImport(a);
-  const upgrade = a.localStatus === "UPGRADABLE_ABSTRACT";
+  const selectable = canImport(a, mode);
+  const upgrade =
+    mode !== "ABSTRACT_ONLY" &&
+    !unavailable(a) &&
+    (a.localStatus === "UPGRADABLE_ABSTRACT" ||
+      (a.localStatus === "IN_LIBRARY" &&
+        a.localContentScope === "ABSTRACT_ONLY" &&
+        a.fulltextStatus === "VERIFIED"));
+  const eligible = selectable || upgrade;
+  const localStatus = upgrade
+    ? "UPGRADABLE_ABSTRACT"
+    : a.localStatus === "UPGRADABLE_ABSTRACT"
+      ? "IN_LIBRARY"
+      : a.localStatus;
   const tags = review.woundTags ?? [];
   return (
     <article className="rounded-xl border border-hairline bg-surface p-3 flex gap-3">
@@ -50,7 +133,7 @@ export function PubMedArticleCard({
         type="checkbox"
         aria-label={"选择 PMID " + a.pmid}
         checked={checked}
-        disabled={!eligible}
+        disabled={!selectable}
         onChange={toggle}
         className="self-start mt-1"
       />
@@ -60,7 +143,7 @@ export function PubMedArticleCard({
             {a.title}
           </h4>
           <span className="shrink-0 rounded-full bg-brand-soft text-brand px-2 py-1">
-            {PUBMED_LOCAL_STATUS_LABELS[a.localStatus] ?? "状态待核对"}
+            {PUBMED_LOCAL_STATUS_LABELS[localStatus] ?? "状态待核对"}
           </span>
         </div>
         <Bibliography article={a} />
@@ -69,19 +152,16 @@ export function PubMedArticleCard({
             {PUBMED_STUDY_TYPE_LABELS[a.studyTypeCode] ?? "其他研究"}
           </span>
           <EvidenceScope scope={a.localContentScope} />
-          {eligible && (
-            <span className="text-amber-800">
-              {a.fulltextAvailable
-                ? "可能提供开放全文，实际范围以导入结果为准"
-                : a.abstract
-                  ? "预计仅摘要入库 · 不含全文方法与完整数据"
-                  : "预计仅保存题录信息，不含摘要与全文"}
+          <FulltextBadge article={a} checking={checking} verify={verify} />
+          {!eligible && a.localStatus === "NOT_IMPORTED" && (
+            <span className="text-ink-secondary">
+              {mode === "FULLTEXT_ONLY" ? "不符合仅全文入库条件" : "缺少摘要，无法按此模式导入"}
             </span>
           )}
         </div>
         {eligible && (
           <div className="rounded-lg p-2 bg-subtle space-y-2">
-            <div className="flex gap-3 flex-wrap items-center [&_select]:ml-1 [&_select]:bg-white [&_select]:rounded-lg [&_select]:border [&_select]:border-hairline [&_select]:p-1">
+            <div className="flex gap-3 flex-wrap items-center [&_select]:ml-1 [&_select]:bg-surface [&_select]:rounded-lg [&_select]:border [&_select]:border-hairline [&_select]:p-1">
               <label>
                 文献类型
                 <select

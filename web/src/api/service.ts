@@ -12,6 +12,7 @@ import {
   mapEvidenceToRagHit,
   mapKnowledgeDoc,
   mapPubMedHit,
+  mapPubMedFulltext,
   mapMeasurement,
   mapPatch,
   mapPatchSnapshot,
@@ -41,6 +42,9 @@ import type {
   PubMedTranslationFallbackReason,
   PubMedSearchParams,
   PubMedSearchResult,
+  PubMedSearchItem,
+  PubMedImportMode,
+  PubMedVerifyStrategy,
   DocumentLifecycleResult,
   BatchDeleteResult,
   UploadKnowledgeResult,
@@ -845,13 +849,15 @@ export async function streamAiAnalysis(
 
 const pubMedUnavailable = "PubMed 在线服务暂时不可用，本地医学知识库与离线检索不受影响";
 
-async function pubMedRequest<T>(path: string, body?: unknown): Promise<T> {
+async function pubMedRequest<T>(path: string, body?: unknown, signal?: AbortSignal): Promise<T> {
   try {
     return await apiFetch<T>("/rag/pubmed/" + path, {
       token: currentToken(),
       method: body === undefined ? "GET" : "POST",
       body: body === undefined ? undefined : JSON.stringify(body),
-      signal: AbortSignal.timeout(60000),
+      signal: signal
+        ? AbortSignal.any([signal, AbortSignal.timeout(60000)])
+        : AbortSignal.timeout(60000),
     });
   } catch (err) {
     const message = err instanceof Error ? err.message : "";
@@ -922,6 +928,39 @@ export async function searchPubMedApi(p: PubMedSearchParams): Promise<PubMedSear
   };
 }
 
+export async function verifyPubMedFulltextApi(
+  items: PubMedSearchItem[],
+  strategy: PubMedVerifyStrategy = "PMC_ONLY",
+  signal?: AbortSignal,
+) {
+  if (!items.length || items.length > 20) throw new Error("每次可核验 1 至 20 篇文献。");
+  const r = await pubMedRequest<{ items: Record<string, unknown>[] }>(
+    "verify-fulltext",
+    {
+      items: items.map((a) => ({
+        pmid: a.pmid,
+        pmcid: a.pmcid,
+        doi_normalized: a.doiNormalized,
+        title: a.title,
+        has_abstract: !!a.abstract.trim(),
+      })),
+      strategy,
+    },
+    signal,
+  );
+  const rows = new Map(r.items.map((row) => [row.pmid, row]));
+  return items.map((a) => {
+    const row = rows.get(a.pmid);
+    if (!row || !row.fulltext_status) throw new Error("核验结果不完整，请重试。");
+    return mapPubMedFulltext({
+      ...row,
+      pmcid: row.pmcid ?? a.pmcid,
+      doi_normalized: a.doiNormalized,
+      abstract: a.abstract,
+    });
+  });
+}
+
 async function pubMedJob(path: string, body?: unknown): Promise<PubMedImportJob> {
   const r = await pubMedRequest<{
     job_id: string;
@@ -939,6 +978,13 @@ async function pubMedJob(path: string, body?: unknown): Promise<PubMedImportJob>
       status: PubMedImportItemProgress["status"];
       doc_id: number | null;
       content_scope: string | null;
+      import_mode?: PubMedImportMode;
+      fulltext_source_channel?: PubMedImportItemProgress["fulltextSourceChannel"];
+      fulltext_source_url?: string;
+      fulltext_reason?: string;
+      fulltext_reason_code?: string;
+      downgraded?: boolean;
+      retryable?: boolean;
       fulltext_license: string;
       error: string;
     }[];
@@ -981,7 +1027,14 @@ async function pubMedJob(path: string, body?: unknown): Promise<PubMedImportJob>
       status: i.status,
       docId: i.doc_id,
       contentScope: i.content_scope,
-      fulltextLicense: i.fulltext_license,
+      fulltextLicense: i.fulltext_license ?? "",
+      importMode: i.import_mode ?? "PREFER_FULLTEXT",
+      fulltextSourceChannel: i.fulltext_source_channel ?? "",
+      fulltextSourceUrl: i.fulltext_source_url ?? "",
+      fulltextReason: i.fulltext_reason ?? "",
+      fulltextReasonCode: i.fulltext_reason_code ?? "",
+      downgraded: i.downgraded === true,
+      retryable: i.retryable ?? i.status === "FAILED",
       error:
         i.status !== "FAILED"
           ? ""
@@ -992,15 +1045,20 @@ async function pubMedJob(path: string, body?: unknown): Promise<PubMedImportJob>
   };
 }
 
-export function importPubMedDocsApi(items: PubMedImportRequestItem[]) {
+export function importPubMedDocsApi(
+  items: PubMedImportRequestItem[],
+  mode: PubMedImportMode = "PREFER_FULLTEXT",
+) {
   return pubMedJob("import", {
     async_mode: true,
+    import_mode: mode,
     items: items.map((i) => ({
       pmid: i.pmid,
       source_type: i.sourceType,
       evidence_level: i.evidenceLevel,
       wound_tags: i.woundTags,
       allow_content_upgrade: i.allowContentUpgrade,
+      import_mode: i.importMode ?? mode,
     })),
   });
 }
