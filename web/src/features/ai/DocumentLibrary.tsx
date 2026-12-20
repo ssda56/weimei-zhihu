@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { BatchTasks } from "./BatchImportModal";
 import { PubMedImportModal } from './PubMedImportModal';
 import { FileUp, Globe, RotateCcw, Search, Trash2, X } from "lucide-react";
 import {
@@ -36,6 +37,7 @@ export function DocumentLibrary({
   doctor: boolean;
   onSourceChange: SourceChange;
 }) {
+  const [batch, setBatch] = useState<{ files?: File[]; uid?: string }>();
   const [pubMedOpen, setPubMedOpen] = useState(false);
   const [params, setParams] = useState({ page: 1, pageSize: 20, q: "", trash: false });
   const { page, pageSize, trash, q } = params;
@@ -106,6 +108,21 @@ export function DocumentLibrary({
     } finally {
       setRestoring(undefined);
       setBusy("");
+    }
+  }
+
+  function chooseFiles(files: File[]) {
+    if (!files.length || locked || busy || action || pubMedOpen || batch || !doctor) return;
+    if (files.length === 1 && /\.(pdf|md|docx)$/i.test(files[0].name)) return upload(files[0]);
+    if (
+      (files.length === 1 && /\.zip$/i.test(files[0].name)) ||
+      files.every((file) => /\.(pdf|xlsx)$/i.test(file.name))
+    ) {
+      setError("");
+      setNotice(undefined);
+      setBatch({ files });
+    } else {
+      setError("可同时选择 PDF 和 XLSX 文件。ZIP、MD 或 DOCX 请单独上传。");
     }
   }
 
@@ -191,7 +208,18 @@ export function DocumentLibrary({
   );
   return (
     <>
-      <fieldset disabled={!!busy || !!action || pubMedOpen} className="min-w-0 space-y-3 text-xs tabular-nums">
+      {doctor && (
+        <BatchTasks
+          request={batch}
+          open={setBatch}
+          refresh={() => {
+            onSourceChange([], false);
+            navigate({});
+          }}
+          disabled={!!action || !!busy || pubMedOpen}
+        />
+      )}
+      <fieldset disabled={!!busy || !!action || pubMedOpen || !!batch} className="min-w-0 space-y-3 text-xs tabular-nums">
         {doctor && !trash && (
           <div
             className={
@@ -206,26 +234,26 @@ export function DocumentLibrary({
             onDrop={(e) => {
               e.preventDefault();
               setDrag(false);
-              const file = e.dataTransfer.files[0];
-              if (file && !action && !pubMedOpen && !locked) upload(file);
+              chooseFiles(Array.from(e.dataTransfer.files));
             }}
           >
             <p className="flex items-center justify-center gap-2 mb-2">
               <FileUp size={18} className="text-brand" />
-              拖拽 PDF / MD / DOCX 医学文献至此
+              拖拽或选择单篇 PDF / MD / DOCX、多篇 PDF、ZIP 文献包（含 MedCite 导出包）或 Excel 清单（XLSX）
             </p>
             <div className="flex justify-center gap-2 flex-wrap">
-              <label className="relative inline-flex items-center rounded-xl bg-white border border-hairline px-3 py-1.5 focus-within:ring-2 ring-brand">
+              <label className="relative inline-flex items-center rounded-xl bg-surface border border-hairline px-3 py-1.5 focus-within:ring-2 ring-brand">
                 选择本地文件
                 <input
                   type="file"
                   disabled={locked}
-                  accept=".pdf,.md,.docx"
+                  multiple
+                  accept=".pdf,.md,.docx,.zip,.xlsx"
                   className="absolute inset-0 opacity-0 w-full cursor-pointer"
                   onChange={(e) => {
-                    const f = e.target.files?.[0];
+                    const files = Array.from(e.target.files ?? []);
                     e.target.value = "";
-                    if (f) upload(f);
+                    chooseFiles(files);
                   }}
                 />
               </label>

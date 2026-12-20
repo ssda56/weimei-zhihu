@@ -20,6 +20,8 @@ import type {
   PubMedSearchItem,
   PubMedFulltextCheck,
   KnowledgeDocument,
+  BatchImportItem,
+  BatchImportSessionDetail,
   LiteratureCitation,
   MetricQualityMap,
   MonitoringSession,
@@ -401,6 +403,8 @@ export function mapPubMedHit(raw: RawObj): PubMedSearchItem {
 
 export function mapKnowledgeDoc(raw: RawObj): KnowledgeDocument {
   return {
+    titleZh: asStr(raw.title_zh),
+    collectionName: asStr(raw.collection_name),
     id: asNum(raw.id),
     fileSha256: asStr(raw.file_sha256),
     isDeleted: raw.is_deleted === true,
@@ -453,6 +457,8 @@ export function mapEvidenceToCitation(raw: RawObj): LiteratureCitation {
 
 export function mapEvidenceToRagHit(raw: RawObj): RagSearchHit {
   return {
+    titleZh: asStr(raw.title_zh),
+    collectionName: asStr(raw.collection_name),
     ...mapAcademicMetadata(raw),
     chunkId: asNum(raw.chunk_id),
     docId: asNum(raw.doc_id),
@@ -685,4 +691,91 @@ export function mapPatientsPayload(rawPatients: RawObj[]): {
   }
 
   return { patients, wounds, sessions };
+}
+
+function batchItem(r: RawObj): BatchImportItem {
+  const attachment = [r.attachment_title, r.attachment_doi].filter(Boolean).join(" · ");
+  return {
+    itemId: asNum(r.item_id),
+    previewStatus: r.preview_status as BatchImportItem["previewStatus"],
+    status: r.status as BatchImportItem["status"],
+    title: asStr(r.title),
+    titleZh: asStr(r.title_zh),
+    year: asNum(r.year) || null,
+    journal: asStr(r.journal),
+    doi: asStr(r.doi_normalized ?? r.doi),
+    pmid: asStr(r.pmid),
+    collectionName: asStr(r.collection_name),
+    authors: Array.isArray(r.authors) ? strings(r.authors).join("；") : asStr(r.authors),
+    attachment: asStr(r.filename || r.attachment_name),
+    identityConflict: r.identity_conflict === true,
+    downgraded: r.downgraded === true,
+    reason: [
+      ...new Set(
+        [
+          r.error,
+          r.fulltext_reason,
+          r.reason,
+          attachment && "附件信息 " + attachment,
+          !r.error &&
+            r.preview_status === "NEEDS_CONFIRM" &&
+            (!r.title ? "缺少文献标题" : "请核对文献与附件是否匹配"),
+        ].filter(Boolean),
+      ),
+    ].join(" · "),
+    sourceType: (r.source_type ||
+      r.suggested_source_type ||
+      "SCI_PAPER") as BatchImportItem["sourceType"],
+    evidenceLevel: (r.evidence_level ||
+      r.suggested_evidence_level ||
+      "LEVEL_2") as BatchImportItem["evidenceLevel"],
+    woundTags: strings(r.wound_tags ?? r.suggested_wound_tags),
+    contentScope: asStr(r.content_scope) || null,
+    fulltextSourceChannel: asStr(
+      r.fulltext_source_channel,
+    ) as BatchImportItem["fulltextSourceChannel"],
+    retryable: r.retryable === true,
+  };
+}
+export function mapBatchSession(r: RawObj): BatchImportSessionDetail {
+  const s = (r.summary ?? {}) as RawObj;
+  const items = Array.isArray(r.items) ? r.items.map(batchItem) : [];
+  const files = Array.isArray(r.files)
+    ? r.files.map((f: RawObj) => ({
+        fileIndex: asNum(f.file_index),
+        filename: asStr(f.filename),
+        sizeBytes: asNum(f.size_bytes),
+        totalChunks: asNum(f.total_chunks),
+        receivedChunks: Array.isArray(f.received_chunks) ? f.received_chunks.map(Number) : [],
+      }))
+    : [];
+  if (!r.session_uid || !r.status) throw new Error("无法确认导入会话。");
+  return {
+    sessionUid: asStr(r.session_uid),
+    status: r.status as BatchImportSessionDetail["status"],
+    sourceKind: r.source_kind as BatchImportSessionDetail["sourceKind"],
+    expiresAt: asStr(r.expires_at),
+    chunkSize: asNum(r.chunk_size),
+    files,
+    items,
+    error: asStr(r.error),
+    total:
+      asNum(r.total_items ?? r.total ?? s.total, items.length) -
+      items.filter((i) => i.status === "UNSELECTED").length,
+    completed: asNum(r.completed_items ?? r.completed),
+    success: asNum(r.imported_count ?? r.success),
+    failed: asNum(r.failed_count ?? r.failed),
+    skipped: asNum(r.skipped_count ?? r.skipped),
+    upgraded: asNum(r.upgraded_count ?? r.upgraded),
+    summary: {
+      total: asNum(s.total, items.length),
+      readyFulltext: asNum(s.ready_fulltext),
+      missingAttachment: asNum(s.missing_attachment),
+      duplicateInLibrary: asNum(s.duplicate_in_library),
+      duplicateInBatch: asNum(s.duplicate_in_batch),
+      upgradableAbstract: asNum(s.upgradable_abstract),
+      needsConfirm: asNum(s.needs_confirm),
+      parseFailed: asNum(s.parse_failed),
+    },
+  };
 }

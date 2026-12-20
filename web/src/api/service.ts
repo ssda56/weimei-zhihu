@@ -11,6 +11,7 @@ import {
   mapEvidenceToCitation,
   mapEvidenceToRagHit,
   mapKnowledgeDoc,
+  mapBatchSession,
   mapPubMedHit,
   mapPubMedFulltext,
   mapMeasurement,
@@ -35,6 +36,8 @@ import type {
   KineticsAssessment,
   KnowledgeDocument,
   KnowledgeDocumentPage,
+  BatchSubmission,
+  BatchImportSessionDetail,
   PubMedImportJob,
   PubMedImportRequestItem,
   PubMedImportItemProgress,
@@ -1066,3 +1069,159 @@ export const fetchPubMedImportJobApi = (id: string) =>
   pubMedJob("import-jobs/" + encodeURIComponent(id));
 export const retryPubMedImportJobApi = (id: string) =>
   pubMedJob("import-jobs/" + encodeURIComponent(id) + "/retry", {});
+
+const batchPath = "/rag/batch-imports/sessions";
+async function batchRequest(path: string, method = "GET", payload?: unknown, signal?: AbortSignal) {
+  const raw = await apiFetch<Record<string, unknown>>(batchPath + path, {
+    method,
+    token: currentToken(),
+    body: payload === undefined ? undefined : JSON.stringify(payload),
+    signal,
+  });
+  return mapBatchSession(raw);
+}
+export async function listBatchSessionsApi() {
+  const r = await apiFetch<{ items: Record<string, unknown>[] }>(batchPath, {
+    token: currentToken(),
+  });
+  return r.items.map(mapBatchSession);
+}
+const sessionPath = (uid: string) => "/" + encodeURIComponent(uid);
+export const fetchBatchSessionApi = (uid: string, signal?: AbortSignal) =>
+  batchRequest(sessionPath(uid), "GET", undefined, signal);
+export const finalizeBatchSessionApi = (uid: string, signal?: AbortSignal) =>
+  batchRequest(sessionPath(uid) + "/finalize", "POST", undefined, signal);
+export const cancelBatchSessionApi = (uid: string) =>
+  batchRequest(sessionPath(uid) + "/cancel", "POST");
+export const retryBatchSessionApi = (uid: string) =>
+  batchRequest(sessionPath(uid) + "/retry", "POST");
+export function submitBatchSessionApi(uid: string, v: BatchSubmission) {
+  return batchRequest(sessionPath(uid) + "/submit", "POST", {
+    import_mode: v.importMode,
+    enrich_missing_fulltext: v.enrichMissingFulltext,
+    preserve_collection: v.preserveCollection,
+    items: v.items.map((i) => ({
+      item_id: i.itemId,
+      selected: i.selected,
+      ...(i.selected
+        ? {
+            allow_upgrade: i.allowUpgrade,
+            confirm_attachment: i.confirmAttachment,
+            source_type: i.sourceType,
+            evidence_level: i.evidenceLevel,
+            wound_tags: i.tags
+              .split(/[,，、；;]/)
+              .map((t) => t.trim())
+              .filter(Boolean),
+            ...(i.confirmAttachment
+              ? {
+                  title: i.title.trim(),
+                  authors: i.authors
+                    .split(/[；;]/)
+                    .map((a) => a.trim())
+                    .filter(Boolean),
+                  year: i.year ? Number(i.year) : null,
+                }
+              : {}),
+          }
+        : {}),
+    })),
+  });
+}
+
+export async function uploadBatchChunkApi(
+  uid: string,
+  fileIndex: number,
+  index: number,
+  chunk: Blob,
+  signal: AbortSignal,
+) {
+  const body = new FormData();
+  body.append("file_index", String(fileIndex));
+  body.append("chunk", chunk, "chunk");
+  if (crypto.subtle) {
+    const digest = await crypto.subtle.digest("SHA-256", await chunk.arrayBuffer());
+    body.append(
+      "chunk_sha256",
+      Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, "0")).join(""),
+    );
+  }
+  const token = currentToken();
+  for (let attempt = 0; ; attempt++) {
+    signal.throwIfAborted();
+    try {
+      await apiFetch(batchPath + sessionPath(uid) + "/chunks/" + index, {
+        method: "PUT",
+        body,
+        token,
+        signal: AbortSignal.any([signal, AbortSignal.timeout(90000)]),
+      });
+      return;
+    } catch (error) {
+      if (
+        signal.aborted ||
+        attempt >= 2 ||
+        String(error).match(/API (400|401|403|404|409|413|422):/)
+      )
+        throw error;
+      await new Promise((resolve) => setTimeout(resolve, 500 * (attempt + 1)));
+    }
+  }
+}
+
+export async function uploadBatchFiles(
+  session: BatchImportSessionDetail,
+  files: File[],
+  signal: AbortSignal,
+  onProgress: (name: string, percent: number) => void,
+) {
+  const { files: manifest, chunkSize, sessionUid } = session;
+  const pool = [...files];
+  if (!manifest.length || chunkSize <= 0 || pool.length !== manifest.length)
+    throw new Error("请重新选择本批次全部原始文件。");
+  const parts = manifest.map((f) => {
+    const index = pool.findIndex((file) => file.name === f.filename && file.size === f.sizeBytes);
+    if (index < 0 || Math.ceil(f.sizeBytes / chunkSize) !== f.totalChunks)
+      throw new Error("文件名或大小不匹配，请选择原始文件。");
+    return { f, file: pool.splice(index, 1)[0] };
+  });
+  const total = files.reduce((n, f) => n + f.size, 0);
+  let sent = manifest.reduce(
+    (sum, f) =>
+      sum +
+      f.receivedChunks.reduce((n, j) => n + Math.min(chunkSize, f.sizeBytes - j * chunkSize), 0),
+    0,
+  );
+  for (const { file, f } of parts) {
+    const received = new Set(f.receivedChunks);
+    onProgress(file.name, Math.floor((100 * sent) / total));
+    for (let j = 0; j < f.totalChunks; j++) {
+      if (received.has(j)) continue;
+      const chunk = file.slice(j * chunkSize, (j + 1) * chunkSize);
+      await uploadBatchChunkApi(sessionUid, f.fileIndex, j, chunk, signal);
+      sent += chunk.size;
+      onProgress(file.name, Math.floor((100 * sent) / total));
+    }
+  }
+  signal.throwIfAborted();
+  return finalizeBatchSessionApi(sessionUid, signal);
+}
+
+export function createBatchSessionApi(files: File[], key: string, signal?: AbortSignal) {
+  if (!files.length || files.some((file) => !file.size)) throw new Error("文件为空，请重新选择。");
+  const name = files[0].name.toLowerCase();
+  return batchRequest(
+    "",
+    "POST",
+    {
+      source_kind: name.endsWith(".zip")
+        ? "MEDCITE_ZIP"
+        : files.some((file) => /\.xlsx$/i.test(file.name))
+          ? "EXCEL_LIST"
+          : "MULTI_PDF",
+      idempotency_key: key,
+      files: files.map((file) => ({ filename: file.name, size_bytes: file.size })),
+    },
+    signal,
+  );
+}

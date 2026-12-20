@@ -481,6 +481,8 @@ export interface UploadKnowledgeResult {
 }
 
 export interface KnowledgeDocument extends AcademicMetadata {
+  titleZh?: string;
+  collectionName?: string;
   isDeleted?: boolean;
   deletedAt?: string | null;
   deletedByName?: string;
@@ -515,6 +517,8 @@ export interface RagSearchResult {
 }
 
 export interface RagSearchHit extends AcademicMetadata {
+  titleZh?: string;
+  collectionName?: string;
   chunkId: number;
   docId: number;
   docTitle: string;
@@ -753,4 +757,116 @@ export interface PubMedImportJob {
   completed: number;
   failed: number;
   items: PubMedImportItemProgress[];
+}
+
+export const BATCH_PREVIEW_LABELS = {
+  READY_FULLTEXT: "已匹配全文",
+  MISSING_ATTACHMENT: "缺失附件",
+  UPGRADABLE_ABSTRACT: "可升级摘要",
+  DUPLICATE_IN_LIBRARY: "知识库已存在",
+  DUPLICATE_IN_BATCH: "包内重复",
+  NEEDS_CONFIRM: "待确认",
+  PARSE_FAILED: "解析失败",
+};
+export type BatchImportPreviewStatus = keyof typeof BATCH_PREVIEW_LABELS;
+export interface BatchImportSummary {
+  total: number;
+  readyFulltext: number;
+  missingAttachment: number;
+  duplicateInLibrary: number;
+  duplicateInBatch: number;
+  upgradableAbstract: number;
+  needsConfirm: number;
+  parseFailed: number;
+}
+export interface BatchImportItem {
+  itemId: number;
+  previewStatus: BatchImportPreviewStatus;
+  status: BatchImportItemStatus;
+  title: string;
+  titleZh: string;
+  authors: string;
+  year: number | null;
+  journal: string;
+  doi: string;
+  pmid: string;
+  collectionName: string;
+  attachment: string;
+  identityConflict: boolean;
+  downgraded: boolean;
+  reason: string;
+  sourceType: KnowledgeDocument["sourceType"];
+  evidenceLevel: KnowledgeDocument["evidenceLevel"];
+  woundTags: string[];
+  contentScope: string | null;
+  fulltextSourceChannel: PubMedAcquisition["fulltextSourceChannel"] | "LOCAL_PDF";
+  retryable: boolean;
+}
+export interface BatchReview {
+  itemId: number;
+  selected: boolean;
+  allowUpgrade: boolean;
+  confirmAttachment: boolean;
+  title: string;
+  authors: string;
+  year: string;
+  sourceType: BatchImportItem["sourceType"];
+  evidenceLevel: BatchImportItem["evidenceLevel"];
+  tags: string;
+}
+export interface BatchSubmission {
+  importMode: PubMedImportMode;
+  enrichMissingFulltext: boolean;
+  preserveCollection: boolean;
+  items: BatchReview[];
+}
+
+export type BatchImportSourceKind = "MULTI_PDF" | "MEDCITE_ZIP" | "ZIP_PDF" | "EXCEL_LIST";
+export const BATCH_STAGE_LABELS = {
+  UPLOADING: "上传中",
+  PARSING: "解析中",
+  PREVIEW: "待复核",
+  QUEUED: "等待导入",
+  RUNNING: "处理中",
+  COMPLETED: "已完成",
+  CANCELLED: "已取消",
+  FAILED: "失败",
+  EXPIRED: "已过期",
+};
+export const BATCH_ITEM_LABELS = {
+  PREVIEW: "待复核",
+  RUNNING: "处理中",
+  UNSELECTED: "未选中",
+  QUEUED: "等待导入",
+  IMPORTED: "已入库",
+  UPGRADED: "已升级",
+  FAILED: "失败",
+  SKIPPED: "已跳过",
+  CANCELLED: "已取消",
+};
+export type BatchImportItemStatus = keyof typeof BATCH_ITEM_LABELS;
+export interface BatchImportSessionSummary {
+  sessionUid: string;
+  sourceKind: BatchImportSourceKind;
+  status: keyof typeof BATCH_STAGE_LABELS;
+  total: number;
+  completed: number;
+  success: number;
+  upgraded: number;
+  skipped: number;
+  failed: number;
+  expiresAt: string;
+  error: string;
+  files: {
+    fileIndex: number;
+    filename: string;
+    sizeBytes: number;
+    totalChunks: number;
+    receivedChunks: number[];
+  }[];
+}
+export interface BatchImportSessionDetail extends BatchImportSessionSummary {
+  chunkSize: number;
+  items: BatchImportItem[];
+  summary: BatchImportSummary;
 }
