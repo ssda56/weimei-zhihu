@@ -13,7 +13,7 @@
 | :--- | :--- | :--- |
 | **前端应用 (`web/`)** | **React 19 + Vite + TypeScript + Tailwind CSS + ECharts 5 + Lucide** | 满足比赛级高颜值医疗 UI、微动效、AI 编排进度实时可视化与对话内嵌交互式图表；生产环境 `vite build` 输出静态产物由 FastAPI 统一托管，部署零负担 |
 | **后端服务 (`app/`)** | **Python 3.12 + `uv` + FastAPI + Uvicorn + Pydantic v2 + `structlog`** | 异步高并发，原生支持 `asyncio.gather()` 三路并行 AI 编排、SSE 流式输出与 WebSocket 实时推送 |
-| **数据持久层** | **SQLAlchemy 2.0 Async + `asyncmy` + Alembic (`0001`–`0009`)** | 主用云端 **MySQL 8.4 LTS**（严格隔离至 `weimei_db`）；`.env` 保留 `DB_BACKEND=sqlite` 一键离线兜底开关，防止答辩现场断网；SQLite 运行与 `pytest` 内存测试均按连接强制启用 `PRAGMA foreign_keys=ON` |
+| **数据持久层** | **SQLAlchemy 2.0 Async + `asyncmy` + Alembic (`0001`–`0010`)** | 主用云端 **MySQL 8.4 LTS**（严格隔离至 `weimei_db`）；`.env` 保留 `DB_BACKEND=sqlite` 一键离线兜底开关，防止答辩现场断网；SQLite 运行与 `pytest` 内存测试均按连接强制启用 `PRAGMA foreign_keys=ON`（`0001`–`0009` 17 表已上线，`0010` 为第十三阶段模拟贴片生命周期扩展至 19 表） |
 | **认证与权限** | **Argon2id (`argon2-cffi`) + JWT (`pyjwt`) + 严格 RBAC** | `DOCTOR`（医护端）与 `PATIENT`（患者端）服务端强权限隔离；所有监测数据查询与 AI 链路强制携带授权上下文 |
 | **实时通信** | **FastAPI WebSocket (`TelemetryBroker`) + SSE (`text/event-stream`)** | WebSocket 负责 ESP32-S3 五维遥测、阈值告警与患者 SOS 毫秒推送；SSE 负责 AI 管线各节点状态、流式文本、校验结果与图表规范推送 |
 | **AI 接入层** | **OpenAI 兼容 HTTP 客户端 (`httpx`) + 本地确定性临床降级引擎** | 无缝对接 DeepSeek / 阿里百炼 Qwen / OpenAI 等任意模型；无 `AI_API_KEY` 或上游超时自动降级本地推理，确保演示 100% 可用 |
@@ -89,7 +89,7 @@ flowchart TD
 
 ---
 
-## 3. 数据库 Schema 设计 (`weimei_db` — 17 张核心表)
+## 3. 数据库 Schema 设计 (`weimei_db` — 17 张临床/RAG 核心表 + 2 张第十三阶段演示生命周期表，共 19 表)
 
 采用「患者 → 创面 → 监测会话（三元绑定：创面 + 主控板 + 一次性贴片）」的临床级领域模型，新增独立医学知识库表，严格践行**「原始实测不可变 + 模型推演可版本化重算 + 全链路数据溯源与质控 + 文献证据可溯源」**四大医疗数据规范。
 
@@ -116,6 +116,8 @@ erDiagram
     t_user |o--o{ t_knowledge_audit_log : "operates"
     t_user |o--o{ t_knowledge_doc : "moves to trash"
     t_knowledge_doc ||--o{ t_knowledge_chunk : "splits"
+    t_patient ||--o{ t_demo_patch_policy : "simulates"
+    t_wound ||--o| t_demo_patch_policy : "lifecycle"
 ```
 
 ### 3.2 表结构明细与业务不变量
@@ -138,7 +140,8 @@ erDiagram
 | **AI** | `t_ai_report` | 结构化 AI 诊断与愈合预测报告 | `id`, `wound_id` (FK), `session_id` (FK `t_monitoring_session.id`, NULLABLE), `wound_stage`, `infection_risk_score` (**NULLABLE**，迁移 `0003`，无动力学依据时为 `NULL` 不兜底 `15`), `predicted_healing_days`, `traditional_healing_days`, `lacs_release_advice`, `summary_md`, `charts_json`, `verification_json`, `citations_json`, `model_used`, `created_at`；联合索引 `(wound_id, created_at)` |
 | **AI** | `t_ai_session` & `t_ai_message` | AI 临床助手会话与多轮消息 | `t_ai_session`: `id`, `user_id` (FK), `wound_id` (FK, NULLABLE), `title`, `created_at`, `updated_at`<br>`t_ai_message`: `id`, `ai_session_id` (FK `t_ai_session.id`), `role` (`user`/`assistant`), `content`, `verification_status` (`VerificationStatus`), `pipeline_trace_json`, `charts_json`, `verification_json`, `citations_json`, `model_used`, `created_at`；联合索引 `(ai_session_id, created_at)` |
 | **文献审计** | `t_knowledge_audit_log` | 生命周期操作与旧向量清理 | `doc_id`（无外键），`operator_user_id`（SET NULL），`action`，`pending_vector_chunk_ids_json`，`vector_cleaned_at`，`created_at` |
-| **知识库 (RAG)** | `t_knowledge_doc` & `t_knowledge_chunk` | **独立医学文献与纳米酶实验知识库** | `t_knowledge_doc`: `id`, `file_sha256` (UNIQUE 去重，迁移 `0005` 清理 6 张表冗余单列唯一索引), `title`, `source_type` (`GUIDELINE`/`SCI_PAPER`/`PROJECT_EXP`/`SOP`), `evidence_level` (`LEVEL_1A`/`LEVEL_2`/`PRECLINICAL`), `wound_tags_json`, `year`, `doi_or_ref`, `status` (`INDEXING`/`INDEXED`/`FAILED`), `content_version`, `updated_at`, `assertions_version`, `vector_status` (`NOT_CONFIGURED`/`INDEXED`/`FAILED`), `vector_error` (`VARCHAR(512)`), `vector_indexed_at`, `created_at`<br>`t_knowledge_chunk`: `id`, `doc_id` (FK), `parent_chunk_id` (NULLABLE), `chunk_role` (`PARENT`/`CHILD`), `section_title`, `page_ref`, `content`, `supported_assertions_json`, `token_count`, `updated_at`；联合索引 `(doc_id, chunk_role)` |
+| **知识库 (RAG)** | `t_knowledge_doc` & `t_knowledge_chunk` | **独立医学文献与纳米酶实验知识库** | `t_knowledge_doc`: `id`, `file_sha256` (UNIQUE 去重，迁移 `0005` 清理 6 张表冗余单列唯一索引), `title` (`VARCHAR(512)`，迁移 `0009`), `source_type` (`GUIDELINE`/`SCI_PAPER`/`PROJECT_EXP`/`SOP`), `evidence_level` (`LEVEL_1A`/`LEVEL_2`/`PRECLINICAL`), `wound_tags_json`, `year`, `doi_or_ref`, `authors_json`, `journal`, `publication_types_json`, `mesh_terms_json`, `fulltext_license`, `source_origin`, `external_id`, `pmid`, `pmcid`, `doi_normalized`, `content_scope`, `import_batch_id`, `is_deleted`, `deleted_at`, `deleted_by_user_id`, `deleted_by_name`, `vector_cleanup_pending`, `status` (`INDEXING`/`INDEXED`/`FAILED`), `content_version`, `updated_at`, `assertions_version`, `vector_status` (`NOT_CONFIGURED`/`PENDING`/`INDEXED`/`FAILED`), `vector_error` (`VARCHAR(512)`), `vector_indexed_at`, `created_at`<br>`t_knowledge_chunk`: `id`, `doc_id` (FK), `parent_chunk_id` (NULLABLE), `chunk_role` (`PARENT`/`CHILD`), `section_title`, `page_ref`, `content`, `supported_assertions_json`, `token_count`, `updated_at`；联合索引 `(doc_id, chunk_role)` |
+| **演示生命周期（第十三阶段 · 迁移 `0010`）** | `t_demo_runtime_config` & `t_demo_patch_policy` | **模拟患者贴片自动轮换与独立演示时间表** | 同步在 `t_patient` / `t_device` / `t_patch` / `t_monitoring_session` 新增显式 `is_simulated` (`BOOLEAN NOT NULL DEFAULT 0`，仅 4 名预置模拟患者/设备/贴片/会话置 `1`，严格隔离真实临床)。<br>`t_demo_runtime_config`: `config_key` (PK, 如 `demo_auto_rotate_enabled`), `config_value`, `updated_at`。<br>`t_demo_patch_policy`: `id`, `patient_id` (FK `t_patient.id`), `wound_id` (FK `t_wound.id`, UNIQUE), `preset_key`, `default_used_hours`, `default_scenario`, `auto_rotate_enabled`, `demo_time_offset_seconds` (独立演示时间偏移量，严禁篡改 `started_at` 与历史观测), `hold_expired` (手动模拟 72h 到期停留锁), `rotation_count`, `last_rotated_at`, `updated_at` |
 
 **关键业务不变量**：
 - **单一活跃会话与并发换片约束**：同一台 `DEVICE` 同一时刻仅允许 1 个 `ACTIVE` 的 `t_monitoring_session`；同一处 `WOUND` 同一时刻最多 1 个 `ACTIVE` 会话。换贴片在单事务内按固定顺序加 `FOR UPDATE` 行锁（`t_wound → t_device → t_monitoring_session`），同步校验新 `t_patch` 满足 `status='UNUSED'` 且库存有效期未过期（`expires_at > now`）并通过条件更新原子占用，同时由 `uq_active_session_wound` / `uq_active_session_device` 及严格防 `UNKNOWN` 穿透的 `ck_session_active_flag`（迁移 `0002` + `0006`）兜底，关闭旧会话、将旧 `t_patch.status` 置为 `REPLACED`、开启新会话并写入 `t_care_event(event_type='PATCH_CHANGE')`；事务提交后立即清理已关闭旧会话的 Kalman 内存状态。
@@ -163,20 +166,22 @@ app/
 │   └── logging.py                  # structlog 结构化日志
 ├── models/
 │   ├── base.py                     # DeclarativeBase + AutoBigInt + to_mysql_naive / now_mysql_naive (UTC+08:00)
-│   └── entities.py                 # 17 张 ORM 表定义 (与 Alembic 0001..0009 迁移严格一致)
-├── schemas/                        # Pydantic v2 请求/响应契约 (auth, telemetry, wound, rag, ai)
+│   └── entities.py                 # 19 张 ORM 表定义 (与 Alembic 0001..0010 迁移严格一致；0010 为第十三阶段演示生命周期表)
+├── schemas/                        # Pydantic v2 请求/响应契约 (auth, telemetry, wound, rag, ai, demo)
 ├── api/
 │   ├── deps.py                     # get_current_user, require_doctor, authorize_wound_access
 │   └── routes/
 │       ├── auth.py                 # 登录、注册、当前用户信息
-│       ├── patients.py             # 患者档案、创面、测量记录、护理事件 CRUD
+│       ├── patients.py             # 患者档案、创面、测量记录、护理事件 CRUD、会话换片
 │       ├── telemetry.py            # 遥测上报(JSON/20B Hex)、历史曲线、WebSocket、硬件仿真、SOS
+│       ├── demo.py                 # 第十三阶段 DOCTOR 专属模拟贴片生命周期管理与场景重置接口
 │       ├── alerts.py               # 告警列表、单调状态机确认/解除
-│       ├── rag.py                  # 医学文献上传、索引状态查询、检索调试、缺失向量幂等补建
+│       ├── rag.py                  # 医学文献上传、生命周期/回收站、PubMed 检索导入、跨语言检索调试、缺失向量补建
 │       └── ai.py                   # AI 管线 SSE、一键诊断报告、历史会话、状态检查
 └── services/
     ├── auth_service.py             # 注册/登录/演示账号初始化
-    ├── clinical_service.py         # 患者/创面/换贴片(含过期校验)/自然日小时桶覆盖率计算
+    ├── clinical_service.py         # 患者/创面/换贴片(含过期校验与 expected_active_session_id 并发幂等)/自然日小时桶覆盖率计算
+    ├── demo_lifecycle_service.py   # 第十三阶段模拟贴片 72h 自动轮换、错峰配置、独立演示时间偏移、重启恢复与守护巡检
     ├── alert_service.py            # 单调告警状态机 (FOR UPDATE + 条件更新) + SOS 64字符摘要守卫
     ├── data_provenance.py          # 统一真实临床/仿真演示数据来源隔离策略
     ├── seed_service.py             # 演示数据初始化 (与在线管线共用时间积分口径)
@@ -197,11 +202,14 @@ app/
     │       ├── broker.py           # WebSocket 实时消息广播
     │       └── analytics.py        # 时间归一化 LACS 累计释药积分 (断采封顶 4h) + ZFMs 推演 -> 落库 t_kinetics_assessment
     ├── rag/                        # 独立完整医学知识检索模块 (可零改造拆分为独立微服务)
-    │   ├── schemas.py              # LiteratureEvidence / IngestResult / VectorReindexResult 契约
-    │   ├── ingestion.py            # PDF/MD/DOCX 解析 + 医学小数/单位断句保护 + sha256去重与缺失向量自愈 + Parent-Child 分块
-    │   ├── bm25_index.py           # content_version + 轻量级 1-row 探针 + jieba 中文医学术语加权 BM25 索引 (无命中返回空)
-    │   ├── vector_store.py         # 嵌入式或独立服务 Qdrant + OpenAI兼容 Embedding + 失败状态回报
-    │   └── retriever.py            # Hybrid 检索 (BM25 ∪ Dense RRF 融合 + Dense 独有候选回表核验 + 绝对相关性映射 -> Parent扩展)
+    │   ├── schemas.py              # LiteratureEvidence / RetrievalResult / IngestResult / PubMed* 契约
+    │   ├── ingestion.py            # PDF/MD/DOCX 解析 + 医学小数/单位断句保护 + 多键去重与摘要原位升级全文 + Parent-Child 分块
+    │   ├── lifecycle.py            # 软删除、批量删除、回收站、恢复、永久删除与待清理向量补偿
+    │   ├── bm25_index.py           # SQLite FTS5 v2 持久化 WAL 索引 + 轻量级 1-row 探针 + jieba 医学加权 BM25
+    │   ├── vector_store.py         # 共享 Qdrant 客户端 + 分批断点续建 + search_many 批量多查询向量检索
+    │   ├── retriever.py            # 中英文双路去重 BM25/Dense -> RRF -> 双语 Rerank -> READ COMMITTED -> Parent 扩展
+    │   ├── jobs.py / workers.py    # 2 线程隔离执行器 + 有界异步任务队列
+    │   └── pubmed_*.py             # PubMed 官方 6 接口客户端、15s AI 检索式/跨语言自然语言转换、精准医学分类器、异步批次导入
     └── ai/
         ├── schemas.py              # StructuredClinicalDraft / VerificationStatus / VerificationResult
         ├── intent_router.py        # 节点1: LLM 意图理解与结构化路由 (支持本地规则回退)
@@ -220,7 +228,7 @@ app/
 | :--- | :--- | :--- |
 | **1. 数值校验** | 数字、单位（`μmol/L` / `mmol/L` / `°C` / `mS/cm` / `%` / `天`）、时间窗口、对应指标绑定 | 将每条 claim 的 `metric_refs` 以及渲染正文中的指标表达与 `GroundTruth` 精确比对绑定，防数值编造、单位混淆、时间窗错配或指标张冠李戴；按指标上下文执行精确替换并在渲染后二次核验，未实际完成修正不得判 `CORRECTED`，关键数值冲突判 `FAILED` |
 | **2. 引用校验** | 引用角标 `[1][2]` 对应的文献是否存在 | 核验所有 `citation_ids` 必须真实存在于本次 `rag.retrieve_evidence()` 返回集合中，自动剔除越界/伪造编号 |
-| **3. 证据一致性校验** | 被引文献的原文片段是否**实际支持**该条结论 | 比对 claim 语义方向（升高/降低/抗菌/促愈/适用创面类型）与对应 `t_knowledge_chunk` 原文及 `supported_assertions`，拦截“编号存在但内容背离”的假引用 |
+| **3. 证据一致性校验** | 被引文献的原文片段是否**实际支持**该条结论 | 通过中英文双语概念组（`topics_align`）比对 claim 语义方向（升高/降低/抗菌/促愈/适用创面类型）与对应 `t_knowledge_chunk` 原文及 `supported_assertions`，支持中文论断合规引用英文 PubMed 文献并拦截无关假引用；同步执行 `ABSTRACT_ONLY` / `METADATA_ONLY` 证据范围门禁（禁止题录冒充疗效结论或非全文宣称“全文证实”） |
 | **4. 数据充分性校验** | 固定近 24h 独立窗口的 `VALID` 遥测数量（不受图表查询窗口影响）、未舍入 `>= 86400s` 测量跨度与来源合规性 | 愈合周期拟合需 ≥2 次间隔 ≥24h 的合规测量记录 + 近 24h ≥3 条合规 `VALID` 遥测，并显式区分 `ForecastStatus`（`ELIGIBLE` / `INSUFFICIENT_DATA` / `ZERO_AREA_PENDING_CONFIRMATION` / `NON_DECREASING_AREA`）；不满足时路由至 `INSUFFICIENT_EVIDENCE` 或降级 `PARTIAL`，且数据局限提示与 `CORRECTED` 状态解耦共存，绝不被覆盖 |
 | **5. 输出范围校验** | 是否出现未经授权的确诊性诊断、处方级给药剂量或绝对化承诺 | 句级语境医疗合规红线规则引擎（区分肯定性确诊与否定/审慎免责声明如“目前不能确诊为感染”，拦截越权确诊/处方剂量/绝对化承诺；对 `PATIENT` 角色额外收束为居家护理与及时就医/SOS 提示） |
 
@@ -241,7 +249,15 @@ class VerificationStatus(StrEnum):
 迁移 `0008_rag_doc_lifecycle` 将 is_deleted、deleted_at、deleted_by_user_id、deleted_by_name、vector_cleanup_pending 与索引状态分离。仅检索在库且 INDEXED 的文献。API 与 AI 分支使用独立检索会话，在 MySQL 上以 READ COMMITTED 开启检索事务，确保重排后的分块复查可见期间已提交的删除及升级。回收站保留分块，无自动清空。永久删除级联清理分块，空间由存储引擎复用。SQLite 文献及分块 ID 单调分配，避免历史引用和向量补偿误指。历史报告和消息只在响应中标记来源移除。
 第 17 张表 `t_knowledge_audit_log` 保存操作人、文献快照和待清理向量 ID，doc_id 无外键。离线导入依次匹配 SHA-256、pmid、(source_origin, external_id)、pmcid 和 doi_normalized。pmid 与 external_id 允许 NULL。source_origin 支持 LOCAL_UPLOAD、SEED_BUILTIN、PUBMED_API、EXTERNAL_IMPORT，import_batch_id 标记批次。content_scope 支持 METADATA_ONLY、ABSTRACT_ONLY、FULL_TEXT。仅在库摘要可原位升级全文。
 
-迁移 `0009_pubmed_academic_metadata` 保留 17 张表，标题扩至 512 字符，增加作者、期刊、出版类型、MeSH 和全文许可。FTS5 快照 v2 随旧索引自动重建。独立 pubmed_query、pubmed_client、pubmed_classifier、pubmed_importer 模块提供医学词典与可选 AI 转换、NCBI 限速访问、研究类型建议及批次导入。仅医生主动检索或导入时访问外部服务，不传病历上下文。仅 PMC OAI 明确开放许可的正文可作全文，否则降级到摘要或题录。题录不能支持疗效判断，L4 对实际引用标注范围。RagJobs 共享并发额度，内存保留最近 200 批，重启后依赖持久化题录和多键去重重新提交。
+迁移 `0009_pubmed_academic_metadata` 保留 17 张表，标题扩至 512 字符，增加作者、期刊、出版类型、MeSH 和全文许可。FTS5 快照 v2 随旧索引自动重建。独立 `pubmed_query`、`pubmed_client`、`pubmed_classifier`、`pubmed_importer` 模块提供医学词典与可选 AI 转换、NCBI 限速访问、精准医学语境分类建议及批次导入。仅医生主动检索或导入时访问外部服务，不传病历上下文。仅 PMC OAI 明确开放许可的正文可作全文，否则降级到摘要或题录。题录不能支持疗效判断，L4 对实际引用标注范围。`RagJobs` 共享并发额度，内存保留最近 200 批，重启后依赖持久化题录和多键去重重新提交。
+
+- **PubMed 检索式稳定性与精准分类（第十一阶段专项加固）**：
+  - AI 检索式转换使用独立配置 `PUBMED_AI_TRANSLATE_TIMEOUT_SECONDS=15.0`（不改动其他 AI 模块超时），`temperature=0.0`，瞬时错误最多重试 1 次（`0.5s` 退避），严格校验单行 ASCII PubMed 语法并输出脱敏 `structlog`。
+  - 通过向后兼容字段 `fallback_reason` 明确区分 `ai_timeout` / `ai_service_error` / `ai_invalid_response` / `dictionary_uncovered`；仅缓存成功非空结果（LRU 256）；发送隐私校验后的完整原始查询以保留数字/分型、英文术语、词序与布尔关系，提示词禁止将高/低血糖等非同义概念做 OR 扩展。
+  - `pubmed_classifier.py` 采用带词边界与完整医学语境规则（如 `DRUG_RESISTANT` 仅匹配细菌/抗菌药物耐药，避免误标 `insulin resistance`；`POST_OP_SSI` 排除裸词 `postoperative`；`LACS` / `ZFMs` 排除 `FLACS` / `lacunar stroke` / `ZFM1`）。
+- **中英文跨语言混合检索（第十二阶段）**：
+  - 复用 `pubmed_query.py` 只读 `_TERMS` 词典、`_PRIVATE` 隐私防火墙与 15s AI 转换设施，新增 `translate_retrieval_query()` 将中文/中英混合查询转换为**纯自然语言英文关键词**（严禁 `[Mesh]`/`[tiab]`/布尔运算符进入本地索引，纯英文零 AI 调用，成功结果独立 LRU 256 缓存，隐私查询阻断一切外发请求）。
+  - `retriever.py` 提供 `retrieve_evidence_detailed()`（`retrieve_evidence()` 直接委托保持兼容）：中英文双路 BM25 与批量单次 Embedding `vector_store.search_many()` 双路 Dense 均在通道内按 `chunk_id` 去重取最高分后再执行标准 RRF 融合与单次双语 Rerank（`f"{query} ({english_query})"`），消除重复分块与评分失真，并如实回传 `original_query` / `translated_query` / `translation_source` / `cross_lingual` / `recall_sources` 与真实 `mode`；AI 临床决策分支无缝复用。
 
 
 - **对外统一契约**：仅暴露 `ingest_document(file, metadata)`、`retrieve_evidence(query, wound_type, top_k)` 与缺失向量修复接口 `reindex_missing_vectors()`，与 `ai/orchestrator.py`、`ai/verifier.py` 彻底解耦，后续可零改造拆分为独立微服务。
@@ -314,6 +330,15 @@ class VerificationStatus(StrEnum):
    - **幂等防重与离线补传归属保护**：迁移 `0004` 将历史记录归入第 0 代。优先采用信封或 JSON 中的 `boot_epoch`，缺省时在会话锁和数据库行锁内按采集时间、16 位回绕与重启特征复核代次。借助 `(session_id, seq_epoch, seq_no)` 唯一约束，ESP32-S3 在弱网重传或 BLE 离线缓存补传时由 `validator.py` 与数据库双重拦截重复帧；遥测信封同时支持显式 `session_id` 与原始采集时间 `captured_at`（统一为 UTC+08:00 无时区时间，采集时钟允许超前 5 秒，统计窗口截止服务器当前时间），当设备更换贴片开启新会话后收到旧会话离线缓存帧，按会话时间区间严格归属至原历史会话（无法确定归属时 fail-closed 拒绝），且历史补传仅落库不覆盖实时设备状态或污染当前会话的在线 Kalman 状态。
    - **Kalman 会话级隔离与事务一致性**：`DeviceKalmanBank` 以 `(session_id, metric_key)` 为键维护 LRU 状态，换贴片事务提交后清理已关闭旧会话状态；单帧在 `session_id` 级细粒度异步锁内以无副作用候选态（Candidate）完成计算，**仅在数据库 `commit` 成功后发布正式状态**，任何落库/动力学/告警异常回滚或协程取消均自动丢弃候选态，确保内存滤波状态与数据库持久化事实严格一致。
 
+### 4.5 模拟患者长期运行与智能贴片生命周期管理（第十三阶段 · 迁移 `0010`）
+
+为解决长期运行下预置模拟患者贴片 72h 归零问题，同时绝对保证真实临床数据不受影响，采用以下隔离机制：
+- **显式模拟隔离（`is_simulated`）**：`t_patient` / `t_device` / `t_patch` / `t_monitoring_session` 仅 4 名预置模拟患者（`PT-2026-101..104`）、对应设备/贴片与会话置 `is_simulated=True`，真实患者/硬件/耗材默认 `False`，严禁对非模拟上下文触发自动换片、进度覆写或场景重置。
+- **四名预置模拟患者错峰初始配置**：陈建国 `48h/24h`、张明远 `66h/6h`、周秀兰 `14h/58h`、李婉清 `32h/40h`；仅用于首次初始化与演示重置，服务重启不覆盖已持久化进度。
+- **独立演示时间机制**：通过 `t_demo_patch_policy.demo_time_offset_seconds` 计算模拟会话权威已用/剩余秒数，快捷调整进度（`0/12/36/60/71/72h`）绝不篡改 `session.started_at`、历史 `t_sensor_reading.recorded_at` 或动力学记录；手动模拟到期置 `hold_expired=True` 暂留 `0h / 已到期` 态便于现场演示。
+- **复用换片事务、多 worker 防重与长停机恢复**：自动轮换与重置均复用 `create_monitoring_session()`（带 `expected_active_session_id` 锁内乐观核验防多 worker 与手动换片并发重复），关闭旧会话、旧贴片置 `REPLACED`、生成唯一编号模拟贴片 `PATCH-SIM-...`、新建 `ACTIVE` 会话（剩余 72h、累计 LACS 归零、清理旧会话 Kalman 状态）、写入注明模拟自动换片的 `PATCH_CHANGE` 事件，并广播 WebSocket `session_updated` 事件驱动五端同步刷新。长停机后启动恢复仅轮换 **1 次**，保留停机数据缺口，不伪造历史观测或中间贴片。
+- **统一五端 4 态视觉规范**：服务端在 `MonitoringSessionResponse` 返回权威 `remaining_seconds` 与 `patch_lifecycle_status`（`>24h` 正常使用绿 / `6–24h` 即将到期橙 / `>0且<6h` 临近到期红 / `0h` 已到期红），`<1h` 展示分钟防提前显示 `0h`，贴片 72h 周期与医嘱换药计划保持独立。
+
 ---
 
 ## 5. 核心 API 契约清单
@@ -331,7 +356,11 @@ class VerificationStatus(StrEnum):
 | | `GET /api/v1/wounds/{wound_id}/care-events` | 授权用户 | 查询创面护理与干预事件（叠加至 ECharts 时间轴） |
 | | `POST /api/v1/wounds/{wound_id}/care-events` | `DOCTOR` / `PATIENT` (自报症状) | 记录清创、换药、医嘱或患者自报症状 |
 | **设备/贴片/会话** | `GET /api/v1/devices` & `GET /api/v1/patches` | `DOCTOR` | 查看主控板状态与贴片库存/批次追溯 |
-| | `POST /api/v1/monitoring-sessions` | `DOCTOR` | 开启新监测会话（绑定 `wound_id + device_id + patch_id`，自动结束旧会话并记 `PATCH_CHANGE` 事件） |
+| | `POST /api/v1/monitoring-sessions` | `DOCTOR` | 开启新监测会话（绑定 `wound_id + device_id + patch_id`，自动结束旧会话、记 `PATCH_CHANGE` 事件并回传权威贴片生命周期字段） |
+| **演示生命周期（第十三阶段）** | `GET /api/v1/demo/patch-lifecycle` | `DOCTOR` | 获取全局自动换片开关与 4 名模拟患者贴片实时生命周期概览（`PATIENT` 403） |
+| | `PATCH /api/v1/demo/patch-lifecycle/settings` & `/patients/{wound_id}` | `DOCTOR` | 持久化更新全局或单名模拟患者自动换片开关 |
+| | `POST /api/v1/demo/patch-lifecycle/patients/{wound_id}/rotate` & `/progress` | `DOCTOR` | 立即模拟换片或按独立演示时间偏移调整进度（`0–72h`，支持 `hold_expired` 停留到期态） |
+| | `POST /api/v1/demo/patch-lifecycle/reset` | `DOCTOR` | 重置单名或全部预置模拟患者至错峰默认演示场景（保留历史记录、不影响真实患者与知识库） |
 | **遥测与仿真** | `POST /api/v1/telemetry/ingest` | `DOCTOR` / 设备 Token | 按 `device_uid` + 可选 `session_id` / `captured_at` 核验归属会话 -> 解析 JSON/20B Hex CRC-16 帧 -> 会话级候选 Kalman 滤波 -> 落库/动力学/告警事务提交后发布滤波态 -> WS 广播 |
 | | `GET /api/v1/wounds/{wound_id}/readings` | 授权用户 | 获取指定创面（或指定 `session_id`）五维历史曲线与 LACS/ZFMs 动力学序列 |
 | | `POST /api/v1/simulator/inject` | `DOCTOR` | 一键注入 4 种答辩场景或自定义五维滑块数据 |
@@ -355,7 +384,7 @@ class VerificationStatus(StrEnum):
 | | `POST /api/v1/rag/documents` | `DOCTOR` | 上传 PDF/MD/DOCX 文献 -> `sha256` 去重（支持缺失向量自动修复）-> Parent-Child 分块与混合索引入库。默认同步返回 201，表单或查询参数 `async_mode=true` 返回 202，文件超限返回 413 |
 | | `GET /api/v1/rag/jobs/{job_id}` | `DOCTOR` | 上传或向量修复指定 async_mode=true 时返回 202 和 job_id，可按 ID 查询阶段及脱敏进度 |
 | | `GET /api/v1/rag/documents/{doc_id}/progress` | `DOCTOR` | 查询文本与向量索引状态和分块进度 |
-| | `POST /api/v1/rag/search` | `DOCTOR` | 独立调试混合检索效果（返回原文片段、证据等级与绝对相关性分数） |
+| | `POST /api/v1/rag/search` | `DOCTOR` | 独立调试中英文跨语言混合检索效果（返回真实 `mode`、`original_query`、`translated_query`、`translation_source`、`cross_lingual`、`recall_sources`、原文片段与绝对相关性分数） |
 | | `POST /api/v1/rag/vectors/reindex` | `DOCTOR` | 幂等补建 `vector_status != 'INDEXED'` 文献的缺失向量索引（离线未配置 Embedding 时安全跳过）。请求体支持 `doc_id`、`force`、`async_mode` |
 | **AI 决策** | `GET /api/v1/ai/status` | 登录用户 | 返回 LLM 与 RAG 检索模式状态（在线混合 / 本地离线降级） |
 | | `GET /api/v1/ai/sessions` | 登录用户 | 获取当前用户的历史 AI 会话列表 (`t_ai_session`) |
@@ -451,7 +480,7 @@ web/src/
 - **安全与 RBAC**：所有涉及 `patient_id` / `wound_id` 的路由与 AI 管线分支必须通过 `authorize_wound_access()` 校验，禁止患者越权查询其他患者数据或调用医护仿真/向量重建接口；密码强制 Argon2id，密钥严禁硬编码。
 - **AI 防幻觉、来源隔离与韧性**：LLM 调用必须设超时与异常捕获；无 `AI_API_KEY` 或网络中断时必须无感降级本地引擎；所有输出必须经过 `verifier.py` 五层校验并强制完成正文与结构化事实绑定；无动力学依据时 `infection_risk_score` 保持 `NULL`；SSE 异常分支必须发送 `error` 终止事件并清理异步任务，绝不输出未校验正文或伪装 `done`。
 - **硬件协议、时间契约与遥测一致性**：CRC-16/MODBUS 校验失败或 JSON 缺字段/类型错误统一返回 HTTP 422（禁止缺失值虚构填充）；全链路时间统一 `UTC+08:00` Naive（超前 >5s 拒绝，统计窗口上界 `<= now`）；离线补传按 `session_id` + `captured_at` 归属核验且 fail-closed，乱序帧不覆盖最新设备/分期状态；Kalman 滤波状态按 `(session_id, metric_key)` 隔离、整帧 `INVALID` 零污染、DB `commit` 后发布候选态；LACS 累计释药按时间归一化积分（断采封顶 4h）且与换贴片保持一致的 `FOR UPDATE` 锁顺序。
-- **数据库约束与双环境验证**：Alembic 迁移链 `0001`–`0009` 严格与 ORM 一致，无冗余单列唯一索引；SQLite 测试与离线运行强制开启 `PRAGMA foreign_keys=ON`；明确区分 SQLite 可验证约束与 MySQL 8.4 专属特性（strict mode 长度截断、跨连接 InnoDB 行锁）。
+- **数据库约束与双环境验证**：Alembic 迁移链 `0001`–`0010` 严格与 ORM 一致（严禁修改已执行迁移），无冗余单列唯一索引；SQLite 测试与离线运行强制开启 `PRAGMA foreign_keys=ON`；明确区分 SQLite 可验证约束与 MySQL 8.4 专属特性（strict mode 长度截断、跨连接 InnoDB 行锁）。
 - **前端临床上下文与写入安全**：创面上下文由 URL 强绑定（`WoundRoute`，刷新禁止静默回退至首个病例）；AI 对话/流式请求按 `woundId` 独立隔离；后端拉取失败严格 fail-closed（禁止自动回退内置 Mock 假数据）；测量/护理/换片/告警/仿真等所有临床写入须经服务端确认后更新状态并显式反馈失败，且合法零值（`0 cm² / 0 mm / 0%`）不得被默认值覆盖。
 - **前后端契约一致**：TypeScript 接口与后端 Pydantic Schema 严格一一对应，`tsc --noEmit`、`ruff check`、`mypy --config-file pyproject.toml app`、`pytest` 全绿。
 
@@ -459,7 +488,7 @@ web/src/
 1. **单服务统一托管（生产云端与比赛演示）**：
    - 前端执行 `npm run build` 生成 `web/dist/`；
    - FastAPI 挂载 `/assets` 并对非 `/api` 路由回退返回 `web/dist/index.html`（SPA History 路由支持）；
-   - 云端执行 `uv run alembic upgrade head` 同步 `weimei_db` 最新迁移（当前 head：`0009_pubmed_academic_metadata`）→ 由 `systemd` 托管 `uvicorn app.main:app --host 127.0.0.1 --port 8003`；
+   - 云端执行 `uv run alembic upgrade head` 同步 `weimei_db` 最新迁移（当前线上 `0009_pubmed_academic_metadata`，第十三阶段升级至 `0010_demo_patch_lifecycle`）→ 由 `systemd` 托管 `uvicorn app.main:app --host 127.0.0.1 --port 8003`；
    - 宿主机 **Caddy**（`/etc/caddy/Caddyfile`）统一提供 HTTPS 反向代理，并对 `/api/v1/ai/chat/stream` 排除 gzip/zstd 压缩并设置 `flush_interval -1`（或等效 Nginx `proxy_buffering off;`）保障 SSE 与 WebSocket 零缓冲。
 2. **比赛答辩断网容灾**：
    - 若现场 WiFi 无法连接云端 MySQL 或外网 LLM，仅需将 `.env` 中 `DB_BACKEND=sqlite` 并清空 `AI_API_KEY`，10 秒内即可以完整本地模式无损演示全部功能。
