@@ -613,3 +613,40 @@ def test_demo_upgrade_backfill_and_rollback(migration):
         assert conn.exec_driver_sql("PRAGMA foreign_key_check").all() == []
         assert conn.scalar(sa.select(readings.c.session_id)) == 1
         assert policy.name not in sa.inspect(conn).get_table_names()
+
+
+def test_demo_upgrade_after_manual_spare_patch(migration):
+    cfg, engine = migration
+    command.upgrade(cfg, V9)
+    patches = TABLES["t_patch"]
+    with engine.begin() as conn:
+        conn.exec_driver_sql("PRAGMA foreign_keys=ON")
+        conn.execute(_patient("PT-2026-103"))
+        conn.execute(_wound(1, "WD-PU-103").values(wound_type="PRESSURE_ULCER"))
+        conn.execute(devices.insert().values(device_uid="ESP32-WM-103"))
+        for suffix, status in (("103", "REPLACED"), ("201", "IN_USE"), ("202", "UNUSED")):
+            conn.execute(
+                patches.insert().values(patch_sn=f"PATCH-WM-{suffix}", batch_no="B", status=status)
+            )
+        conn.execute(_session(1, 1, "CLOSED", None))
+        conn.execute(_session(1, 1).values(patch_id=2))
+        started = conn.scalar(sa.select(sessions.c.started_at).where(sessions.c.patch_id == 2))
+
+    command.upgrade(cfg, HEAD)
+    policy = TABLES["t_demo_patch_policy"]
+    with engine.connect() as conn:
+        assert conn.scalar(sa.select(patients.c.is_simulated))
+        assert conn.scalar(sa.select(devices.c.is_simulated))
+        assert conn.scalars(sa.select(patches.c.is_simulated).order_by(patches.c.id)).all() == [
+            False,
+            True,
+            False,
+        ]
+        assert conn.execute(
+            sa.select(sessions.c.is_simulated, sessions.c.started_at).where(
+                sessions.c.patch_id == 2
+            )
+        ).one() == (True, started)
+        assert conn.execute(
+            sa.select(policy.c.patient_id, policy.c.wound_id, policy.c.demo_time_offset_seconds)
+        ).one() == (1, 1, 0)

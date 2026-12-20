@@ -68,7 +68,8 @@ def upgrade() -> None:
         source = """ FROM t_monitoring_session s
         JOIN t_wound w ON w.id=s.wound_id JOIN t_patient p ON p.id=w.patient_id
         JOIN t_device d ON d.id=s.device_id JOIN t_patch h ON h.id=s.patch_id
-        WHERE p.patient_code=:code AND d.device_uid=:uid AND h.patch_sn=:sn
+        WHERE p.patient_code=:code AND d.device_uid=:uid
+        AND h.patch_sn IN (:sn, 'PATCH-WM-201', 'PATCH-WM-202')
         AND w.wound_type=:kind AND s.status='ACTIVE' AND h.status='IN_USE'"""
         args = dict(
             code="PT-2026-" + suffix, uid="ESP32-WM-" + suffix, sn="PATCH-WM-" + suffix, kind=kind
@@ -77,7 +78,8 @@ def upgrade() -> None:
             sa.text(f"""{ignore} INTO t_demo_patch_policy
             (patient_id,wound_id,preset_key,default_used_hours,default_scenario,
             demo_time_offset_seconds,updated_at)
-            SELECT p.id,w.id,:code,:hours,:scenario,:offset,:now {source}""").bindparams(
+            SELECT p.id,w.id,:code,:hours,:scenario,
+            CASE WHEN h.patch_sn=:sn THEN :offset ELSE 0 END,:now {source}""").bindparams(
                 **args, hours=hours, scenario=scenario, offset=(hours - 48) * 3600, now=now
             )
         )
