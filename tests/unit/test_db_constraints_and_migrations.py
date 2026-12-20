@@ -23,10 +23,17 @@ from app.services.alert_service import ALERT_METRIC_VALUE_MAX_LEN, _build_sos_me
 
 V5 = "0005_schema_cleanup_rag_metadata"
 V6 = "0006_session_flag_check"
-HEAD = "0009_pubmed_academic_metadata"
+HEAD = "0010_demo_patch_lifecycle"
+V9 = "0009_pubmed_academic_metadata"
 V8 = "0008_rag_doc_lifecycle"
 V7 = "0007_rag_index_scalability"
-TABLES = Base.metadata.tables
+# Exercise pre-0010 inserts without applying new Python-side column defaults.
+_fixture_metadata = sa.MetaData()
+for table in Base.metadata.tables.values():
+    copy = table.to_metadata(_fixture_metadata)
+    if "is_simulated" in copy.c:
+        copy.c.is_simulated.default = None
+TABLES = _fixture_metadata.tables
 sessions = TABLES["t_monitoring_session"]
 readings = TABLES["t_sensor_reading"]
 patients = TABLES["t_patient"]
@@ -112,16 +119,25 @@ def _compare_schema(engine: sa.Engine, orm: sa.Engine, revision: str) -> None:
         )
     actual, expected = sa.inspect(engine), sa.inspect(orm)
     tables = set(actual.get_table_names()) - {"alembic_version"}
-    legacy = set() if revision in (HEAD, V8) else {"t_knowledge_audit_log"}
-    assert len(tables) == (17 if revision in (HEAD, V8) else 16)
+    legacy = set() if revision in (HEAD, V9, V8) else {"t_knowledge_audit_log"}
+    if revision != HEAD:
+        legacy.update({"t_demo_runtime_config", "t_demo_patch_policy"})
+    assert len(tables) == (19 if revision == HEAD else 17 if revision in (V9, V8) else 16)
     assert tables | legacy == set(expected.get_table_names()) == set(TABLES)
     for name in tables:
         columns = {c["name"]: c["nullable"] for c in expected.get_columns(name)}
+        if revision != HEAD and name in {
+            "t_patient",
+            "t_patch",
+            "t_device",
+            "t_monitoring_session",
+        }:
+            assert columns.pop("is_simulated") is False
         if name == "t_knowledge_doc":
             assert next(
                 c["type"].length for c in actual.get_columns(name) if c["name"] == "title"
-            ) == (512 if revision == HEAD else 200)
-            if revision != HEAD:
+            ) == (512 if revision in (HEAD, V9) else 200)
+            if revision not in (HEAD, V9):
                 for key in (
                     "authors_json",
                     "journal",
@@ -130,7 +146,7 @@ def _compare_schema(engine: sa.Engine, orm: sa.Engine, revision: str) -> None:
                     "fulltext_license",
                 ):
                     columns.pop(key)
-        if revision not in (HEAD, V8) and name == "t_knowledge_doc":
+        if revision not in (HEAD, V9, V8) and name == "t_knowledge_doc":
             for key in [
                 "is_deleted",
                 "deleted_at",
@@ -150,7 +166,7 @@ def _compare_schema(engine: sa.Engine, orm: sa.Engine, revision: str) -> None:
         if revision in (V5, V6) and name in additions:
             assert columns.pop(additions[name]) is False
         assert {c["name"]: c["nullable"] for c in actual.get_columns(name)} == columns, name
-        if revision in (HEAD, V8) and name in additions:
+        if revision in (HEAD, V9, V8) and name in additions:
             for inspector in (actual, expected):
                 indexes = {
                     idx["name"]: idx["column_names"]
@@ -170,7 +186,7 @@ def _compare_schema(engine: sa.Engine, orm: sa.Engine, revision: str) -> None:
                         "updated_at",
                     ]
         fk, uq = _foreign_keys(expected, name), _unique(expected, name)
-        if name == "t_knowledge_doc" and revision not in (HEAD, V8):
+        if name == "t_knowledge_doc" and revision not in (HEAD, V9, V8):
             fk.remove((("deleted_by_user_id",), "t_user", ("id",), "SET NULL"))
             uq.remove(("pmid",))
             uq.remove(("source_origin", "external_id"))
@@ -205,6 +221,7 @@ def test_full_chain_and_orm(migration: tuple[Config, sa.Engine], tmp_path: Path)
         V6,
         V7,
         V8,
+        V9,
         HEAD,
     ]
     assert Path(chain[4].path).name == "0005_schema_cleanup_and_rag_metadata.py"
@@ -221,6 +238,8 @@ def test_full_chain_and_orm(migration: tuple[Config, sa.Engine], tmp_path: Path)
                 conn.exec_driver_sql("PRAGMA foreign_keys=ON")
                 _seed(conn)
                 _check_flags(conn)
+        command.downgrade(cfg, V9)
+        _compare_schema(engine, orm, V9)
         command.downgrade(cfg, V8)
         _compare_schema(engine, orm, V8)
         command.downgrade(cfg, V6)
@@ -546,3 +565,88 @@ def test_academic_mysql_offline_sql():
     assert "VARCHAR(512)" in sql and "VARCHAR(200)" in sql
     assert "CREATE TRIGGER" not in sql and "TEXT NOT NULL DEFAULT" not in sql
     assert "CREATE INDEX" not in sql and "UNIQUE" not in sql
+
+
+def test_demo_upgrade_backfill_and_rollback(migration):
+    cfg, engine = migration
+    command.upgrade(cfg, V9)
+    with engine.begin() as conn:
+        conn.exec_driver_sql("PRAGMA foreign_keys=ON")
+        for n, kind in enumerate(
+            ["DIABETIC_FOOT", "POST_OP_SSI", "PRESSURE_ULCER", "DRUG_RESISTANT", "DIABETIC_FOOT"], 1
+        ):
+            conn.execute(_patient(f"PT-2026-10{n}"))
+            conn.execute(_wound(n, f"W{n}").values(wound_type=kind))
+            conn.execute(devices.insert().values(device_uid=f"ESP32-WM-10{n}"))
+            conn.execute(
+                TABLES["t_patch"]
+                .insert()
+                .values(patch_sn=f"PATCH-WM-10{n}", batch_no="B", status="IN_USE")
+            )
+            conn.execute(_session(n, n))
+        conn.execute(_reading(0))
+    command.upgrade(cfg, HEAD)
+    policy = TABLES["t_demo_patch_policy"]
+    with engine.begin() as conn:
+        conn.exec_driver_sql("PRAGMA foreign_keys=ON")
+        for table in (patients, devices, TABLES["t_patch"], sessions):
+            assert conn.scalars(sa.select(table.c.is_simulated).order_by(table.c.id)).all() == [
+                True
+            ] * 4 + [False]
+        assert conn.scalars(
+            sa.select(policy.c.demo_time_offset_seconds).order_by(policy.c.wound_id)
+        ).all() == [0, 64800, -122400, -57600]
+        assert conn.scalar(sa.select(TABLES["t_demo_runtime_config"].c.config_value)) == "true"
+        for wid in (1, 9999):
+            with pytest.raises(sa.exc.IntegrityError):
+                conn.execute(
+                    policy.insert().values(
+                        patient_id=1,
+                        wound_id=wid,
+                        preset_key="test",
+                        default_used_hours=0,
+                        default_scenario="NORMAL_HEALING",
+                    )
+                )
+    command.downgrade(cfg, V9)
+    with engine.connect() as conn:
+        assert conn.exec_driver_sql("PRAGMA foreign_key_check").all() == []
+        assert conn.scalar(sa.select(readings.c.session_id)) == 1
+        assert policy.name not in sa.inspect(conn).get_table_names()
+
+
+def test_demo_upgrade_after_manual_spare_patch(migration):
+    cfg, engine = migration
+    command.upgrade(cfg, V9)
+    patches = TABLES["t_patch"]
+    with engine.begin() as conn:
+        conn.exec_driver_sql("PRAGMA foreign_keys=ON")
+        conn.execute(_patient("PT-2026-103"))
+        conn.execute(_wound(1, "WD-PU-103").values(wound_type="PRESSURE_ULCER"))
+        conn.execute(devices.insert().values(device_uid="ESP32-WM-103"))
+        for suffix, status in (("103", "REPLACED"), ("201", "IN_USE"), ("202", "UNUSED")):
+            conn.execute(
+                patches.insert().values(patch_sn=f"PATCH-WM-{suffix}", batch_no="B", status=status)
+            )
+        conn.execute(_session(1, 1, "CLOSED", None))
+        conn.execute(_session(1, 1).values(patch_id=2))
+        started = conn.scalar(sa.select(sessions.c.started_at).where(sessions.c.patch_id == 2))
+
+    command.upgrade(cfg, HEAD)
+    policy = TABLES["t_demo_patch_policy"]
+    with engine.connect() as conn:
+        assert conn.scalar(sa.select(patients.c.is_simulated))
+        assert conn.scalar(sa.select(devices.c.is_simulated))
+        assert conn.scalars(sa.select(patches.c.is_simulated).order_by(patches.c.id)).all() == [
+            False,
+            True,
+            False,
+        ]
+        assert conn.execute(
+            sa.select(sessions.c.is_simulated, sessions.c.started_at).where(
+                sessions.c.patch_id == 2
+            )
+        ).one() == (True, started)
+        assert conn.execute(
+            sa.select(policy.c.patient_id, policy.c.wound_id, policy.c.demo_time_offset_seconds)
+        ).one() == (1, 1, 0)

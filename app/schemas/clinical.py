@@ -165,7 +165,16 @@ class MonitoringSessionCreateRequest(BaseModel):
     detail: str = ""
 
 
-class MonitoringSessionResponse(BaseModel):
+PatchLifecycleStatus = Literal["NORMAL", "EXPIRING_SOON", "CRITICAL", "EXPIRED"]
+
+
+class PatchLifecycle(BaseModel):
+    effective_used_seconds: int = 0
+    remaining_seconds: int = 259200
+    patch_lifecycle_status: PatchLifecycleStatus = "NORMAL"
+
+
+class MonitoringSessionResponse(PatchLifecycle):
     """Serialized ternary monitoring session."""
 
     id: int
@@ -179,6 +188,9 @@ class MonitoringSessionResponse(BaseModel):
     ended_at: datetime | None = None
     end_reason: str | None = None
     cumulative_lacs_release_pct: float = 0.0
+    is_simulated: bool = False
+    shelf_life_hours: int = 72
+    server_time: datetime | None = None
     closed_session_ids: list[int] = Field(default_factory=list)
     patch_change_event_id: int | None = None
 

@@ -3,10 +3,11 @@
 import contextlib
 import json
 from collections.abc import Sequence
-from datetime import datetime
+from datetime import datetime, timedelta
+from uuid import uuid4
 
 from fastapi import HTTPException, status
-from sqlalchemy import CursorResult, desc, func, or_, select, update
+from sqlalchemy import CursorResult, desc, false, func, or_, select, update
 from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -15,6 +16,8 @@ from app.core.security import TokenPayload, UserRole
 from app.models import (
     Alert,
     CareEvent,
+    DemoPatchPolicy,
+    DemoRuntimeConfig,
     Device,
     KineticsAssessment,
     MonitoringSession,
@@ -34,6 +37,8 @@ from app.schemas.clinical import (
     LatestReadingSummary,
     MonitoringSessionCreateRequest,
     MonitoringSessionResponse,
+    PatchLifecycle,
+    PatchLifecycleStatus,
     PatchResponse,
     PatientCreateRequest,
     PatientWithWoundsResponse,
@@ -142,6 +147,38 @@ def _parse_json_list(raw: str) -> list[str]:
     return []
 
 
+DEMO_SWITCH = "demo_auto_rotate_enabled"
+
+
+class RotationSkipped(Exception):
+    """A newer session or changed policy superseded this request."""
+
+
+def compute_patch_lifecycle(
+    started_at: datetime,
+    shelf_life_hours: int,
+    now: datetime,
+    *,
+    is_simulated: bool,
+    demo_time_offset_seconds: int = 0,
+) -> PatchLifecycle:
+    elapsed = max(0, round((now - started_at).total_seconds()))
+    used = max(0, elapsed + (demo_time_offset_seconds if is_simulated else 0))
+    left = max(0, shelf_life_hours * 3600 - used)
+    state: PatchLifecycleStatus = (
+        "EXPIRED"
+        if left == 0
+        else "CRITICAL"
+        if left < 21600
+        else "EXPIRING_SOON"
+        if left <= 86400
+        else "NORMAL"
+    )
+    return PatchLifecycle(
+        effective_used_seconds=used, remaining_seconds=left, patch_lifecycle_status=state
+    )
+
+
 async def _build_wound_summary(session: AsyncSession, wound: Wound) -> WoundSummaryResponse:
     now = now_mysql_naive()
     active_sess = await session.scalar(
@@ -164,7 +201,35 @@ async def _build_wound_summary(session: AsyncSession, wound: Wound) -> WoundSumm
     if active_sess is not None:
         device = await session.scalar(select(Device).where(Device.id == active_sess.device_id))
         patch = await session.scalar(select(Patch).where(Patch.id == active_sess.patch_id))
+        offset = (
+            await session.scalar(
+                select(DemoPatchPolicy.demo_time_offset_seconds)
+                .join(Patient, Patient.id == DemoPatchPolicy.patient_id)
+                .where(
+                    Patient.is_simulated.is_(True),
+                    DemoPatchPolicy.wound_id == wound.id,
+                    DemoPatchPolicy.patient_id == wound.patient_id,
+                )
+            )
+            if active_sess.is_simulated
+            and device
+            and device.is_simulated
+            and patch
+            and patch.is_simulated
+            else 0
+        )
+        life = patch.shelf_life_hours if patch else 72
         session_resp = MonitoringSessionResponse(
+            server_time=now,
+            is_simulated=active_sess.is_simulated,
+            shelf_life_hours=life,
+            **compute_patch_lifecycle(
+                active_sess.started_at,
+                life,
+                now,
+                is_simulated=active_sess.is_simulated,
+                demo_time_offset_seconds=offset or 0,
+            ).model_dump(),
             id=active_sess.id,
             wound_id=active_sess.wound_id,
             device_id=active_sess.device_id,
@@ -727,8 +792,17 @@ async def list_patches(
 
 async def create_monitoring_session(
     session: AsyncSession,
-    current_user: TokenPayload,
+    current_user: TokenPayload | None,
     req: MonitoringSessionCreateRequest,
+    *,
+    operator_user_id: int | None = None,
+    event_title: str | None = None,
+    is_simulated: bool | None = None,
+    expected_active_session_id: int | None = None,
+    auto_create_sim_patch: bool = False,
+    check_expiry: bool = False,
+    reset_preset: bool = False,
+    now: datetime | None = None,
 ) -> MonitoringSessionResponse:
     """Atomically enforce Single Active Session invariant for both DEVICE and WOUND.
 
@@ -744,7 +818,12 @@ async def create_monitoring_session(
     use_row_locks = bind.dialect.name != "sqlite"
 
     try:
-        wound_stmt = select(Wound).where(Wound.id == req.wound_id)
+        if auto_create_sim_patch and not use_row_locks:
+            # SQLite ignores FOR UPDATE. Acquire its writer reservation before the snapshot.
+            await session.execute(update(Wound).where(false()).values(id=Wound.id))
+        wound_stmt = (
+            select(Wound).where(Wound.id == req.wound_id).execution_options(populate_existing=True)
+        )
         if use_row_locks:
             wound_stmt = wound_stmt.with_for_update()
         wound = await session.scalar(wound_stmt)
@@ -752,7 +831,11 @@ async def create_monitoring_session(
             await session.rollback()
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Wound not found")
 
-        device_stmt = select(Device).where(Device.id == req.device_id)
+        device_stmt = (
+            select(Device)
+            .where(Device.id == req.device_id)
+            .execution_options(populate_existing=True)
+        )
         if use_row_locks:
             device_stmt = device_stmt.with_for_update()
         device = await session.scalar(device_stmt)
@@ -773,9 +856,91 @@ async def create_monitoring_session(
         )
         if use_row_locks:
             active_stmt = active_stmt.with_for_update()
-        existing_active = list((await session.scalars(active_stmt)).all())
+        existing_active = list(
+            (await session.scalars(active_stmt.execution_options(populate_existing=True))).all()
+        )
+        now = now or now_mysql_naive()
+        previous = next((s for s in existing_active if s.wound_id == wound.id), None)
+        if expected_active_session_id is not None and (
+            not previous or previous.id != expected_active_session_id
+        ):
+            raise RotationSkipped
+        policy = await session.scalar(
+            select(DemoPatchPolicy)
+            .where(
+                DemoPatchPolicy.wound_id == wound.id, DemoPatchPolicy.patient_id == wound.patient_id
+            )
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+        patch_id = req.patch_id
+        offset = 0
+        if auto_create_sim_patch:
+            if not (
+                expected_active_session_id
+                and previous
+                and policy
+                and len(existing_active) == 1
+                and previous.device_id == device.id
+                and previous.is_simulated
+                and device.is_simulated
+            ):
+                raise HTTPException(400, "仅允许操作模拟监测会话")
+            patient = await session.get(
+                Patient, wound.patient_id, with_for_update=True, populate_existing=True
+            )
+            old = await session.get(
+                Patch, previous.patch_id, with_for_update=True, populate_existing=True
+            )
+            if not (
+                patient
+                and patient.is_simulated
+                and old
+                and old.is_simulated
+                and old.status == "IN_USE"
+            ):
+                raise HTTPException(400, "模拟患者或耗材不匹配")
+            if check_expiry:
+                switch = await session.get(
+                    DemoRuntimeConfig, DEMO_SWITCH, with_for_update=True, populate_existing=True
+                )
+                lifecycle = compute_patch_lifecycle(
+                    previous.started_at,
+                    old.shelf_life_hours,
+                    now,
+                    is_simulated=True,
+                    demo_time_offset_seconds=policy.demo_time_offset_seconds,
+                )
+                if not (
+                    switch
+                    and switch.config_value == "true"
+                    and policy.auto_rotate_enabled
+                    and not policy.hold_expired
+                    and lifecycle.remaining_seconds == 0
+                ):
+                    raise RotationSkipped
+            generated = Patch(
+                is_simulated=True,
+                patch_sn=f"PATCH-SIM-{wound.id}-{uuid4().hex}",
+                batch_no="DEMO-SIM-AUTO",
+                patch_model=old.patch_model,
+                shelf_life_hours=72,
+                manufactured_at=now,
+                expires_at=now + timedelta(days=365),
+            )
+            session.add(generated)
+            await session.flush()
+            patch_id = generated.id
+            policy.rotation_count += 1
+            policy.last_rotated_at = now
+            if reset_preset:
+                policy.auto_rotate_enabled = True
+                offset = int(policy.default_used_hours * 3600)
+        if policy and previous and previous.is_simulated:
+            policy.demo_time_offset_seconds = offset
+            policy.hold_expired = False
 
-        patch_stmt = select(Patch).where(Patch.id == req.patch_id)
+        patch_stmt = select(Patch).where(Patch.id == patch_id)
         if use_row_locks:
             patch_stmt = patch_stmt.with_for_update()
         new_patch = await session.scalar(patch_stmt)
@@ -783,7 +948,6 @@ async def create_monitoring_session(
             await session.rollback()
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Patch not found")
 
-        now = now_mysql_naive()
         new_patch_sn = new_patch.patch_sn
         new_patch_batch_no = new_patch.batch_no
         new_patch_status = new_patch.status
@@ -809,7 +973,7 @@ async def create_monitoring_session(
         claim = await session.execute(
             update(Patch)
             .where(
-                Patch.id == req.patch_id,
+                Patch.id == patch_id,
                 Patch.status == "UNUSED",
                 or_(Patch.expires_at.is_(None), Patch.expires_at > now),
             )
@@ -850,7 +1014,16 @@ async def create_monitoring_session(
         if existing_active:
             await session.flush()
 
+        simulated = auto_create_sim_patch or bool(
+            is_simulated
+            and device.is_simulated
+            and new_patch.is_simulated
+            and await session.scalar(
+                select(Patient.is_simulated).where(Patient.id == wound.patient_id)
+            )
+        )
         new_session = MonitoringSession(
+            is_simulated=simulated,
             wound_id=wound.id,
             device_id=device.id,
             patch_id=new_patch.id,
@@ -874,16 +1047,21 @@ async def create_monitoring_session(
         patch_event = CareEvent(
             wound_id=wound.id,
             session_id=new_session.id,
-            operator_user_id=current_user.user_id,
+            operator_user_id=operator_user_id
+            if operator_user_id is not None
+            else current_user.user_id
+            if current_user
+            else None,
             event_type="PATCH_CHANGE",
-            title=f"更换智能贴片 ({new_patch.patch_sn})",
+            title=event_title or f"更换智能贴片 ({new_patch.patch_sn})",
             detail="".join(detail_parts),
             occurred_at=now,
         )
         session.add(patch_event)
         await session.commit()
-        await session.refresh(new_session)
-        await session.refresh(patch_event)
+    except (RotationSkipped, HTTPException):
+        await session.rollback()
+        raise
     except IntegrityError as exc:
         await session.rollback()
         logger.warning(
@@ -891,7 +1069,7 @@ async def create_monitoring_session(
             wound_id=req.wound_id,
             device_id=req.device_id,
             patch_id=req.patch_id,
-            error=str(exc.orig) if exc.orig is not None else str(exc),
+            exc_type=type(exc.orig).__name__,
         )
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
@@ -906,7 +1084,7 @@ async def create_monitoring_session(
                 wound_id=req.wound_id,
                 device_id=req.device_id,
                 patch_id=req.patch_id,
-                error=err_msg,
+                exc_type=type(exc.orig).__name__,
             )
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
@@ -924,6 +1102,16 @@ async def create_monitoring_session(
     )
     return MonitoringSessionResponse(
         id=new_session.id,
+        server_time=now,
+        is_simulated=simulated,
+        shelf_life_hours=new_patch.shelf_life_hours,
+        **compute_patch_lifecycle(
+            now,
+            new_patch.shelf_life_hours,
+            now,
+            is_simulated=simulated,
+            demo_time_offset_seconds=offset,
+        ).model_dump(),
         wound_id=new_session.wound_id,
         device_id=new_session.device_id,
         patch_id=new_session.patch_id,

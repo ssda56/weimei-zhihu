@@ -151,6 +151,7 @@ class SimulatorAdapter:
         req: SimulatorInjectRequest,
         *,
         add_jitter: bool = True,
+        expected_session_id: int | None = None,
     ) -> TelemetryIngestResponse:
         """Encode a simulated 20B Hex frame and feed it through TelemetryPipeline."""
         custom = req.custom_metrics or {}
@@ -205,6 +206,8 @@ class SimulatorAdapter:
         device_uid, active_session_id = await self._resolve_device_uid(
             session, req.device_uid, req.wound_id
         )
+        if expected_session_id is not None and active_session_id != expected_session_id:
+            raise HTTPException(409, "模拟会话已变更")
         seq_no = await self._next_seq_no(session, active_session_id)
 
         battery_pct = 89

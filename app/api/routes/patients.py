@@ -38,7 +38,7 @@ from app.services.clinical_service import (
     list_patients_for_user,
     list_wound_measurements,
 )
-from app.services.telemetry.pipeline import TelemetryPipeline
+from app.services.demo_lifecycle_service import notify_session
 
 router = APIRouter(tags=["patients-wounds"])
 
@@ -173,11 +173,5 @@ async def post_monitoring_session(
 ) -> MonitoringSessionResponse:
     """Atomically start a new ternary monitoring session (closes previous & logs PATCH_CHANGE)."""
     resp = await create_monitoring_session(session, doctor, payload)
-    closed_ids = [sid for sid in resp.closed_session_ids if sid != resp.id]
-    if closed_ids:
-        pipeline: TelemetryPipeline | None = getattr(
-            request.app.state, "telemetry_pipeline", None
-        )
-        if pipeline is not None:
-            pipeline.reset_closed_sessions(closed_ids)
+    await notify_session(session, request.app.state.telemetry_pipeline, resp)
     return resp

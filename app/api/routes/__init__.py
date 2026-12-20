@@ -6,7 +6,7 @@ from typing import Annotated
 from fastapi import APIRouter, Depends
 
 from app.api.deps import get_app_settings
-from app.api.routes import ai, alerts, auth, patients, rag, telemetry
+from app.api.routes import ai, alerts, auth, demo, patients, rag, telemetry
 from app.core.config import Settings
 from app.core.metrics import METRIC_REGISTRY
 from app.schemas import HealthResponse, MetricSpecResponse
@@ -35,6 +35,7 @@ async def list_metric_specs() -> list[MetricSpecResponse]:
 
 
 router.include_router(auth.router)
+router.include_router(demo.router)
 router.include_router(patients.router)
 router.include_router(telemetry.router)
 router.include_router(alerts.router)
