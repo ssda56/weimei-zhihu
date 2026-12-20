@@ -297,6 +297,7 @@ class LocalQdrantVectorStore:
         self,
         chunk_records: list[tuple[int, int, str]],
         *,
+        title_zh: str = "",
         force: bool = False,
         transport: httpx.AsyncBaseTransport | None = None,
         cancelled: Callable[[], bool] = lambda: False,
@@ -314,7 +315,8 @@ class LocalQdrantVectorStore:
             done = len(chunk_records) - len(missing)
             if progress:
                 progress(done)
-            texts = [r[2] for r in missing]
+            # Prefix only the embedding input. Keep stored chunks and citations verbatim.
+            texts = [f"{title_zh}\n{r[2]}" if title_zh else r[2] for r in missing]
             async with _client(transport):
                 for part in _batches(texts, self._settings):
                     if cancelled():

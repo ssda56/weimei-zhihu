@@ -59,6 +59,7 @@ from app.services.rag import (
     retrieve_evidence_detailed,
     soft_delete_document,
 )
+from app.services.rag.batch_importer import BatchImportManager, Row, StartBatch, SubmitBatch
 from app.services.rag.ingestion import document_progress
 from app.services.rag.jobs import RagJobs, Work
 from app.services.rag.pubmed_client import PubMedClient, PubMedError
@@ -111,6 +112,8 @@ async def _documents(
                     c.icontains(q.strip(), autoescape=True)
                     for c in (
                         d.title,
+                        d.title_zh,
+                        d.collection_name,
                         d.doi_or_ref,
                         d.doi_normalized,
                         d.pmid,
@@ -171,6 +174,8 @@ async def _documents(
                 id=doc.id,
                 file_sha256=doc.file_sha256,
                 title=doc.title,
+                title_zh=doc.title_zh,
+                collection_name=doc.collection_name,
                 source_type=doc.source_type,
                 evidence_level=doc.evidence_level,
                 wound_tags=[str(t) for t in tags],
@@ -533,3 +538,77 @@ async def pubmed_retry(
     if batch.status not in {"FAILED", "COMPLETED"} or not items:
         raise HTTPException(409, "当前没有可重试的失败批次")
     return await _submit_pubmed(items, True, request, response, doctor, settings)
+
+
+def _manager(request: Request, settings: Config) -> BatchImportManager:
+    state = request.app.state
+    if not hasattr(state, "batch_imports"):
+        state.batch_imports = BatchImportManager(state.db, settings)
+    manager: BatchImportManager = state.batch_imports
+    manager.transport = getattr(state, "pubmed_transport", None)
+    return manager
+
+
+Manager = Annotated[BatchImportManager, Depends(_manager)]
+_batches = APIRouter(prefix="/batch-imports/sessions")
+
+
+@_batches.post("")
+async def start_import(payload: StartBatch, doctor: Doctor, manager: Manager) -> Row:
+    return await manager.start(doctor, payload)
+
+
+@_batches.get("")
+async def list_imports(
+    doctor: Doctor,
+    manager: Manager,
+    page: int = Query(1, ge=1),
+    page_size: int = Query(20, ge=1, le=100),
+) -> Row:
+    return await manager.recent(doctor.user_id, page, page_size)
+
+
+@_batches.get("/{session_uid}")
+async def get_import(session_uid: str, doctor: Doctor, manager: Manager) -> Row:
+    b = await manager.get(session_uid, doctor.user_id)
+    return manager.view(b, await manager.items(b.uid))
+
+
+@_batches.put("/{session_uid}/chunks/{chunk_index}")
+async def put_chunk(
+    session_uid: str,
+    chunk_index: int,
+    doctor: Doctor,
+    manager: Manager,
+    file_index: Annotated[int, Form()],
+    chunk: Annotated[UploadFile, File()],
+    chunk_sha256: Annotated[str | None, Form()] = None,
+) -> Row:
+    return await manager.chunk(
+        doctor.user_id, session_uid, chunk_index, file_index, chunk, chunk_sha256
+    )
+
+
+@_batches.post("/{session_uid}/finalize")
+async def preview_import(session_uid: str, doctor: Doctor, manager: Manager) -> Row:
+    return await manager.finalize(doctor.user_id, session_uid)
+
+
+@_batches.post("/{session_uid}/submit")
+async def submit_import(
+    session_uid: str, payload: SubmitBatch, doctor: Doctor, manager: Manager
+) -> Row:
+    return await manager.submit(doctor.user_id, session_uid, payload)
+
+
+@_batches.post("/{session_uid}/retry")
+async def retry_import(session_uid: str, doctor: Doctor, manager: Manager) -> Row:
+    return await manager.submit(doctor.user_id, session_uid, None)
+
+
+@_batches.post("/{session_uid}/cancel")
+async def cancel_import(session_uid: str, doctor: Doctor, manager: Manager) -> Row:
+    return await manager.cancel(doctor.user_id, session_uid)
+
+
+router.include_router(_batches)

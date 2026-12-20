@@ -56,6 +56,8 @@ class KnowledgeDocumentResponse(BaseModel):
     id: int
     file_sha256: str
     title: str
+    title_zh: str = ""
+    collection_name: str = ""
     source_type: str
     evidence_level: str
     wound_tags: list[str] = Field(default_factory=list)

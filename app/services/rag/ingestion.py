@@ -66,6 +66,9 @@ class DocumentMetadata:
     publication_types: list[str] | None = None
     mesh_terms: list[str] | None = None
     fulltext_license: str = ""
+    title_zh: str = ""
+    collection_name: str = ""
+
     fulltext_source_channel: str = ""
     fulltext_source_url: str = ""
 
@@ -461,6 +464,7 @@ async def reindex_document_vectors(
             store = get_vector_store(settings)
             if not await store.upsert_chunks(
                 records,
+                title_zh=doc.title_zh,
                 force=force,
                 transport=transport,
                 progress=checkpoint,
@@ -546,6 +550,9 @@ async def ingest_document(
     transport: httpx.AsyncBaseTransport | None = None,
     progress: RagProgress | None = None,
     allow_content_upgrade: bool = True,
+    defer_bm25_sync: bool = False,
+    defer_vector_index: bool = False,
+    original_sha256: str | None = None,
     operator: TokenPayload | None = None,
 ) -> IngestResult:
     """Match by digest or academic identity before parsing or replacing chunks."""
@@ -555,7 +562,9 @@ async def ingest_document(
     if metadata.content_scope == "METADATA_ONLY":
         content_bytes = metadata.card()
         filename = "metadata.txt"
-    file_sha256 = await run_blocking(lambda: hashlib.sha256(content_bytes).hexdigest())
+    file_sha256 = original_sha256 or await run_blocking(
+        lambda: hashlib.sha256(content_bytes).hexdigest()
+    )
 
     d = KnowledgeDoc
     keys = [
@@ -598,6 +607,8 @@ async def ingest_document(
             existing,
             matched_by,
             allow_content_upgrade,
+            defer_bm25_sync,
+            defer_vector_index,
             operator,
         )
 
@@ -614,6 +625,8 @@ async def _ingest(
     existing: KnowledgeDoc | None,
     matched_by: str,
     allow_content_upgrade: bool,
+    defer_bm25_sync: bool,
+    defer_vector_index: bool,
     operator: TokenPayload | None,
 ) -> IngestResult:
     upgrade = bool(
@@ -655,6 +668,7 @@ async def _ingest(
         await session.commit()
         if (
             active_settings.rag_hybrid_enabled
+            and not defer_vector_index
             and not existing.is_deleted
             and existing.status == "INDEXED"
             and existing.vector_status != "INDEXED"
@@ -742,13 +756,17 @@ async def _ingest(
                 status="INDEXING",
             )
             session.add(doc)
-        if metadata.authors is not None:
+        doc.title_zh = doc.title_zh or metadata.title_zh[:512]
+        doc.collection_name = doc.collection_name or metadata.collection_name[:128]
+        if metadata.authors is not None and (
+            existing is None or not doc.authors_json or doc.authors_json == "[]"
+        ):
             doc.authors_json = json.dumps(metadata.authors, ensure_ascii=False)
         if metadata.mesh_terms is not None:
             doc.mesh_terms_json = json.dumps(metadata.mesh_terms, ensure_ascii=False)
         if metadata.publication_types is not None:
             doc.publication_types_json = json.dumps(metadata.publication_types, ensure_ascii=False)
-        doc.journal = metadata.journal[:256] or doc.journal or ""
+        doc.journal = doc.journal or metadata.journal[:256] or ""
         doc.fulltext_source_channel = metadata.fulltext_source_channel
         doc.fulltext_source_url = metadata.fulltext_source_url
         doc.fulltext_license = metadata.fulltext_license[:128]
@@ -769,13 +787,14 @@ async def _ingest(
     job.stage = "INDEXING_BM25"
     job.status = doc.status
     job.vector_status = doc.vector_status
-    await get_bm25_index(active_settings).sync_from_db(session, release_reads=True)
+    if not defer_bm25_sync:
+        await get_bm25_index(active_settings).sync_from_db(session, release_reads=True)
     job.processed_chunks = child_count
 
     if log:
         await clean_audit(session, active_settings, log)
     # Optionally index into embedded Qdrant when hybrid embedding key is configured
-    if active_settings.rag_hybrid_enabled:
+    if active_settings.rag_hybrid_enabled and not defer_vector_index:
         await reindex_document_vectors(
             session, doc.id, settings=active_settings, transport=transport, progress=job
         )

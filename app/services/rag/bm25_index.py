@@ -171,6 +171,8 @@ class IndexedChildChunk:
     content: str
     supported_assertions: list[str]
     tokens: list[str]
+    title_zh: str = ""
+    collection_name: str = ""
     source_origin: str = "LOCAL_UPLOAD"
     pmid: str | None = None
     pmcid: str | None = None
@@ -237,7 +239,9 @@ def indexed_child(
 ) -> IndexedChildChunk:
     tags = _strings(doc.wound_tags_json)
     tokens = (
-        tokenize_medical_text(f"{doc.title} {chunk.section_title} {chunk.content} {' '.join(tags)}")
+        tokenize_medical_text(
+            f"{doc.title} {doc.title_zh} {chunk.section_title} {chunk.content} {' '.join(tags)}"
+        )
         if tokenize
         else []
     )
@@ -246,6 +250,8 @@ def indexed_child(
         doc_id=doc.id,
         parent_chunk_id=chunk.parent_chunk_id,
         title=doc.title,
+        title_zh=doc.title_zh,
+        collection_name=doc.collection_name,
         source_type=doc.source_type,
         evidence_level=doc.evidence_level,
         year=doc.year,
@@ -294,12 +300,12 @@ async def _probe(session: AsyncSession) -> tuple[Any, ...]:
     return tuple((await session.execute(stmt)).one())
 
 
-_SCHEMA_VERSION = "2"
+_SCHEMA_VERSION = "3"
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS index_meta(key TEXT PRIMARY KEY,value TEXT);
 CREATE TABLE IF NOT EXISTS indexed_docs(
  doc_id INTEGER PRIMARY KEY, content_version INTEGER, updated_at TEXT, chunk_count INTEGER,
- title TEXT, source_type TEXT, evidence_level TEXT, year INTEGER,
+ title TEXT,title_zh TEXT,collection_name TEXT, source_type TEXT, evidence_level TEXT, year INTEGER,
  doi_or_ref TEXT, wound_tags_json TEXT,source_origin TEXT,pmid TEXT,pmcid TEXT,
  doi_normalized TEXT,content_scope TEXT,
  journal TEXT,authors_json TEXT,publication_types_json TEXT);
@@ -312,7 +318,8 @@ CREATE VIRTUAL TABLE IF NOT EXISTS chunks_fts USING fts5(
 """
 
 _ITEM_SQL = """
-SELECT c.chunk_id,c.doc_id,c.parent_chunk_id,d.title,d.source_type,d.evidence_level,
+SELECT c.chunk_id,c.doc_id,c.parent_chunk_id,d.title,d.title_zh,d.collection_name,
+ d.source_type,d.evidence_level,
  d.year,d.doi_or_ref,d.wound_tags_json,c.section_title,c.page_ref,c.content,
  c.supported_assertions_json,f.tokens,d.source_origin,d.pmid,d.pmcid,
  d.doi_normalized,d.content_scope,d.journal,d.authors_json,d.publication_types_json
@@ -327,6 +334,8 @@ def _item(row: sqlite3.Row) -> IndexedChildChunk:
         doc_id=row["doc_id"],
         parent_chunk_id=row["parent_chunk_id"],
         title=row["title"],
+        title_zh=row["title_zh"],
+        collection_name=row["collection_name"],
         source_type=row["source_type"],
         evidence_level=row["evidence_level"],
         year=row["year"],
@@ -533,7 +542,7 @@ class MedicalBM25Index:
             tokens.append((c.id, c.id, " ".join(item.tokens)))
         with self._write_lock:
             self._writer.executemany(
-                "INSERT INTO indexed_docs VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                "INSERT INTO indexed_docs VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (
                     (
                         d.id,
@@ -541,6 +550,8 @@ class MedicalBM25Index:
                         str(d.updated_at),
                         counts[d.id],
                         d.title,
+                        d.title_zh,
+                        d.collection_name,
                         d.source_type,
                         d.evidence_level,
                         d.year,
@@ -723,7 +734,7 @@ class MedicalBM25Index:
             item_token_set = set(item.tokens)
             matched_tokens = [tok for tok in unique_q_tokens if tok in item_token_set]
 
-            text_lower = f"{item.title} {item.section_title} {item.content}".lower()
+            text_lower = f"{item.title} {item.title_zh} {item.section_title} {item.content}".lower()
             acronym_boost = 0.0
             for _term, pat in active_acronyms:
                 if pat.search(text_lower):

@@ -1,10 +1,11 @@
-"""ORM entities for 微酶智护 (`weimei_db` — 19 canonical clinical, IoT, AI & RAG tables)."""
+"""ORM entities for 微酶智护 (`weimei_db` — 21 canonical clinical, IoT, AI & RAG tables)."""
 
 from datetime import datetime
 from typing import Any
 
 from sqlalchemy import (
     DDL,
+    JSON,
     Boolean,
     CheckConstraint,
     DateTime,
@@ -578,6 +579,8 @@ class KnowledgeDoc(Base):
         String(32), server_default="", nullable=False
     )
     fulltext_source_url: Mapped[str] = mapped_column(String(512), server_default="", nullable=False)
+    title_zh: Mapped[str] = mapped_column(String(512), server_default="")
+    collection_name: Mapped[str] = mapped_column(String(128), server_default="")
     fulltext_license: Mapped[str] = mapped_column(
         String(128), nullable=False, default="", server_default=""
     )
@@ -704,3 +707,24 @@ class DemoPatchPolicy(Base):
     updated_at: Mapped[datetime] = mapped_column(
         DateTime, default=now_mysql_naive, onupdate=now_mysql_naive
     )
+
+
+class RagImportSession(Base):
+    __tablename__ = "t_rag_import_session"
+    __table_args__ = (UniqueConstraint("owner", "request_key", name="uq_batch_request"),)
+    uid: Mapped[str] = mapped_column(String(32), primary_key=True)
+    owner: Mapped[int] = mapped_column(AutoBigInt)
+    request_key: Mapped[str | None] = mapped_column(String(128))
+    status: Mapped[str] = mapped_column(String(24), index=True)
+    expires_at: Mapped[datetime] = mapped_column(DateTime, index=True)
+    data: Mapped[dict[str, Any]] = mapped_column(JSON)
+
+
+class RagImportItem(Base):
+    __tablename__ = "t_rag_import_item"
+    session_uid: Mapped[str] = mapped_column(
+        ForeignKey("t_rag_import_session.uid", ondelete="CASCADE"), primary_key=True
+    )
+    item_id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=False)
+    status: Mapped[str] = mapped_column(String(24), index=True)
+    data: Mapped[dict[str, Any]] = mapped_column(JSON)
