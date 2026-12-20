@@ -4,11 +4,12 @@ import {
   encodeTelemetryHexFrame,
   physicalToRawElectrochemical,
 } from "@/api/hexProtocol";
-import { mapAlert, mapReading } from "@/api/mappers";
+import { mapAlert, mapReading, mapSession, mapPatch, mapCareEvent } from "@/api/mappers";
 import {
   createCareEventApi,
   createMeasurementApi,
   createMonitoringSessionApi,
+  fetchActivePatchSessionsApi,
   fetchBootstrapData,
   fetchCareEventsApi,
   injectSimulatorApi,
@@ -184,6 +185,7 @@ interface TelemetryState {
       operatorRole: UserRole;
     },
   ) => Promise<void>;
+  refreshActiveSessions: () => Promise<void>;
   replacePatchSession: (woundId: number, patchId: number, detail?: string) => Promise<void>;
   refreshPatchEvents: (woundId: number, sessionId: number) => Promise<void>;
   addAiReport: (woundId: number, report: AiReport) => void;
@@ -267,6 +269,80 @@ function appendReading(
         )
       : state.wounds,
     hexLogs: hexEntry ? [hexEntry, ...state.hexLogs].slice(0, 40) : state.hexLogs,
+    liveTick: state.liveTick + 1,
+  };
+}
+
+function mergeActiveSession(
+  state: TelemetryState,
+  session: MonitoringSession,
+  patch: PatchRecord,
+  event?: CareEvent,
+): Partial<TelemetryState> {
+  const { woundId, id, patchId } = session;
+  if (
+    !id ||
+    !session.deviceId ||
+    !patchId ||
+    session.status !== "ACTIVE" ||
+    patch.id !== patchId ||
+    !state.wounds.some((w) => w.id === woundId)
+  )
+    return {};
+  const old = state.sessions.find((s) => s.woundId === woundId && s.status === "ACTIVE");
+  // Ignore a delayed HTTP response or replayed frame from an earlier rotation.
+  if (
+    old &&
+    (id < old.id ||
+      (id === old.id &&
+        old.serverTime &&
+        session.serverTime &&
+        Date.parse(session.serverTime) < Date.parse(old.serverTime)))
+  )
+    return {};
+  // A duplicate delivery must not restart the elapsed interval of the same snapshot.
+  if (
+    old?.id === id &&
+    old.serverTime &&
+    old.serverTime === session.serverTime &&
+    old.remainingSeconds === session.remainingSeconds &&
+    old.effectiveUsedSeconds === session.effectiveUsedSeconds
+  ) {
+    session = { ...session, syncedAtMs: old.syncedAtMs };
+  }
+  const careEventsByWound =
+    event?.id && event.woundId === woundId
+      ? {
+          ...state.careEventsByWound,
+          [woundId]: [
+            event,
+            ...(state.careEventsByWound[woundId] ?? []).filter((e) => e.id !== event.id),
+          ],
+        }
+      : state.careEventsByWound;
+  return {
+    sessions: [
+      ...state.sessions
+        .filter((s) => s.id !== id)
+        .map((s) =>
+          s.id === old?.id
+            ? {
+                ...s,
+                status: "CLOSED" as const,
+                endedAt: session.startedAt,
+                endReason: "PATCH_CHANGE" as const,
+              }
+            : s,
+        ),
+      session,
+    ],
+    patches: [
+      ...state.patches
+        .filter((p) => p.id !== patchId)
+        .map((p) => (p.id === old?.patchId ? { ...p, status: "REPLACED" as const } : p)),
+      { ...patch, status: "IN_USE" },
+    ],
+    careEventsByWound,
     liveTick: state.liveTick + 1,
   };
 }
@@ -359,11 +435,36 @@ export const useTelemetryStore = create<TelemetryState>((set, get) => ({
           const msg = JSON.parse(String(evt.data)) as {
             event?: string;
             wound_id?: number;
+            patient_id?: number;
             data?: Record<string, unknown>;
           };
           if (!msg.event || !msg.data) return;
 
-          if (msg.event === "telemetry" && msg.wound_id) {
+          if (msg.event === "session_updated" && msg.wound_id) {
+            const wound = get().wounds.find(w => w.id === msg.wound_id);
+            if (!wound || (msg.patient_id != null && wound.patientId !== msg.patient_id)) return;
+            const session = mapSession(msg.data.session as Record<string, unknown>);
+            if (session.woundId !== wound.id) return;
+            const raw = msg.data.patch as Record<string, unknown>;
+            if (raw.id !== session.patchId || typeof raw.patch_sn !== "string" || !raw.patch_sn) return;
+            const known = get().patches.find(p => p.id === session.patchId);
+            const patch: PatchRecord = raw.batch_no ? mapPatch(raw) : {
+              ...known,
+              id: session.patchId,
+              patchSn: raw.patch_sn,
+              status: "IN_USE",
+              shelfLifeHours: session.shelfLifeHours ?? known?.shelfLifeHours ?? 72,
+              expiresAt: known?.expiresAt ?? null,
+            };
+            const event = msg.data.care_event
+              ? mapCareEvent({
+                  wound_id: wound.id,
+                  session_id: session.id,
+                  operator_name: session.isSimulated ? "演示系统" : "医护人员",
+                  ...(msg.data.care_event as Record<string, unknown>),
+                }) : undefined;
+            set(state => mergeActiveSession(state, session, patch, event));
+          } else if (msg.event === "telemetry" && msg.wound_id) {
             const wid = Number(msg.wound_id);
             const rawReading = (msg.data.reading as Record<string, unknown> | undefined) ?? msg.data;
             const mapped = mapReading({ ...rawReading, kinetics: msg.data.kinetics ?? rawReading.kinetics });
@@ -865,6 +966,30 @@ export const useTelemetryStore = create<TelemetryState>((set, get) => ({
     }));
   },
 
+  refreshActiveSessions: async () => {
+    if (useAuthStore.getState().user?.role !== "DOCTOR") throw new Error("仅医护人员可管理演示");
+    const version = loadVersion;
+    const before = get().sessions;
+    const { sessions, patches } = await fetchActivePatchSessionsApi();
+    if (version !== loadVersion) return;
+    const changed = sessions.filter(s => !before.some(old => old.id === s.id));
+    set(state => {
+      let next = state;
+      for (const session of sessions) {
+        const patch = patches.find(p => p.id === session.patchId);
+        if (!patch) throw new Error("未取得当前贴片资料");
+        next = { ...next, ...mergeActiveSession(next, session, patch) };
+      }
+      return next;
+    });
+    await Promise.all(changed.map(async session => {
+      const events = await fetchCareEventsApi(session.woundId);
+      if (events.some(e => e.woundId !== session.woundId)) throw new Error("护理记录归属不一致");
+      if (version !== loadVersion || !get().sessions.some(s => s.id === session.id && s.status === "ACTIVE")) return;
+      set(state => ({ careEventsByWound: { ...state.careEventsByWound, [session.woundId]: events } }));
+    }));
+  },
+
   replacePatchSession: async (woundId, patchId, detail) => {
     const { sessions, patches } = get();
     const old = sessions.find((s) => s.woundId === woundId && s.status === "ACTIVE");
@@ -883,19 +1008,7 @@ export const useTelemetryStore = create<TelemetryState>((set, get) => ({
     ) throw new Error("返回的监测会话与所选贴片不一致");
 
     // The POST has committed. A failed timeline refresh must never repeat the replacement.
-    set((state) => ({
-      sessions: [
-        ...state.sessions.map((s) => s.id === old.id
-          ? { ...s, status: "CLOSED" as const, endedAt: session.startedAt, endReason: "PATCH_CHANGE" as const }
-          : s),
-        session,
-      ],
-      patches: state.patches.map((p) => {
-        if (p.id === old.patchId) return { ...p, status: "REPLACED" as const };
-        if (p.id === patchId) return { ...p, status: "IN_USE" as const };
-        return p;
-      }),
-    }));
+    set(state => mergeActiveSession(state, session, patch));
     await get().refreshPatchEvents(woundId, session.id);
   },
 

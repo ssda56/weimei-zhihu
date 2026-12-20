@@ -96,26 +96,66 @@ export interface DeviceRecord {
   isOnline: boolean;
 }
 
+// A rotation broadcast carries identity and usage only, without inventory metadata.
 export interface PatchRecord {
   id: number;
   patchSn: string;
-  batchNo: string;
-  patchModel: "CHRONIC" | "POST_OP" | "DAILY" | "PEDIATRIC";
-  lacsGraftingPct: number;
-  zfmsLoadingUgMl: number;
+  batchNo?: string;
+  patchModel?: "CHRONIC" | "POST_OP" | "DAILY" | "PEDIATRIC";
+  lacsGraftingPct?: number;
+  zfmsLoadingUgMl?: number;
   shelfLifeHours: number;
   status: "UNUSED" | "IN_USE" | "REPLACED" | "EXPIRED";
-  manufacturedAt: string;
+  manufacturedAt?: string;
   expiresAt: string | null;
 }
 
-export interface MonitoringSession {
+export type PatchLifecycleStatus = "NORMAL" | "EXPIRING_SOON" | "CRITICAL" | "EXPIRED";
+
+export interface PatchSnapshot {
+  isSimulated?: boolean;
+  shelfLifeHours?: number;
+  effectiveUsedSeconds?: number;
+  remainingSeconds?: number;
+  patchLifecycleStatus?: PatchLifecycleStatus;
+  serverTime?: string | null;
+  syncedAtMs?: number;
+  patchSn?: string;
+  startedAt: string;
+}
+
+export interface DemoPatchLifecycleItem extends PatchSnapshot {
+  patientId: number;
+  patientCode: string;
+  woundCode: string;
+  sessionId: number;
+  patchId: number;
+  deviceId: number;
+  woundId: number;
+  patientName: string;
+  woundType: WoundType;
+  deviceUid: string;
+  autoRotateEnabled: boolean;
+  holdExpired: boolean;
+  nextAutoRotateAt: string | null;
+  lastRotatedAt: string | null;
+  defaultUsedHours: number;
+  defaultScenario: string;
+  rotationCount: number;
+}
+
+export interface DemoLifecycleOverview {
+  globalAutoRotateEnabled: boolean;
+  serverTime: string;
+  items: DemoPatchLifecycleItem[];
+}
+
+export interface MonitoringSession extends PatchSnapshot {
   id: number;
   woundId: number;
   deviceId: number;
   patchId: number;
   status: "ACTIVE" | "CLOSED";
-  startedAt: string;
   endedAt: string | null;
   endReason: "PATCH_CHANGE" | "HEALED" | "DEVICE_SWAP" | null;
   cumulativeLacsReleasePct: number;

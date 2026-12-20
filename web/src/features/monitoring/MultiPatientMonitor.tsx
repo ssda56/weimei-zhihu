@@ -1,3 +1,4 @@
+import { PatchLifecycleBadge } from "@/components/shared/PatchLifecycleBadge";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import {
@@ -6,7 +7,6 @@ import {
   ArrowUpDown,
   BatteryCharging,
   BellRing,
-  Clock,
   Cpu,
   LayoutGrid,
   List,
@@ -28,7 +28,6 @@ import { SparklineSvg } from "@/features/monitoring/SparklineSvg";
 import {
   formatRelativeMinutes,
   getMetricSeverity,
-  hoursSince,
   resolveQualityBadge,
   resolveSourceProvenance,
 } from "@/lib/formatters";
@@ -73,11 +72,6 @@ export function MultiPatientMonitor() {
       const kineticsList = kineticsByWound[wound.id] ?? [];
       const latestKinetics = kineticsList[kineticsList.length - 1];
       const riskScore = latestKinetics?.riskScore ?? 30;
-      const elapsedHours = session ? hoursSince(session.startedAt) : 0;
-      const remainingHours = Math.max(
-        0,
-        (patch?.shelfLifeHours ?? 72) - elapsedHours,
-      );
       const sparklineRos = readings.slice(-16).map((r) => r.rosUmol);
       const provenance = resolveSourceProvenance(latestValid?.dataSource, device);
       const qualityBadge = resolveQualityBadge(latestValid?.qualityStatus);
@@ -91,7 +85,6 @@ export function MultiPatientMonitor() {
         latestValid,
         latestKinetics,
         riskScore,
-        remainingHours,
         sparklineRos,
         provenance,
         qualityBadge,
@@ -479,12 +472,9 @@ export function MultiPatientMonitor() {
                       />
                     </div>
 
-                    {/* Footer: Patch ref remaining hours + MAX17048 battery */}
-                    <div className="pt-2.5 border-t border-hairline flex items-center justify-between text-[11px] text-ink-secondary tabular-nums">
-                      <span className="inline-flex items-center gap-1">
-                        <Clock className="w-3.5 h-3.5 text-brand" />
-                        贴片参考剩余 {item.remainingHours}h / 72h
-                      </span>
+                    {/* Footer: Patch lifecycle + MAX17048 battery */}
+                    <div className="pt-2.5 border-t border-hairline flex flex-wrap gap-1 items-center justify-between text-[11px] text-ink-secondary tabular-nums">
+                      <div className="flex items-center gap-1">贴片 <PatchLifecycleBadge snapshot={item.session} shelfLifeHours={item.patch?.shelfLifeHours} /></div>
                       <span className="inline-flex items-center gap-1">
                         <BatteryCharging className="w-3.5 h-3.5 text-teal-clinical" />
                         MAX17048 {item.device?.batteryPct ?? "--"}%
@@ -532,6 +522,7 @@ export function MultiPatientMonitor() {
                             <div className="text-[11px] text-ink-secondary font-mono tabular-nums">
                               {item.patient?.bedNo} · {item.wound.woundCode}
                             </div>
+                            <PatchLifecycleBadge snapshot={item.session} shelfLifeHours={item.patch?.shelfLifeHours} />
                           </td>
                           <td className="py-3 px-3">
                             <div className="text-ink-primary font-medium">

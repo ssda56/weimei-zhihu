@@ -1,3 +1,4 @@
+import { PatchLifecycleBadge } from "@/components/shared/PatchLifecycleBadge";
 import { buildWoundRoute, useRouteWoundContext, WoundSelectionPrompt } from "@/components/shared/WoundRoute";
 import { ClinicalDataStatus } from "@/components/shared/ClinicalDataStatus";
 import { useEffect, useMemo, useState } from "react";
@@ -126,6 +127,8 @@ function WoundShowcase({
   const session = sessions.find(
     (s) => s.woundId === wound.id && s.status === "ACTIVE",
   );
+  const patch = useTelemetryStore(s => s.patches.find(p => p.id === session?.patchId));
+  const serial = patch?.patchSn || session?.patchSn || "--";
   const device = devices.find((d) => d.id === session?.deviceId);
   const readings = readingsByWound[wound.id] ?? [];
   const latestValid = useMemo(
@@ -529,7 +532,7 @@ function WoundShowcase({
           </div>
 
           {/* Device & MAX17048 / TP4056 Power footer */}
-          <div className="rounded-xl bg-subtle/80 border border-hairline px-2.5 py-2 text-[11px] space-y-1 shrink-0">
+          <div className="rounded-xl bg-subtle/80 border border-hairline px-2 py-1 text-[11px] leading-tight space-y-0.5 shrink-0">
             <div className="flex items-center justify-between">
               <span className="text-ink-secondary inline-flex items-center gap-1">
                 <Cpu className="w-3 h-3 text-brand" />
@@ -550,6 +553,12 @@ function WoundShowcase({
                 MAX17048 {device?.batteryPct ?? "--"}% ({device?.batteryMv ?? "--"}mV)
               </span>
               <span className="font-mono text-[10px]">{device ? CHARGING_LABELS[device.chargingState] : "--"}</span>
+            </div>
+            <div className="flex items-center justify-between gap-1 text-[10px] tabular-nums">
+              <span className="truncate" title={serial}>贴片 {serial}</span>
+              <div className="shrink-0">
+                <PatchLifecycleBadge snapshot={session} shelfLifeHours={patch?.shelfLifeHours} />
+              </div>
             </div>
           </div>
         </section>

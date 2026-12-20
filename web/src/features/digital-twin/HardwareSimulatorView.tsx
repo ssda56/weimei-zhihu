@@ -1,3 +1,6 @@
+import { PatchLifecycleBadge } from "@/components/shared/PatchLifecycleBadge";
+import { useAuthStore } from "@/stores/authStore";
+import { DemoDataManagerDialog } from "./DemoDataManagerDialog";
 import { useState } from "react";
 import { SimulatorStreamSwitch } from "./SimulatorStreamSwitch";
 import {
@@ -54,6 +57,10 @@ const SCENARIO_CARDS: Array<{
 ];
 
 export function HardwareSimulatorView({ selectedWoundId }: { selectedWoundId: number }) {
+  const doctor = useAuthStore(s => s.user?.role === "DOCTOR");
+  const [manage, setManage] = useState(false);
+  const session = useTelemetryStore(s => s.sessions.find(v => v.woundId === selectedWoundId && v.status === "ACTIVE"));
+  const patch = useTelemetryStore(s => s.patches.find(p => p.id === session?.patchId));
   const injectScenario = useTelemetryStore((s) => s.injectScenario);
   const injectSimulatedReading = useTelemetryStore((s) => s.injectSimulatedReading);
   const hexLogs = useTelemetryStore((s) => s.hexLogs).filter((log) => log.woundId === selectedWoundId);
@@ -119,7 +126,15 @@ export function HardwareSimulatorView({ selectedWoundId }: { selectedWoundId: nu
               临床场景仿真
             </h3>
           </div>
-          <DataProvenanceBadge kind="SIMULATED" />
+          <div className="flex gap-2 items-center">
+            <DataProvenanceBadge kind="SIMULATED" />
+            {doctor && <Button size="sm" variant="secondary" onClick={() => setManage(true)}>演示数据管理</Button>}
+          </div>
+        </div>
+        {doctor && manage && <DemoDataManagerDialog onClose={() => setManage(false)} />}
+        <div className="flex gap-2 items-center flex-wrap text-xs">
+          贴片 {patch?.patchSn || session?.patchSn || "未登记"}
+          <PatchLifecycleBadge snapshot={session} shelfLifeHours={patch?.shelfLifeHours} detailed />
         </div>
 
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">

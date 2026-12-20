@@ -22,6 +22,7 @@ import type {
   LiteratureCitation,
   MetricQualityMap,
   MonitoringSession,
+  PatchSnapshot,
   PatchRecord,
   PatientRecord,
   QualityStatus,
@@ -133,6 +134,20 @@ export function mapPatch(raw: RawObj): PatchRecord {
   };
 }
 
+export function mapPatchSnapshot(raw: RawObj): PatchSnapshot {
+  return {
+    startedAt: asStr(raw.started_at),
+    patchSn: asStr(raw.patch_sn),
+    isSimulated: raw.is_simulated === true,
+    shelfLifeHours: asOptNum(raw.shelf_life_hours) ?? undefined,
+    effectiveUsedSeconds: asOptNum(raw.effective_used_seconds) ?? undefined,
+    remainingSeconds: asOptNum(raw.remaining_seconds) ?? undefined,
+    patchLifecycleStatus: raw.patch_lifecycle_status as PatchSnapshot["patchLifecycleStatus"],
+    serverTime: asOptIso(raw.server_time),
+    syncedAtMs: Date.now(),
+  };
+}
+
 export function mapSession(raw: RawObj): MonitoringSession {
   if ((raw.status !== "ACTIVE" && raw.status !== "CLOSED") || !raw.started_at) {
     throw new Error("无法核实监测会话状态");
@@ -143,7 +158,7 @@ export function mapSession(raw: RawObj): MonitoringSession {
     deviceId: asNum(raw.device_id),
     patchId: asNum(raw.patch_id),
     status: raw.status,
-    startedAt: asIso(raw.started_at),
+    ...mapPatchSnapshot(raw),
     endedAt: asOptIso(raw.ended_at),
     endReason: raw.end_reason ? (asStr(raw.end_reason) as MonitoringSession["endReason"]) : null,
     cumulativeLacsReleasePct: asNum(raw.cumulative_lacs_release_pct, 0),
