@@ -49,8 +49,15 @@ class Settings(BaseSettings):
     ncbi_email: str | None = None
     ncbi_tool: str = "weimei-zhihu"
     ncbi_eutils_base_url: str = "https://eutils.ncbi.nlm.nih.gov/entrez/eutils"
-    ncbi_idconv_base_url: str = "https://www.ncbi.nlm.nih.gov/pmc/utils/idconv/v1.0"
-    ncbi_pmc_oai_base_url: str = "https://pmc.ncbi.nlm.nih.gov/api/oai/v1/mh"
+    ncbi_idconv_base_url: str = "https://pmc.ncbi.nlm.nih.gov/tools/idconv/api/v1/articles/"
+    ncbi_pmc_oai_base_url: str = "https://pmc.ncbi.nlm.nih.gov/api/oai/v1/mh/"
+    europe_pmc_base_url: str = "https://www.ebi.ac.uk/europepmc/webservices/rest"
+    fulltext_pmc_timeout_seconds: float = Field(default=4.0, gt=0)
+    fulltext_europe_pmc_timeout_seconds: float = Field(default=8.0, gt=0)
+    fulltext_publisher_timeout_seconds: float = Field(default=12.0, gt=0)
+    fulltext_total_budget_seconds: float = Field(default=20.0, gt=0)
+    fulltext_max_download_bytes: int = Field(default=12582912, gt=0)
+    fulltext_max_pdf_pages: int = Field(default=80, gt=0)
     pubmed_timeout_seconds: float = Field(default=15.0, gt=0)
     pubmed_ai_translate_timeout_seconds: float = Field(default=15.0, gt=0)
     pubmed_max_batch_import: int = Field(default=50, ge=1, le=50)

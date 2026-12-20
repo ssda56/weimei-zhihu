@@ -10,13 +10,18 @@ from app.services.rag.schemas import (
     BatchDeleteRequest,
     BatchDeleteResponse,
     DocumentLifecycleResponse,
+    ImportMode,
     IngestResult,
     LiteratureEvidence,
+    PubMedFulltextCheck,
     PubMedImportItem,
     PubMedJob,
     PubMedResults,
     PubMedSearch,
     PubMedTranslation,
+    PubMedVerifyFulltextRequest,
+    PubMedVerifyFulltextResponse,
+    PubMedVerifyItem,
     RagProgress,
     RetrievalResult,
     VectorCleanupResult,
@@ -35,6 +40,8 @@ class KnowledgeDocumentResponse(BaseModel):
     doi_url: str | None = None
     mesh_terms: list[str] = Field(default_factory=list)
     fulltext_license: str = ""
+    fulltext_source_channel: str = ""
+    fulltext_source_url: str = ""
     is_deleted: bool = False
     deleted_at: datetime | None = None
     deleted_by_name: str = ""
@@ -83,6 +90,10 @@ class RagSearchResponse(RetrievalResult):
 
 __all__ = [
     "PubMedTranslation",
+    "PubMedVerifyItem",
+    "PubMedFulltextCheck",
+    "PubMedVerifyFulltextRequest",
+    "PubMedVerifyFulltextResponse",
     "PubMedJob",
     "PubMedResults",
     "PubMedSearch",
@@ -121,5 +132,6 @@ class PubMedQueryRequest(BaseModel):
 
 
 class PubMedImportRequest(BaseModel):
+    import_mode: ImportMode = "PREFER_FULLTEXT"
     items: list[PubMedImportItem] = Field(min_length=1, max_length=50)
     async_mode: bool = True

@@ -19,7 +19,7 @@ from app.services.ai.schemas import DraftClaim, StructuredClinicalDraft
 from app.services.ai.verifier import verify_clinical_draft
 from app.services.rag import retrieve_evidence
 from app.services.rag.pubmed_classifier import classify
-from app.services.rag.pubmed_client import PubMedClient, PubMedError, _xml
+from app.services.rag.pubmed_client import PubMedClient, PubMedError, _xml, clear_fulltext_cache
 from app.services.rag.pubmed_query import (
     clear_translation_cache,
     identifier,
@@ -28,6 +28,13 @@ from app.services.rag.pubmed_query import (
 )
 from app.services.rag.schemas import PubMedArticle
 from app.services.seed_service import seed_demo_data_if_empty
+
+
+@pytest.fixture(autouse=True)
+def isolated_fulltext():
+    clear_fulltext_cache()
+    yield
+    clear_fulltext_cache()
 
 
 def article(uid):
@@ -72,7 +79,9 @@ class Server:
     def __call__(self, req):
         self.requests.append(req)
         p = httpx.QueryParams(req.content.decode()) if req.method == "POST" else req.url.params
-        path = req.url.path.split("/")[-1]
+        path = req.url.path.rstrip("/").split("/")[-1]
+        if req.url.host in {"www.ebi.ac.uk", "doi.org"}:
+            return httpx.Response(404)
         if path == "esearch.fcgi":
             return httpx.Response(200, json={"esearchresult": {"count": "2", "idlist": ["1", "2"]}})
         if path == "esummary.fcgi":
@@ -101,7 +110,7 @@ class Server:
                 text="""<eLinkResult><LinkSet><IdList><Id>1</Id></IdList>
             <LinkSetDb><Link><Id>11</Id></Link></LinkSetDb></LinkSet></eLinkResult>""",
             )
-        if path == "v1.0":
+        if path == "articles":
             return httpx.Response(200, json={"records": [{"pmid": 1, "pmcid": "PMC1"}]})
         assert path == "mh" and p["metadataPrefix"] == "pmc"
         uid = p["identifier"].split(":")[-1]
@@ -143,6 +152,83 @@ async def test_six_interfaces(server, test_settings, caplog):
     assert s.ncbi_api_key not in caplog.text and "Full text 清创" not in caplog.text
     with pytest.raises(PubMedError):
         _xml(b'<!DOCTYPE x [<!ENTITY a "bad">]><x>&a;</x>')
+
+
+@pytest.mark.parametrize("status", [301, 302, 307, 308])
+async def test_oai_slash_redirect(server, test_settings, status):
+    legacy = "https://pmc.ncbi.nlm.nih.gov/api/oai/v1/mh"
+    settings = test_settings.model_copy(update={"ncbi_pmc_oai_base_url": legacy})
+    requests = []
+
+    def handle(req):
+        requests.append(req)
+        if len(requests) == 1:
+            assert req.url.path == "/api/oai/v1/mh"
+            return httpx.Response(
+                status, headers={"Location": req.url.path + "/?" + req.url.query.decode()}
+            )
+        assert req.url.path == "/api/oai/v1/mh/"
+        assert req.url.params == requests[0].url.params
+        return server(req)
+
+    result = await PubMedClient(settings, httpx.MockTransport(handle)).inspect_pmc_fulltext("PMC1")
+    assert result.available and result.license == "CC BY" and "Full text 清创 1" in result.text
+    assert len(requests) == 2
+
+
+@pytest.mark.parametrize(
+    "location",
+    [
+        "https://pmc.ncbi.nlm.nih.gov.evil.invalid/mh/",
+        "//evilncbi.nlm.nih.gov/mh/",
+        "http://pmc.ncbi.nlm.nih.gov/mh/",
+        "https://ncbi.nlm.nih.gov@evil.invalid/mh/",
+        "/mh/?api_key=private",
+        "/mh/?token=private",
+    ],
+)
+async def test_oai_unsafe_redirect(server, test_settings, location):
+    calls = []
+
+    def handle(req):
+        calls.append(req)
+        return httpx.Response(301, headers={"Location": location})
+
+    settings = test_settings.model_copy(update={"ncbi_api_key": "private"})
+    result = await PubMedClient(settings, httpx.MockTransport(handle)).inspect_pmc_fulltext("PMC1")
+    assert not result.available and result.reason_code == "SOURCE_UNAVAILABLE"
+    assert len(calls) == 1
+
+
+async def test_legacy_idconv_redirect_preserves_ids(server, test_settings):
+    old = "https://www.ncbi.nlm.nih.gov/pmc/utils/idconv/v1.0"
+    canonical = "https://pmc.ncbi.nlm.nih.gov/tools/idconv/api/v1/articles/"
+    settings = test_settings.model_copy(update={"ncbi_idconv_base_url": old})
+
+    def handle(req):
+        if req.url.host == "www.ncbi.nlm.nih.gov":
+            return httpx.Response(301, headers={"Location": canonical})
+        assert str(req.url).split("?")[0] == canonical
+        assert req.url.params["ids"] == "PMC1"
+        return server(req)
+
+    client = PubMedClient(settings, httpx.MockTransport(handle))
+    assert await client.resolve({"pmcid": "PMC1"}) == ["1"]
+
+
+async def test_redirect_limit_and_post_credentials(server, test_settings):
+    calls = []
+
+    def handle(req):
+        calls.append(req)
+        assert req.method == "POST" and "private" not in str(req.url)
+        assert httpx.QueryParams(req.content.decode())["api_key"] == "private"
+        return httpx.Response(302, headers={"Location": "https://ncbi.nlm.nih.gov/loop"})
+
+    settings = test_settings.model_copy(update={"ncbi_api_key": "private"})
+    with pytest.raises(PubMedError):
+        await PubMedClient(settings, httpx.MockTransport(handle)).esearch("wound")
+    assert len(calls) == 3
 
 
 async def test_backoff(test_settings):
@@ -309,13 +395,27 @@ async def test_jobs_and_roles(api, server, db_manager):
     assert retry.status_code == 202
     assert (await wait_job(c, retry.json()["job_id"]))["failed"] == 0
     assert server.fetches == ["4"]
+    server.requests.clear()
+    cached = (await c.post("pubmed/search", json=payload)).json()["items"]
+    assert [i["fulltext_status"] for i in cached] == ["VERIFIED", "ABSTRACT_ONLY"]
+    assert cached[1]["local_status"] == "IN_LIBRARY"
+    assert cached[1]["fulltext_reason_code"] == "LICENSE_ERROR"
+    assert cached[0]["fulltext_license"] == "CC BY"
+    clear_fulltext_cache()
     hits = (await c.post("pubmed/search", json=payload)).json()["items"]
+    assert all(i["fulltext_status"] == "UNVERIFIED" for i in hits)
+    assert not any("identifier" in r.url.params for r in server.requests)
     assert [h["local_status"] for h in hits] == ["IN_LIBRARY", "UPGRADABLE_ABSTRACT"]
     assert all(i["status"] == "DUPLICATE" for i in (await submit(c, "1", "5"))["items"])
     server.full.add("2")
     upgraded = (await submit(c, "2"))["items"][0]
     key = upgraded["doc_id"]
     assert upgraded["status"] == "UPGRADED" and key == batch["items"][1]["doc_id"]
+    clear_fulltext_cache()
+    server.full.remove("2")
+    existing = (await submit(c, "2"))["items"][0]
+    assert existing["content_scope"] == "FULL_TEXT" and existing["fulltext_license"] == "CC BY"
+    assert existing["doc_id"] == key and existing["fulltext_reason"]
     assert (await c.delete(f"documents/{key}")).status_code == 200
     assert (await submit(c, "2"))["items"][0]["status"] == "IN_TRASH"
     assert (await c.post("pubmed/search", json=payload)).json()["items"][1][
@@ -330,6 +430,7 @@ async def test_jobs_and_roles(api, server, db_manager):
     for url, data in [
         ("pubmed/translate-query", payload),
         ("pubmed/search", payload),
+        ("pubmed/verify-fulltext", {"items": [{"pmid": "1"}]}),
         ("pubmed/import", {"items": [{"pmid": "1"}]}),
         (path + "/retry", {}),
     ]:
@@ -439,6 +540,7 @@ async def test_oai_refusals_and_license_allowlist(test_settings, server):
             "CC BY",
         ),
     ]:
+        clear_fulltext_cache()
 
         def handle(req, data=xml):
             return httpx.Response(200, text=data)
@@ -705,3 +807,630 @@ def test_unrelated_terms(abstract):
 )
 def test_study_type_boundaries(text, expected):
     assert classify(PubMedArticle(pmid="1", title=text)).study_type_code == expected
+
+
+_BY = "https://creativecommons.org/licenses/by/4.0/"
+_BMC = """<license license-type="OpenAccess">
+<license_ref specific-use="textmining" content-type="ccbylicense">https://creativecommons.org/licenses/by/4.0/</license_ref>
+<license-p><bold>Open Access</bold>This article is licensed under a Creative Commons Attribution
+4.0 International License, which permits use, sharing, adaptation, distribution and reproduction
+in any medium or format, as long as you give appropriate credit to the original author(s) and
+the source, provide a link to the Creative Commons licence, and indicate if changes were made.
+The images or other third party material in this article are included in the article's Creative
+Commons licence, unless indicated otherwise in a credit line to the material.
+If material is not included in the article's Creative Commons licence and your intended use is
+not permitted by statutory regulation or exceeds the permitted use, you will need to obtain
+permission directly from the copyright holder. To view a copy of this licence, visit
+<ext-link ext-link-type="uri" xlink:href="http://creativecommons.org/licenses/by/4.0/">http://creativecommons.org/licenses/by/4.0/</ext-link>.
+The Creative Commons Public Domain Dedication waiver
+(<ext-link ext-link-type="uri" xlink:href="http://creativecommons.org/publicdomain/zero/1.0/">http://creativecommons.org/publicdomain/zero/1.0/</ext-link>)
+applies to the data made available in this article, unless otherwise stated in a credit line to
+the data.</license-p></license>"""
+
+
+def licensed(license_xml):
+    return jats("1").replace(f'<license xlink:href="{_BY}"/>', license_xml)
+
+
+async def test_bmc_verification_and_import(api, db_manager):
+    c, app, _ = api
+    uid = "32998720"
+    record = (
+        article(uid)
+        .replace("PMC32998720", "PMC7528332")
+        .replace("10.1234/ABC32998720", "10.1186/s12941-020-00389-5")
+    )
+    # Supplied PMC7528332 license, synthetic paragraphs matching the reported scale.
+    body = "".join(f"<p>Paragraph {i} " + "wound healing. " * 50 + "</p>" for i in range(70))
+    xml = licensed(_BMC).replace("<p>Full text 清创 1</p>", body)
+    calls = []
+
+    def handler(req):
+        if req.url.path.endswith("efetch.fcgi"):
+            return httpx.Response(200, text=f"<PubmedArticleSet>{record}</PubmedArticleSet>")
+        calls.append(req.url.params["identifier"])
+        return httpx.Response(200, text=xml)
+
+    app.state.pubmed_transport = httpx.MockTransport(handler)
+    item = {"pmid": uid, "pmcid": "PMC7528332"}
+    response = await c.post("pubmed/verify-fulltext", json={"items": [item]})
+    assert response.status_code == 200
+    check = response.json()["items"][0]
+    assert check["fulltext_status"] == "VERIFIED" and check["fulltext_available"]
+    assert check["fulltext_source_channel"] == "PMC"
+    assert check["fulltext_reason_code"] == "OK" and check["fulltext_license"] == "CC BY"
+    imported = (await submit(c, uid))["items"][0]
+    assert imported["content_scope"] == "FULL_TEXT" and imported["fulltext_license"] == "CC BY"
+    assert imported["fulltext_reason_code"] == "OK" and not imported["fulltext_reason"]
+    assert calls == ["oai:pubmedcentral.nih.gov:7528332"]
+    async with db_manager.sessionmaker() as db:
+        assert await db.scalar(
+            select(KnowledgeChunk.id).where(
+                KnowledgeChunk.doc_id == imported["doc_id"],
+                KnowledgeChunk.content.contains("Paragraph 69"),
+            )
+        )
+
+
+@pytest.mark.parametrize(
+    ("license_xml", "expected"),
+    [
+        ("<license><license-p>" + _BMC.split("<license-p>")[1], "CC BY"),
+        (f'<license href="{_BY}">without restriction</license>', "CC BY"),
+        ('<license license-type="cc-by-nc">for non-commercial use only</license>', "CC BY-NC"),
+        (
+            '<license license-type="cc-by-nd">no modifications or adaptations are made</license>',
+            "CC BY-ND",
+        ),
+        ('<license license-type="cc0">no copyright</license>', "CC0"),
+        (f'<license><license-p><ext-link href="{_BY}"/></license-p></license>', "CC BY"),
+        (
+            f"<license><license_ref>{_BY}</license_ref><license_ref>bad</license_ref></license>",
+            "LICENSE_UNRECOGNIZED",
+        ),
+        (
+            f"<license><license_ref>{_BY}</license_ref>"
+            f"<license_ref>{_BY.replace('4.0', '3.0')}</license_ref></license>",
+            "LICENSE_CONFLICT",
+        ),
+        ('<license license-type="restricted">CC BY</license>', "LICENSE_RESTRICTED"),
+        ('<license license-type="closed-access">CC BY</license>', "LICENSE_RESTRICTED"),
+        ('<license license-type="unknown">CC BY</license>', "LICENSE_UNRECOGNIZED"),
+        (f'<license href="{_BY}">Third party material is not covered by CC BY.</license>', "CC BY"),
+        (
+            f'<license href="{_BY}">Figures excluded, this article is not open access.</license>',
+            "LICENSE_RESTRICTED",
+        ),
+        (f'<license href="{_BY}?x"/>', "LICENSE_UNRECOGNIZED"),
+        (f'<license href="{_BY}">CC BY-NC</license>', "LICENSE_CONFLICT"),
+        (f'<license href="{_BY}">non-commercial use only</license>', "LICENSE_CONFLICT"),
+        (f'<license href="{_BY}"/><license>CC0</license>', "LICENSE_CONFLICT"),
+        *[
+            (f'<license href="{_BY}">{text}</license>', "LICENSE_RESTRICTED")
+            for text in [
+                "All rights are reserved",
+                "All rights reserved",
+                "not licensed under CC BY",
+                "Third party material excluded. This article itself is not licensed under CC BY",
+                "not permitted",
+                "not covered",
+                "not granted",
+                "no reuse",
+                "permission required",
+                "not open access",
+                "protected by copyright",
+                "proprietary",
+                "closed-access",
+                "restricted-use",
+                "not in the public domain",
+            ]
+        ],
+    ],
+)
+async def test_article_permissions(server, test_settings, license_xml, expected):
+    xml = licensed(license_xml).replace(
+        "</body>",
+        "<fig><permissions><license>All rights reserved</license></permissions></fig></body>",
+    )
+    client = PubMedClient(
+        test_settings, httpx.MockTransport(lambda _: httpx.Response(200, text=xml))
+    )
+    result = await client.inspect_pmc_fulltext("PMC1")
+    if result.available:
+        assert result.license == expected
+    else:
+        from app.services.rag.pubmed_client import fulltext_reason_message
+
+        assert result.license_blocked and result.reason_code == "LICENSE_ERROR"
+        assert result.reason_message == fulltext_reason_message(expected)
+
+
+async def test_verify_fallbacks_and_limit(api):
+    c, app, _ = api
+    active = peak = 0
+    cases = [
+        (licensed(""), "LICENSE_MISSING"),
+        (jats("1", body=False), "BODY_MISSING"),
+        (jats("1").replace("<p>Full text 清创 1</p>", ""), "BODY_MISSING"),
+        ("<OAI-PMH><error/></OAI-PMH>", "OAI_UNAVAILABLE"),
+        (
+            jats("1").replace(
+                "<record>", "<record><header><identifier>wrong</identifier></header>"
+            ),
+            "OAI_UNAVAILABLE",
+        ),
+        (None, "NO_PMCID"),
+    ]
+
+    async def handle(req):
+        nonlocal active, peak
+        active += 1
+        peak = max(active, peak)
+        await asyncio.sleep(0.01)
+        active -= 1
+        return httpx.Response(
+            200, text=cases[int(req.url.params["identifier"].split(":")[-1]) - 1][0]
+        )
+
+    app.state.pubmed_transport = httpx.MockTransport(handle)
+    items = [
+        dict(pmid=str(i), pmcid=f"PMC{i}" if xml else None, has_abstract=flag)
+        for flag in (True, False)
+        for i, (xml, _) in enumerate(cases, 1)
+    ]
+    resp = await c.post("pubmed/verify-fulltext", json={"items": items})
+    assert resp.status_code == 200 and peak == 2
+    for result, item, (_, code) in zip(resp.json()["items"], items, cases * 2, strict=True):
+        assert result["fulltext_status"] == (
+            "UNVERIFIED"
+            if item["pmcid"]
+            else "ABSTRACT_ONLY"
+            if item["has_abstract"]
+            else "METADATA_ONLY"
+        )
+        assert (
+            result["fulltext_reason_code"]
+            == {"LICENSE_MISSING": "LICENSE_ERROR", "BODY_MISSING": "INCOMPLETE_CONTENT"}.get(
+                code, "SOURCE_UNAVAILABLE"
+            )
+            and result["fulltext_reason"]
+        )
+        assert result["fulltext_available"] == result["can_deep_verify"] == bool(item["pmcid"])
+    for invalid in [[], items * 2, [{"pmid": "01"}]]:
+        assert (await c.post("pubmed/verify-fulltext", json={"items": invalid})).status_code == 422
+
+
+@pytest.mark.parametrize("failure", [503, 429, "timeout"])
+async def test_retry_recovery_and_expiry(api, test_settings, monkeypatch, failure):
+    c, app, _ = api
+    attempts = 0
+
+    def handler(req):
+        nonlocal attempts
+        attempts += 1
+        if attempts <= 3:
+            if failure == "timeout":
+                raise httpx.ReadTimeout("timeout")
+            return httpx.Response(failure)
+        return httpx.Response(200, text=jats("1"))
+
+    app.state.pubmed_transport = httpx.MockTransport(handler)
+    client = PubMedClient(test_settings, app.state.pubmed_transport)
+    monkeypatch.setattr("app.services.rag.pubmed_client._clock", lambda: 0)
+
+    async def verify():
+        response = await c.post(
+            "pubmed/verify-fulltext", json={"items": [{"pmid": "1", "pmcid": "PMC1"}]}
+        )
+        return response.json()["items"][0]
+
+    with patch("app.services.rag.pubmed_client.asyncio.sleep", AsyncMock()):
+        failed = await verify()
+    assert failed["fulltext_status"] == "UNVERIFIED" and failed["fulltext_available"]
+    assert failed["fulltext_reason_code"] == ("RATE_LIMITED" if failure == 429 else "NETWORK_ERROR")
+    assert attempts == 3 and client.cached_fulltext("PMC1") is None
+    assert (await verify())["fulltext_status"] == "VERIFIED"
+    monkeypatch.setattr("app.services.rag.pubmed_client._clock", lambda: 181)
+    meta = client.cached_fulltext("PMC1")
+    assert meta.available and not meta.text and attempts == 4
+    assert (await client.inspect_pmc_fulltext("PMC1")).text and attempts == 5
+    monkeypatch.setattr("app.services.rag.pubmed_client._clock", lambda: 2000)
+    assert client.cached_fulltext("PMC1") is None
+
+
+async def test_redacted_import_reason(api, caplog, capsys):
+    c, app, _ = api
+
+    def handler(req):
+        if req.url.path.endswith("efetch.fcgi"):
+            return httpx.Response(200, text=f"<PubmedArticleSet>{article('2')}</PubmedArticleSet>")
+        return httpx.Response(
+            200,
+            text=licensed("<license>All rights reserved</license>").replace(
+                "Full text", "SECRET_BODY"
+            ),
+        )
+
+    app.state.pubmed_transport = httpx.MockTransport(handler)
+    with caplog.at_level(logging.INFO):
+        item = (await submit(c, "2"))["items"][0]
+    assert item["fulltext_reason_code"] == "LICENSE_ERROR" and item["fulltext_reason"]
+    output = capsys.readouterr()
+    logs = caplog.text + output.out + output.err
+    assert "pubmed_fulltext_unavailable" in logs and "SECRET_BODY" not in logs
+
+
+async def test_hot_cache_lru_and_utf8_budget(server, test_settings):
+    calls = []
+
+    def handle(req):
+        uid = req.url.params["identifier"].split(":")[-1]
+        calls.append(uid)
+        xml = jats(uid)
+        if uid in {"21", "22"}:
+            xml = xml.replace("Full text", "文" * 330_000)
+        return httpx.Response(200, text=xml)
+
+    client = PubMedClient(test_settings, httpx.MockTransport(handle))
+    for i in range(1, 17):
+        assert (await client.inspect_pmc_fulltext(f"PMC{i}")).available
+    for i in (1, 17, 1, 2):
+        assert (await client.inspect_pmc_fulltext(f"PMC{i}")).available
+    assert calls.count("1") == 1 and calls.count("2") == 2
+    for i in (21, 22, 21):
+        assert (await client.inspect_pmc_fulltext(f"PMC{i}")).available
+    assert calls.count("21") == 2 and client.cached_fulltext("PMC22").available
+
+
+async def import_mode(c, uid, mode):
+    response = await c.post(
+        "pubmed/import", json={"items": [{"pmid": uid}], "async_mode": False, "import_mode": mode}
+    )
+    assert response.status_code == 200, response.text
+    return response.json()["items"][0]
+
+
+async def test_no_abstract_open_pmc(api):
+    c, app, _ = api
+    uid = "33692967"
+    record = (
+        article("3")
+        .replace("<PMID>3", "<PMID>" + uid)
+        .replace("PMC3", "PMC7937965")
+        .replace("10.1234/ABC3", "10.3389/fcimb.2021.632429")
+    )
+    calls = []
+
+    def handle(req):
+        if req.url.path.endswith("efetch.fcgi"):
+            return httpx.Response(200, text=f"<PubmedArticleSet>{record}</PubmedArticleSet>")
+        calls.append(req.url.params["identifier"])
+        return httpx.Response(200, text=jats(uid))
+
+    app.state.pubmed_transport = httpx.MockTransport(handle)
+    skipped = await import_mode(c, uid, "ABSTRACT_ONLY")
+    assert skipped["status"] == "SKIPPED" and "摘要" in skipped["fulltext_reason"] and not calls
+    check = await c.post(
+        "pubmed/verify-fulltext",
+        json={"items": [dict(pmid=uid, pmcid="PMC7937965", has_abstract=False)]},
+    )
+    assert check.json()["items"][0]["fulltext_status"] == "VERIFIED"
+    result = await import_mode(c, uid, "FULLTEXT_ONLY")
+    assert result["content_scope"] == "FULL_TEXT" and result["fulltext_source_channel"] == "PMC"
+    assert calls == ["oai:pubmedcentral.nih.gov:7937965"]
+
+
+def sample_pdf():
+    """Small valid one-page PDF, parsed by the real isolated pdfplumber worker."""
+    stream = b"BT /F1 12 Tf 70 720 Td (Methods: granulation biomarkers in wounds.) Tj ET"
+    objects = [
+        b"<</Type/Catalog/Pages 2 0 R>>",
+        b"<</Type/Pages/Count 1/Kids[3 0 R]>>",
+        b"<</Type/Page/Parent 2 0 R/MediaBox[0 0 612 792]"
+        b"/Resources<</Font<</F1 4 0 R>>>>/Contents 5 0 R>>",
+        b"<</Type/Font/Subtype/Type1/BaseFont/Helvetica>>",
+        b"<</Length %d>>\nstream\n" % len(stream) + stream + b"\nendstream",
+    ]
+    data = b"%PDF-1.4\n"
+    offsets = []
+    for i, obj in enumerate(objects, 1):
+        offsets.append(len(data))
+        data += b"%d 0 obj\n" % i + obj + b"\nendobj\n"
+    start = len(data)
+    data += b"xref\n0 6\n0000000000 65535 f \n"
+    for n in offsets:
+        data += b"%010d 00000 n \n" % n
+    return data + b"trailer\n<</Size 6/Root 1 0 R>>\nstartxref\n%d\n%%%%EOF\n" % start
+
+
+_DOI = "10.47391/JPMA.24-36"
+_PAGE = f'<meta name="citation_doi" content="{_DOI}"><link rel="license" href="{_BY}">'
+
+
+async def test_ojs_pdf_end_to_end(api, db_manager, test_settings):
+    c, app, _ = api
+    uid = "38783456"
+    record = (
+        article(uid)
+        .replace(f'<ArticleId IdType="pmc">PMC{uid}</ArticleId>', "")
+        .replace("10.1234/ABC" + uid, _DOI)
+    )
+    external = []
+
+    def handle(req):
+        path = req.url.path
+        if path.endswith("efetch.fcgi"):
+            return httpx.Response(200, text=f"<PubmedArticleSet>{record}</PubmedArticleSet>")
+        if path.endswith("elink.fcgi"):
+            return httpx.Response(200, text="<eLinkResult/>")
+        external.append(path)
+        if path.endswith("/search"):
+            return httpx.Response(200, json={"resultList": {"result": []}})
+        if req.url.host == "doi.org":
+            return httpx.Response(
+                302, headers={"Location": "https://journal.invalid/article/view/24"}
+            )
+        if path == "/article/view/24":
+            return httpx.Response(
+                200,
+                text=_PAGE + '<a class="obj_galley_link pdf" href="/article/download/24">PDF</a>',
+            )
+        assert path == "/article/download/24"
+        return httpx.Response(200, content=sample_pdf())
+
+    app.state.pubmed_transport = httpx.MockTransport(handle)
+    hit = (await c.post("pubmed/search", json={"query": uid})).json()["items"][0]
+    assert hit["fulltext_status"] == "UNVERIFIED" and hit["can_deep_verify"] and not external
+    check = (
+        await c.post("pubmed/verify-fulltext", json={"items": [hit], "strategy": "ALL_CHANNELS"})
+    ).json()["items"][0]
+    assert check["fulltext_status"] == "VERIFIED", check
+    assert (
+        check["fulltext_source_channel"] == "PUBLISHER_PDF" and check["fulltext_license"] == "CC BY"
+    )
+    result = await import_mode(c, uid, "PREFER_FULLTEXT")
+    assert result["content_scope"] == "FULL_TEXT" and not result["downgraded"]
+    assert result["fulltext_source_url"] == "https://journal.invalid/article/download/24"
+    assert external.count("/article/download/24") == 1
+    docs = (await c.get("documents")).json()
+    assert any(
+        d["id"] == result["doc_id"] and d["fulltext_source_channel"] == "PUBLISHER_PDF"
+        for d in docs
+    )
+    async with db_manager.sessionmaker() as db:
+        hits = await retrieve_evidence(db, query="granulation biomarkers", settings=test_settings)
+        assert any(h.doc_id == result["doc_id"] for h in hits)
+
+
+async def test_europe_singleflight_and_sort(api, server):
+    c, app, _ = api
+    calls = []
+
+    async def handle(req):
+        if req.url.path.endswith("fullTextXML"):
+            calls.append(req.url.path)
+            await asyncio.sleep(0.02)
+            return httpx.Response(200, text=jats("2"))
+        if req.url.path.endswith("/mh/"):
+            return httpx.Response(200, text="<OAI-PMH><error/></OAI-PMH>")
+        return server(req)
+
+    app.state.pubmed_transport = httpx.MockTransport(handle)
+    before = (await c.post("pubmed/search", json={"query": "wound"})).json()["items"]
+    assert [i["pmid"] for i in before] == ["1", "2"]
+    request = {"items": [before[1]] * 2, "strategy": "ALL_CHANNELS"}
+    checks = (await c.post("pubmed/verify-fulltext", json=request)).json()["items"]
+    assert all(i["fulltext_source_channel"] == "EUROPE_PMC" for i in checks)
+    after = (await c.post("pubmed/search", json={"query": "wound"})).json()["items"]
+    assert [i["pmid"] for i in after] == ["2", "1"] and len(calls) == 1
+
+
+@pytest.mark.parametrize(
+    "license_xml",
+    [
+        "<license>All rights reserved</license>",
+        f'<license href="{_BY}">CC BY-NC</license>',
+        '<license href="https://example.invalid"/>',
+    ],
+)
+async def test_blocked_no_other_channels(api, license_xml):
+    c, app, _ = api
+    calls = []
+
+    def handle(req):
+        calls.append(req.url.path)
+        return httpx.Response(200, text=licensed(license_xml))
+
+    app.state.pubmed_transport = httpx.MockTransport(handle)
+    result = (
+        await c.post(
+            "pubmed/verify-fulltext",
+            json={
+                "strategy": "ALL_CHANNELS",
+                "items": [{"pmid": "1", "pmcid": "PMC1", "doi_normalized": _DOI}],
+            },
+        )
+    ).json()["items"][0]
+    assert result["fulltext_reason_code"] == "LICENSE_ERROR" and not result["can_deep_verify"]
+    assert calls == ["/api/oai/v1/mh/"]
+
+
+@pytest.mark.parametrize(
+    ("body", "expected"),
+    [
+        ("<h2>Methods</h2><p>Body</p><aside><p>Ads</p></aside><script>junk</script>", "OK"),
+        ("<h2>Abstract</h2><p>Only abstract.</p>", "INCOMPLETE_CONTENT"),
+        ("<title>Login</title><h2>Methods</h2><p>Body</p>", "SOURCE_UNAVAILABLE"),
+        ("<title>404 Not Found</title>", "SOURCE_UNAVAILABLE"),
+        ('<meta name="citation_doi" content="10.9999/bad">', "SOURCE_UNAVAILABLE"),
+        ('<meta name="citation_pdf_url" content="/invalid.pdf">', "PARSE_ERROR"),
+        ('<a href="http://bad.invalid/file.pdf">PDF</a>', "SOURCE_UNAVAILABLE"),
+        ('<a href="https://127.0.0.1/file.pdf">PDF</a>', "SOURCE_UNAVAILABLE"),
+        ('<a href="https://[::1]/file.pdf">PDF</a>', "SOURCE_UNAVAILABLE"),
+        ('<a href="https://169.254.169.254/file.pdf">PDF</a>', "SOURCE_UNAVAILABLE"),
+        ('<a href="https://192.168.1.1/file.pdf">PDF</a>', "SOURCE_UNAVAILABLE"),
+        ('<a href="/big.pdf">PDF</a>', "INCOMPLETE_CONTENT"),
+    ],
+)
+async def test_publisher_guards(server, test_settings, body, expected):
+    from app.services.rag.fulltext_fetcher import acquire
+    from app.services.rag.schemas import PubMedVerifyItem
+
+    def handle(req):
+        if req.url.host == "www.ebi.ac.uk":
+            return httpx.Response(404)
+        if req.url.path.endswith("elink.fcgi"):
+            return httpx.Response(200, text="<eLinkResult/>")
+        assert req.url.host == "doi.org"
+        if req.url.path.endswith(".pdf"):
+            return httpx.Response(200, content=b"x" * (1025 if "big" in req.url.path else 20))
+        return httpx.Response(200, text=_PAGE + body)
+
+    client = PubMedClient(
+        test_settings.model_copy(update={"fulltext_max_download_bytes": 1024}),
+        httpx.MockTransport(handle),
+    )
+    result = await acquire(client, PubMedVerifyItem(pmid="1", doi_normalized=_DOI))
+    assert result.reason_code == expected
+    if expected == "OK":
+        assert result.source_channel == "PUBLISHER_HTML" and result.text == "## Methods\n\nBody"
+
+
+async def test_upgrade_failure_preserves_abstract(api, db_manager, server, test_settings):
+    c, _, _ = api
+    original = await import_mode(c, "2", "ABSTRACT_ONLY")
+    assert original["content_scope"] == "ABSTRACT_ONLY" and len(server.requests) == 1
+    async with db_manager.sessionmaker() as db:
+        stmt = select(KnowledgeChunk.id).where(KnowledgeChunk.doc_id == original["doc_id"])
+        ids = list(await db.scalars(stmt))
+    skipped = await import_mode(c, "2", "FULLTEXT_ONLY")
+    assert skipped["status"] == "SKIPPED" and skipped["doc_id"] is None
+    fallback = await import_mode(c, "2", "PREFER_FULLTEXT")
+    assert fallback["downgraded"] and fallback["fulltext_reason_code"] == "LICENSE_ERROR"
+    async with db_manager.sessionmaker() as db:
+        assert ids and list(await db.scalars(stmt)) == ids
+        assert any(
+            h.doc_id == original["doc_id"]
+            for h in await retrieve_evidence(db, query="Biofilm", settings=test_settings)
+        )
+
+
+async def test_retryable_skipped(api, server):
+    c, app, _ = api
+
+    def handle(req):
+        if req.url.path.endswith("/mh/"):
+            return httpx.Response(429)
+        return server(req)
+
+    app.state.pubmed_transport = httpx.MockTransport(handle)
+    with patch("app.services.rag.pubmed_client.asyncio.sleep", AsyncMock()):
+        job = (
+            await c.post(
+                "pubmed/import",
+                json={
+                    "async_mode": False,
+                    "items": [{"pmid": "1", "import_mode": "FULLTEXT_ONLY"}],
+                },
+            )
+        ).json()
+    item = job["items"][0]
+    assert (
+        item["status"] == "SKIPPED"
+        and item["retryable"]
+        and item["fulltext_reason_code"] == "RATE_LIMITED"
+    )
+    app.state.pubmed_transport = httpx.MockTransport(server)
+    retry = await c.post(f"pubmed/import-jobs/{job['job_id']}/retry")
+    assert retry.status_code == 202
+    assert (await wait_job(c, retry.json()["job_id"]))["items"][0]["content_scope"] == "FULL_TEXT"
+
+
+async def test_linkout_and_europe_discovery(server, test_settings):
+    from app.services.rag.fulltext_fetcher import acquire
+    from app.services.rag.schemas import PubMedVerifyItem
+
+    def handle(req):
+        if req.url.path.endswith("/search"):
+            uid = "1" if "EXT_ID:1 " in req.url.params["query"] else "2"
+            return httpx.Response(
+                200,
+                json={
+                    "resultList": {
+                        "result": [
+                            dict(id=uid, pmcid="PMC" + uid, isOpenAccess="Y" if uid == "1" else "N")
+                        ]
+                    }
+                },
+            )
+        if req.url.path.endswith("/PMC1/fullTextXML"):
+            return httpx.Response(200, text=jats("1"))
+        if req.url.path.endswith("elink.fcgi"):
+            assert req.url.params["cmd"] == "llinks"
+            return httpx.Response(
+                200,
+                text="<eLinkResult><IdUrlSet><Id>2</Id><ObjUrl>"
+                "<Url>https://publisher.invalid/article</Url></ObjUrl></IdUrlSet></eLinkResult>",
+            )
+        assert req.url.host == "publisher.invalid"
+        return httpx.Response(
+            200,
+            text='<meta name="citation_title" content="Article">'
+            '<meta name="dc.rights" content="CC BY"><h2>Results</h2><p>Open.</p>',
+        )
+
+    client = PubMedClient(test_settings, httpx.MockTransport(handle))
+    for uid, channel in [("1", "EUROPE_PMC"), ("2", "PUBLISHER_HTML")]:
+        result = await acquire(client, PubMedVerifyItem(pmid=uid, title="Article"))
+        assert result.source_channel == channel
+
+
+async def test_total_budget_and_no_timeout_cache(server, test_settings):
+    from app.services.rag.fulltext_fetcher import acquire, cached
+    from app.services.rag.schemas import PubMedVerifyItem
+
+    calls = []
+
+    async def handle(req):
+        calls.append(req.url)
+        await asyncio.sleep(1)
+        return httpx.Response(200, text=jats("1"))
+
+    client = PubMedClient(
+        test_settings.model_copy(update={"fulltext_total_budget_seconds": 0.05}),
+        httpx.MockTransport(handle),
+    )
+    item = PubMedVerifyItem(pmid="1", pmcid="PMC1")
+    async with asyncio.timeout(0.8):
+        result = await acquire(client, item)
+    assert result.retryable and result.reason_code == "NETWORK_ERROR"
+    assert len(calls) == 1 and cached(client, item) == (None, False)
+
+
+async def test_no_batch_upgrades(api):
+    c, _, _ = api
+    original = await import_mode(c, "1", "ABSTRACT_ONLY")
+    duplicate = (await submit(c, "1", "2"))["items"][0]
+    assert duplicate["status"] == "DUPLICATE" and duplicate["content_scope"] == "ABSTRACT_ONLY"
+    single = await import_mode(c, "1", "FULLTEXT_ONLY")
+    assert single["status"] == "UPGRADED" and single["doc_id"] == original["doc_id"]
+    assert single["fulltext_source_channel"] == "PMC" and "PMC1/" in single["fulltext_source_url"]
+
+
+async def test_redirect_ip_recheck_and_dns(server, test_settings, monkeypatch):
+    from app.services.rag.fulltext_fetcher import _download, _Failure, _pin
+
+    lookup = AsyncMock(return_value=[(2, 1, 6, "", ("10.0.0.1", 443))])
+    monkeypatch.setattr(asyncio.get_running_loop(), "getaddrinfo", lookup)
+    with pytest.raises(_Failure):
+        await _pin(httpx.URL("https://example.invalid"), False)
+    calls = []
+
+    def handle(req):
+        calls.append(req.url)
+        return httpx.Response(302, headers={"Location": "https://127.0.0.1/private"})
+
+    client = PubMedClient(test_settings, httpx.MockTransport(handle))
+    with pytest.raises(_Failure):
+        await _download(client, "https://publisher.invalid")
+    assert len(calls) == 1

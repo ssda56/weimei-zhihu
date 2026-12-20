@@ -1,29 +1,41 @@
 """Search enrichment and bounded, independently committed PubMed imports."""
 
 import asyncio
-from typing import Any
+from typing import Any, cast
 from uuid import uuid4
 
+import structlog
 from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database import DatabaseManager
 from app.core.security import TokenPayload
 from app.models import KnowledgeDoc
+from app.services.rag.fulltext_fetcher import acquire, cached
 from app.services.rag.ingestion import DocumentMetadata, ingest_document
 from app.services.rag.jobs import RagJobs
 from app.services.rag.pubmed_classifier import classify
-from app.services.rag.pubmed_client import PubMedClient, PubMedError
+from app.services.rag.pubmed_client import (
+    FulltextFetchResult,
+    PubMedClient,
+    PubMedError,
+    _result,
+)
 from app.services.rag.pubmed_query import links, translate_query
 from app.services.rag.schemas import (
+    FulltextChannel,
+    FulltextStatus,
     PubMedArticle,
+    PubMedFulltextCheck,
     PubMedHit,
     PubMedImportItem,
     PubMedJob,
     PubMedProgress,
     PubMedResults,
     PubMedSearch,
+    PubMedVerifyItem,
     RagProgress,
+    VerifyStrategy,
 )
 
 
@@ -47,6 +59,59 @@ async def _supplement(
                             a.pmcid = row.get("pmcid")
                 except (PubMedError, KeyError, TypeError, AttributeError):
                     pass
+
+
+def _candidate(a: PubMedArticle) -> PubMedVerifyItem:
+    return PubMedVerifyItem(
+        pmid=a.pmid,
+        pmcid=a.pmcid,
+        title=a.title[:4096],
+        doi_normalized=a.doi_normalized,
+        has_abstract=bool(a.abstract.strip()),
+    )
+
+
+def _check(
+    item: PubMedVerifyItem, result: FulltextFetchResult | None, complete: bool
+) -> PubMedFulltextCheck:
+    urls = links(item.pmid, item.pmcid, item.doi_normalized)
+    candidate = bool(urls["pmc_url"] or urls["doi_url"])
+    if not candidate and result is None:
+        result = _result("SOURCE_UNAVAILABLE")
+    status: FulltextStatus
+    if result and result.available:
+        status = "VERIFIED"
+    elif (result and result.retryable) or (
+        candidate and not complete and not (result and result.license_blocked)
+    ):
+        status = "UNVERIFIED"
+    else:
+        status = "ABSTRACT_ONLY" if item.has_abstract else "METADATA_ONLY"
+    return PubMedFulltextCheck(
+        pmid=item.pmid,
+        pmcid=item.pmcid,
+        fulltext_available=status in {"VERIFIED", "UNVERIFIED"},
+        fulltext_status=status,
+        can_deep_verify=status == "UNVERIFIED",
+        fulltext_license=result.license if result else "",
+        fulltext_source_channel=result.source_channel if result else "",
+        fulltext_source_url=result.source_url if result else "",
+        fulltext_reason_code=result.reason_code if result else "",
+        fulltext_reason=result.reason_message if result else "",
+        retryable=result.retryable if result else False,
+    )
+
+
+async def verify_fulltext_availability(
+    client: PubMedClient, items: list[PubMedVerifyItem], strategy: VerifyStrategy = "PMC_ONLY"
+) -> list[PubMedFulltextCheck]:
+    limit = asyncio.Semaphore(2)
+
+    async def verify(item: PubMedVerifyItem) -> PubMedFulltextCheck:
+        async with limit:
+            return _check(item, await acquire(client, item, strategy), strategy == "ALL_CHANNELS")
+
+    return list(await asyncio.gather(*(verify(item) for item in items)))
 
 
 async def search(session: AsyncSession, client: PubMedClient, req: PubMedSearch) -> PubMedResults:
@@ -107,11 +172,13 @@ async def search(session: AsyncSession, client: PubMedClient, req: PubMedSearch)
                 local.setdefault((key, value), row)
     for a in sorted(articles, key=lambda article: ids.index(article.pmid)):
         urls = links(a.pmid, a.pmcid, a.doi_normalized)
+        candidate = _candidate(a)
+        check = _check(candidate, *cached(client, candidate))
         hit = PubMedHit(
-            **a.model_dump(),
+            **a.model_dump(exclude={"pmid", "pmcid"}),
             **classify(a).model_dump(),
             **urls,
-            fulltext_available=bool(urls["pmc_url"]),
+            **check.model_dump(),
         )
         for key in keys:
             if doc := local.get((key, getattr(a, key))):
@@ -128,6 +195,7 @@ async def search(session: AsyncSession, client: PubMedClient, req: PubMedSearch)
                 )
                 break
         result.items.append(hit)
+    result.items.sort(key=lambda hit: hit.fulltext_status != "VERIFIED")
     return result
 
 
@@ -137,14 +205,39 @@ async def _one(
     item: PubMedProgress,
     batch: str,
     operator: TokenPayload,
+    *,
+    single: bool,
 ) -> None:
     articles = await client.efetch_pubmed([item.pmid])
     if not articles or not articles[0].title:
         raise PubMedError()
     a = articles[0]
-    await _supplement(client, [a], True)
-    full = await client.fetch_pmc_fulltext(a.pmcid) if a.pmcid else None
-    scope = "FULL_TEXT" if full else "ABSTRACT_ONLY" if a.abstract else "METADATA_ONLY"
+    abstract_only = item.import_mode == "ABSTRACT_ONLY"
+    full = _result("INCOMPLETE_CONTENT") if abstract_only else await acquire(client, _candidate(a))
+    scope = (
+        "FULL_TEXT"
+        if full.available
+        else "ABSTRACT_ONLY"
+        if a.abstract.strip()
+        else "METADATA_ONLY"
+    )
+    if not full.available and (not abstract_only or scope == "METADATA_ONLY"):
+        item.fulltext_reason_code = full.reason_code
+        item.fulltext_reason = "文献无有效摘要" if abstract_only else full.reason_message
+        item.retryable = full.retryable
+        skip = item.import_mode == "FULLTEXT_ONLY" or abstract_only
+        structlog.get_logger().info(
+            "pubmed_fulltext_unavailable",
+            pmid=a.pmid,
+            scope="SKIPPED" if skip else scope,
+            reason_code=full.reason_code,
+        )
+        if skip:
+            item.status = "SKIPPED"
+            return
+        item.downgraded = True
+    elif full.available:
+        item.fulltext_reason_code = "OK"
     suggestion = classify(a)
     meta = DocumentMetadata(
         title=a.title[:512],
@@ -164,28 +257,31 @@ async def _one(
         journal=a.journal,
         publication_types=a.publication_types,
         mesh_terms=a.mesh_terms,
-        fulltext_license=full[1] if full else "",
+        fulltext_license=full.license,
+        fulltext_source_channel=full.source_channel,
+        fulltext_source_url=full.source_url,
         import_batch_id=batch,
     )
     async with db.sessionmaker() as session:
         outcome = await ingest_document(
             session,
             filename=f"{a.pmid}.md",
-            content_bytes=(full[0] if full else a.abstract).encode(),
+            content_bytes=(full.text if full.available else a.abstract).encode(),
             metadata=meta,
             settings=client.settings,
             operator=operator,
             transport=client.transport,
-            allow_content_upgrade=item.allow_content_upgrade,
+            allow_content_upgrade=single and item.allow_content_upgrade,
         )
         item.doc_id = outcome.doc_id
         item.content_scope = outcome.content_scope
-        item.fulltext_license = (
-            await session.scalar(
-                select(KnowledgeDoc.fulltext_license).where(KnowledgeDoc.id == item.doc_id)
-            )
-            or ""
-        )
+        doc = await session.get(KnowledgeDoc, item.doc_id)
+        if doc:
+            item.fulltext_license = doc.fulltext_license
+            item.fulltext_source_channel = cast(FulltextChannel, doc.fulltext_source_channel)
+            item.fulltext_source_url = doc.fulltext_source_url
+            if doc.content_scope == "FULL_TEXT":
+                item.downgraded = False
         item.status = (
             "IN_TRASH"
             if outcome.in_trash
@@ -226,8 +322,15 @@ class PubMedBatches:
             for item in batch.items:
                 item.status = "FETCHING"
                 try:
-                    await _one(db, client, item, batch.import_batch_id, operator)
+                    await _one(
+                        db, client, item, batch.import_batch_id, operator, single=len(items) == 1
+                    )
                 except Exception:
+                    structlog.get_logger().warning(
+                        "pubmed_import_failed",
+                        pmid=item.pmid,
+                        reason_code=item.fulltext_reason_code,
+                    )
                     item.error = "导入失败，请核对 PMID 或稍后重试"
                     item.status = "FAILED"
                     batch.failed += 1

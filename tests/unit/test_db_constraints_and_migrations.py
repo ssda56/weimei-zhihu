@@ -23,7 +23,8 @@ from app.services.alert_service import ALERT_METRIC_VALUE_MAX_LEN, _build_sos_me
 
 V5 = "0005_schema_cleanup_rag_metadata"
 V6 = "0006_session_flag_check"
-HEAD = "0010_demo_patch_lifecycle"
+HEAD = "0011_pubmed_fulltext_source"
+V10 = "0010_demo_patch_lifecycle"
 V9 = "0009_pubmed_academic_metadata"
 V8 = "0008_rag_doc_lifecycle"
 V7 = "0007_rag_index_scalability"
@@ -119,14 +120,14 @@ def _compare_schema(engine: sa.Engine, orm: sa.Engine, revision: str) -> None:
         )
     actual, expected = sa.inspect(engine), sa.inspect(orm)
     tables = set(actual.get_table_names()) - {"alembic_version"}
-    legacy = set() if revision in (HEAD, V9, V8) else {"t_knowledge_audit_log"}
-    if revision != HEAD:
+    legacy = set() if revision in (HEAD, V10, V9, V8) else {"t_knowledge_audit_log"}
+    if revision not in (HEAD, V10):
         legacy.update({"t_demo_runtime_config", "t_demo_patch_policy"})
-    assert len(tables) == (19 if revision == HEAD else 17 if revision in (V9, V8) else 16)
+    assert len(tables) == (19 if revision in (HEAD, V10) else 17 if revision in (V9, V8) else 16)
     assert tables | legacy == set(expected.get_table_names()) == set(TABLES)
     for name in tables:
         columns = {c["name"]: c["nullable"] for c in expected.get_columns(name)}
-        if revision != HEAD and name in {
+        if revision not in (HEAD, V10) and name in {
             "t_patient",
             "t_patch",
             "t_device",
@@ -134,10 +135,18 @@ def _compare_schema(engine: sa.Engine, orm: sa.Engine, revision: str) -> None:
         }:
             assert columns.pop("is_simulated") is False
         if name == "t_knowledge_doc":
+            for key, length in (("fulltext_source_channel", 32), ("fulltext_source_url", 512)):
+                if revision != HEAD:
+                    assert columns.pop(key) is False
+                else:
+                    assert (
+                        next(c["type"].length for c in actual.get_columns(name) if c["name"] == key)
+                        == length
+                    )
             assert next(
                 c["type"].length for c in actual.get_columns(name) if c["name"] == "title"
-            ) == (512 if revision in (HEAD, V9) else 200)
-            if revision not in (HEAD, V9):
+            ) == (512 if revision in (HEAD, V10, V9) else 200)
+            if revision not in (HEAD, V10, V9):
                 for key in (
                     "authors_json",
                     "journal",
@@ -146,7 +155,7 @@ def _compare_schema(engine: sa.Engine, orm: sa.Engine, revision: str) -> None:
                     "fulltext_license",
                 ):
                     columns.pop(key)
-        if revision not in (HEAD, V9, V8) and name == "t_knowledge_doc":
+        if revision not in (HEAD, V10, V9, V8) and name == "t_knowledge_doc":
             for key in [
                 "is_deleted",
                 "deleted_at",
@@ -166,7 +175,7 @@ def _compare_schema(engine: sa.Engine, orm: sa.Engine, revision: str) -> None:
         if revision in (V5, V6) and name in additions:
             assert columns.pop(additions[name]) is False
         assert {c["name"]: c["nullable"] for c in actual.get_columns(name)} == columns, name
-        if revision in (HEAD, V9, V8) and name in additions:
+        if revision in (HEAD, V10, V9, V8) and name in additions:
             for inspector in (actual, expected):
                 indexes = {
                     idx["name"]: idx["column_names"]
@@ -186,7 +195,7 @@ def _compare_schema(engine: sa.Engine, orm: sa.Engine, revision: str) -> None:
                         "updated_at",
                     ]
         fk, uq = _foreign_keys(expected, name), _unique(expected, name)
-        if name == "t_knowledge_doc" and revision not in (HEAD, V9, V8):
+        if name == "t_knowledge_doc" and revision not in (HEAD, V10, V9, V8):
             fk.remove((("deleted_by_user_id",), "t_user", ("id",), "SET NULL"))
             uq.remove(("pmid",))
             uq.remove(("source_origin", "external_id"))
@@ -222,6 +231,7 @@ def test_full_chain_and_orm(migration: tuple[Config, sa.Engine], tmp_path: Path)
         V7,
         V8,
         V9,
+        V10,
         HEAD,
     ]
     assert Path(chain[4].path).name == "0005_schema_cleanup_and_rag_metadata.py"
@@ -238,6 +248,8 @@ def test_full_chain_and_orm(migration: tuple[Config, sa.Engine], tmp_path: Path)
                 conn.exec_driver_sql("PRAGMA foreign_keys=ON")
                 _seed(conn)
                 _check_flags(conn)
+        command.downgrade(cfg, V10)
+        _compare_schema(engine, orm, V10)
         command.downgrade(cfg, V9)
         _compare_schema(engine, orm, V9)
         command.downgrade(cfg, V8)
@@ -441,6 +453,9 @@ def test_rag_upgrade_preserves_parent_child(migration: tuple[Config, sa.Engine])
                 == 1
             )
             if target == HEAD:
+                assert conn.exec_driver_sql(
+                    "SELECT fulltext_source_channel,fulltext_source_url FROM t_knowledge_doc"
+                ).one() == ("", "")
                 version, old = conn.exec_driver_sql(
                     "SELECT assertions_version, content_version FROM t_knowledge_doc"
                 ).one()
