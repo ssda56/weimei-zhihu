@@ -1,4 +1,4 @@
-"""ORM entities for 微酶智护 (`weimei_db` — 17 canonical clinical, IoT, AI & RAG tables)."""
+"""ORM entities for 微酶智护 (`weimei_db` — 19 canonical clinical, IoT, AI & RAG tables)."""
 
 from datetime import datetime
 from typing import Any
@@ -41,15 +41,16 @@ class User(Base):
         AutoBigInt, ForeignKey("t_patient.id", ondelete="SET NULL"), nullable=True, index=True
     )
     is_active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
-    created_at: Mapped[datetime] = mapped_column(
-        DateTime, nullable=False, default=now_mysql_naive
-    )
+    created_at: Mapped[datetime] = mapped_column(DateTime, nullable=False, default=now_mysql_naive)
 
 
 class Patient(Base):
     """Clinical or home-care patient master profile."""
 
     __tablename__ = "t_patient"
+    is_simulated: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=text("0")
+    )
 
     id: Mapped[int] = mapped_column(AutoBigInt, primary_key=True, autoincrement=True)
     patient_code: Mapped[str] = mapped_column(String(32), unique=True, nullable=False)
@@ -64,9 +65,7 @@ class Patient(Base):
     )  # CLINICAL | HOME_CARE
     status: Mapped[str] = mapped_column(String(24), nullable=False, default="ACTIVE")
     notes: Mapped[str] = mapped_column(Text, nullable=False, default="")
-    created_at: Mapped[datetime] = mapped_column(
-        DateTime, nullable=False, default=now_mysql_naive
-    )
+    created_at: Mapped[datetime] = mapped_column(DateTime, nullable=False, default=now_mysql_naive)
     updated_at: Mapped[datetime] = mapped_column(
         DateTime, nullable=False, default=now_mysql_naive, onupdate=now_mysql_naive
     )
@@ -97,13 +96,9 @@ class Wound(Base):
     )  # INFECTION | INFLAMMATION | PROLIFERATION | REMODELING
     next_dressing_due_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     status: Mapped[str] = mapped_column(String(24), nullable=False, default="ACTIVE")
-    onset_date: Mapped[datetime] = mapped_column(
-        DateTime, nullable=False, default=now_mysql_naive
-    )
+    onset_date: Mapped[datetime] = mapped_column(DateTime, nullable=False, default=now_mysql_naive)
     notes: Mapped[str] = mapped_column(Text, nullable=False, default="")
-    created_at: Mapped[datetime] = mapped_column(
-        DateTime, nullable=False, default=now_mysql_naive
-    )
+    created_at: Mapped[datetime] = mapped_column(DateTime, nullable=False, default=now_mysql_naive)
 
     patient: Mapped["Patient"] = relationship(back_populates="wounds")
     measurements: Mapped[list["WoundMeasurement"]] = relationship(
@@ -130,9 +125,7 @@ class WoundMeasurement(Base):
     wound_id: Mapped[int] = mapped_column(
         AutoBigInt, ForeignKey("t_wound.id", ondelete="CASCADE"), nullable=False
     )
-    measured_at: Mapped[datetime] = mapped_column(
-        DateTime, nullable=False, default=now_mysql_naive
-    )
+    measured_at: Mapped[datetime] = mapped_column(DateTime, nullable=False, default=now_mysql_naive)
     area_cm2: Mapped[float] = mapped_column(Float, nullable=False)
     depth_mm: Mapped[float] = mapped_column(Float, nullable=False, default=2.0)
     exudate_level: Mapped[str] = mapped_column(
@@ -155,6 +148,9 @@ class Device(Base):
     """Reusable ESP32-S3 + AD5940 + dual TMUX1108 + MAX17048 mainboard (Schematic V1.0)."""
 
     __tablename__ = "t_device"
+    is_simulated: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=text("0")
+    )
 
     id: Mapped[int] = mapped_column(AutoBigInt, primary_key=True, autoincrement=True)
     device_uid: Mapped[str] = mapped_column(String(64), unique=True, nullable=False)
@@ -188,6 +184,9 @@ class Patch(Base):
     """Disposable MXene + ZFMs + 4% LACS hydrogel smart patch (ISO13485 batch traceable)."""
 
     __tablename__ = "t_patch"
+    is_simulated: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=text("0")
+    )
 
     id: Mapped[int] = mapped_column(AutoBigInt, primary_key=True, autoincrement=True)
     patch_sn: Mapped[str] = mapped_column(String(64), unique=True, nullable=False)
@@ -217,6 +216,9 @@ class MonitoringSession(Base):
     """Ternary association binding a Wound + reusable Device + disposable Patch."""
 
     __tablename__ = "t_monitoring_session"
+    is_simulated: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=text("0")
+    )
     __table_args__ = (
         Index("idx_session_wound_status", "wound_id", "status"),
         Index("idx_session_device_status", "device_id", "status"),
@@ -245,9 +247,7 @@ class MonitoringSession(Base):
     active_flag: Mapped[int | None] = mapped_column(
         SmallInteger, nullable=True, default=_default_active_flag
     )  # 1 while ACTIVE, NULL when CLOSED (portable single-ACTIVE unique constraint)
-    started_at: Mapped[datetime] = mapped_column(
-        DateTime, nullable=False, default=now_mysql_naive
-    )
+    started_at: Mapped[datetime] = mapped_column(DateTime, nullable=False, default=now_mysql_naive)
     ended_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     end_reason: Mapped[str | None] = mapped_column(
         String(32), nullable=True
@@ -292,9 +292,7 @@ class CareEvent(Base):
     )  # DEBRIDEMENT | PATCH_CHANGE | MEDICATION | DOCTOR_ORDER | PATIENT_SYMPTOM | SOS_RESPONSE
     title: Mapped[str] = mapped_column(String(128), nullable=False)
     detail: Mapped[str] = mapped_column(Text, nullable=False, default="")
-    occurred_at: Mapped[datetime] = mapped_column(
-        DateTime, nullable=False, default=now_mysql_naive
-    )
+    occurred_at: Mapped[datetime] = mapped_column(DateTime, nullable=False, default=now_mysql_naive)
 
     wound: Mapped["Wound"] = relationship(back_populates="care_events")
 
@@ -315,9 +313,7 @@ class SensorReading(Base):
     )
     seq_epoch: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     seq_no: Mapped[int] = mapped_column(Integer, nullable=False)
-    recorded_at: Mapped[datetime] = mapped_column(
-        DateTime, nullable=False, default=now_mysql_naive
-    )
+    recorded_at: Mapped[datetime] = mapped_column(DateTime, nullable=False, default=now_mysql_naive)
 
     # Calibrated & Kalman-filtered physical biomarkers
     ph_value: Mapped[float] = mapped_column(Float, nullable=False)
@@ -376,17 +372,13 @@ class KineticsAssessment(Base):
     session_id: Mapped[int] = mapped_column(
         AutoBigInt, ForeignKey("t_monitoring_session.id", ondelete="CASCADE"), nullable=False
     )
-    model_version: Mapped[str] = mapped_column(
-        String(32), nullable=False, default="lacs-zfms-v1.0"
-    )
+    model_version: Mapped[str] = mapped_column(String(32), nullable=False, default="lacs-zfms-v1.0")
     lacs_release_rate_pct: Mapped[float] = mapped_column(Float, nullable=False)
     zfms_pod_activity: Mapped[float] = mapped_column(Float, nullable=False)
     zfms_sod_activity: Mapped[float] = mapped_column(Float, nullable=False)
     wound_stage: Mapped[str] = mapped_column(String(24), nullable=False)
     risk_score: Mapped[int] = mapped_column(Integer, nullable=False)
-    assessed_at: Mapped[datetime] = mapped_column(
-        DateTime, nullable=False, default=now_mysql_naive
-    )
+    assessed_at: Mapped[datetime] = mapped_column(DateTime, nullable=False, default=now_mysql_naive)
 
     reading: Mapped["SensorReading"] = relationship(back_populates="assessments")
 
@@ -407,9 +399,7 @@ class Alert(Base):
     alert_type: Mapped[str] = mapped_column(
         String(24), nullable=False, default="THRESHOLD"
     )  # THRESHOLD | SOS | DEVICE_QUALITY
-    severity: Mapped[str] = mapped_column(
-        String(16), nullable=False
-    )  # INFO | WARNING | CRITICAL
+    severity: Mapped[str] = mapped_column(String(16), nullable=False)  # INFO | WARNING | CRITICAL
     metric_name: Mapped[str] = mapped_column(String(32), nullable=False)
     metric_value: Mapped[str] = mapped_column(String(64), nullable=False)
     threshold_desc: Mapped[str] = mapped_column(String(128), nullable=False)
@@ -424,9 +414,7 @@ class Alert(Base):
     )
     acknowledged_by_name: Mapped[str | None] = mapped_column(String(64), nullable=True)
     acknowledged_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
-    created_at: Mapped[datetime] = mapped_column(
-        DateTime, nullable=False, default=now_mysql_naive
-    )
+    created_at: Mapped[datetime] = mapped_column(DateTime, nullable=False, default=now_mysql_naive)
     resolved_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
 
     session: Mapped["MonitoringSession"] = relationship(back_populates="alerts")
@@ -455,9 +443,7 @@ class AiReport(Base):
     verification_json: Mapped[str] = mapped_column(Text, nullable=False, default="{}")
     citations_json: Mapped[str] = mapped_column(Text, nullable=False, default="[]")
     model_used: Mapped[str] = mapped_column(String(64), nullable=False)
-    created_at: Mapped[datetime] = mapped_column(
-        DateTime, nullable=False, default=now_mysql_naive
-    )
+    created_at: Mapped[datetime] = mapped_column(DateTime, nullable=False, default=now_mysql_naive)
 
     wound: Mapped["Wound"] = relationship(back_populates="ai_reports")
 
@@ -476,9 +462,7 @@ class AiSession(Base):
         AutoBigInt, ForeignKey("t_wound.id", ondelete="SET NULL"), nullable=True
     )
     title: Mapped[str] = mapped_column(String(160), nullable=False, default="临床辅助分析")
-    created_at: Mapped[datetime] = mapped_column(
-        DateTime, nullable=False, default=now_mysql_naive
-    )
+    created_at: Mapped[datetime] = mapped_column(DateTime, nullable=False, default=now_mysql_naive)
     updated_at: Mapped[datetime] = mapped_column(
         DateTime, nullable=False, default=now_mysql_naive, onupdate=now_mysql_naive
     )
@@ -506,9 +490,7 @@ class AiMessage(Base):
     verification_json: Mapped[str] = mapped_column(Text, nullable=False, default="{}")
     citations_json: Mapped[str] = mapped_column(Text, nullable=False, default="[]")
     model_used: Mapped[str] = mapped_column(String(64), nullable=False, default="local")
-    created_at: Mapped[datetime] = mapped_column(
-        DateTime, nullable=False, default=now_mysql_naive
-    )
+    created_at: Mapped[datetime] = mapped_column(DateTime, nullable=False, default=now_mysql_naive)
 
     ai_session: Mapped["AiSession"] = relationship(back_populates="messages")
 
@@ -683,3 +665,38 @@ BEGIN
     WHERE id IN (OLD.doc_id, NEW.doc_id);
 END""").execute_if(dialect="sqlite"),
 )
+
+
+class DemoRuntimeConfig(Base):
+    __tablename__ = "t_demo_runtime_config"
+    config_key: Mapped[str] = mapped_column(String(64), primary_key=True)
+    config_value: Mapped[str] = mapped_column(String(255))
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime, default=now_mysql_naive, onupdate=now_mysql_naive
+    )
+
+
+class DemoPatchPolicy(Base):
+    __tablename__ = "t_demo_patch_policy"
+    id: Mapped[int] = mapped_column(AutoBigInt, primary_key=True)
+    patient_id: Mapped[int] = mapped_column(
+        AutoBigInt, ForeignKey("t_patient.id", ondelete="CASCADE")
+    )
+    wound_id: Mapped[int] = mapped_column(
+        AutoBigInt, ForeignKey("t_wound.id", ondelete="CASCADE"), unique=True
+    )
+    preset_key: Mapped[str] = mapped_column(String(32))
+    default_used_hours: Mapped[float] = mapped_column(Float)
+    default_scenario: Mapped[str] = mapped_column(String(32))
+    auto_rotate_enabled: Mapped[bool] = mapped_column(
+        Boolean, default=True, server_default=text("1")
+    )
+    demo_time_offset_seconds: Mapped[int] = mapped_column(
+        Integer, default=0, server_default=text("0")
+    )
+    hold_expired: Mapped[bool] = mapped_column(Boolean, default=False, server_default=text("0"))
+    rotation_count: Mapped[int] = mapped_column(Integer, default=0, server_default=text("0"))
+    last_rotated_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime, default=now_mysql_naive, onupdate=now_mysql_naive
+    )

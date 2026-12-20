@@ -221,7 +221,9 @@ async def test_same_instant_across_transports_and_clinical_inputs(
                 assert response.json()[key] == instant.isoformat()
 
 
-async def test_future_guard_and_windows(seeded: DatabaseManager, test_settings: Settings) -> None:
+async def test_future_guard_and_windows(
+    seeded: DatabaseManager, test_settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
     app = create_app(settings=test_settings, db=seeded)
     future = now_mysql_naive() + timedelta(minutes=10)
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
@@ -245,6 +247,9 @@ async def test_future_guard_and_windows(seeded: DatabaseManager, test_settings: 
             assert wound is not None
             wound.next_dressing_due_at = future
             await db.commit()
+            # Compare the same server clock instant, including the live patch countdown.
+            as_of = now_mysql_naive()
+            monkeypatch.setattr("app.services.clinical_service.now_mysql_naive", lambda: as_of)
             before = await _build_wound_summary(db, wound)
             trend = await analyze_wound_trends(db, wound_id=wid)
             healing = await analyze_wound_healing(db, wound_id=wid)

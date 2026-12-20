@@ -95,6 +95,7 @@ class Settings(BaseSettings):
     mqtt_topic_prefix: str = "weimei/telemetry"
 
     # Demo seeding
+    demo_lifecycle_check_interval_seconds: float = Field(default=30.0, gt=0)
     auto_seed_demo_data: bool = True
 
     @field_validator("db_name")

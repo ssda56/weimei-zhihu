@@ -12,6 +12,10 @@ from app.api.routes import router as api_router
 from app.core.config import Settings, get_settings
 from app.core.database import DatabaseManager
 from app.core.logging import configure_logging, get_logger
+from app.services.demo_lifecycle_service import (
+    DemoLifecycleMonitor,
+    ensure_demo_policies_initialized,
+)
 from app.services.rag.bm25_index import close_bm25_index, get_bm25_index
 from app.services.rag.ingestion import rebuild_knowledge_assertions
 from app.services.rag.jobs import RagJobs
@@ -55,6 +59,12 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         except Exception as exc:
             logger.warning("demo_seed_failed", error=str(exc))
 
+    monitor = DemoLifecycleMonitor(db, pipeline, settings.demo_lifecycle_check_interval_seconds)
+    app.state.demo_lifecycle_monitor = monitor
+    async with db.sessionmaker() as demo_session:
+        await ensure_demo_policies_initialized(demo_session)
+        await demo_session.commit()
+    await monitor.check()
     try:
         async with db.sessionmaker() as rag_session:
             rebuilt_chunks = await rebuild_knowledge_assertions(rag_session, only_outdated=True)
@@ -70,9 +80,12 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         ai_llm_enabled=settings.ai_llm_enabled,
         rag_hybrid_enabled=settings.rag_hybrid_enabled,
     )
+    if settings.app_env != "test":
+        monitor.start()
     try:
         yield
     finally:
+        await monitor.close()
         await app.state.rag_jobs.close()
         await run_blocking(close_vector_stores)
         await run_blocking(close_bm25_index)

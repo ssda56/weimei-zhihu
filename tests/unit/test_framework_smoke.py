@@ -1,4 +1,4 @@
-"""Framework smoke tests verifying 17-table schema, security, metrics, and FastAPI app."""
+"""Framework smoke tests verifying 19-table schema, security, metrics, and FastAPI app."""
 
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy import inspect
@@ -20,6 +20,8 @@ from app.schemas import VerificationStatus
 
 EXPECTED_TABLES = {
     "t_user",
+    "t_demo_runtime_config",
+    "t_demo_patch_policy",
     "t_patient",
     "t_wound",
     "t_wound_measurement",
@@ -39,11 +41,11 @@ EXPECTED_TABLES = {
 }
 
 
-async def test_all_17_tables_created(sqlite_engine: AsyncEngine) -> None:
+async def test_all_19_tables_created(sqlite_engine: AsyncEngine) -> None:
     async with sqlite_engine.connect() as conn:
         tables = await conn.run_sync(lambda sync_conn: set(inspect(sync_conn).get_table_names()))
     assert EXPECTED_TABLES.issubset(tables)
-    assert len(EXPECTED_TABLES) == 17
+    assert len(EXPECTED_TABLES) == 19
 
 
 def test_argon2_and_jwt_roundtrip(test_settings: Settings) -> None:

@@ -24,6 +24,7 @@ from app.models import (
     WoundMeasurement,
 )
 from app.models.base import now_mysql_naive
+from app.services.demo_lifecycle_service import ensure_demo_policies_initialized
 from app.services.rag import DocumentMetadata, ingest_document
 from app.services.rag.bm25_index import get_bm25_index
 from app.services.telemetry.consumers.analytics import (
@@ -158,6 +159,7 @@ async def seed_demo_data_if_empty(
         # 1. Patients (4 representative clinical & home-care cases)
         patients = [
             Patient(
+                is_simulated=True,
                 patient_code="PT-2026-101",
                 name="陈建国",
                 age=64,
@@ -170,6 +172,7 @@ async def seed_demo_data_if_empty(
                 notes="2型糖尿病病史12年，左足底第一跖骨溃疡伴局部感染风险。",
             ),
             Patient(
+                is_simulated=True,
                 patient_code="PT-2026-102",
                 name="张明远",
                 age=58,
@@ -182,6 +185,7 @@ async def seed_demo_data_if_empty(
                 notes="腹腔镜术后第4天，切口渗出略增，密切监测SSI早期预警信号。",
             ),
             Patient(
+                is_simulated=True,
                 patient_code="PT-2026-103",
                 name="周秀兰",
                 age=76,
@@ -194,6 +198,7 @@ async def seed_demo_data_if_empty(
                 notes="长期卧床骶尾部 III 期压疮，肉芽组织稳定生长。",
             ),
             Patient(
+                is_simulated=True,
                 patient_code="PT-2026-104",
                 name="李婉清",
                 age=49,
@@ -286,6 +291,7 @@ async def seed_demo_data_if_empty(
         # 4. Devices & Patches (4 active + 2 unused spare patches for replacement demos)
         devices = [
             Device(
+                is_simulated=True,
                 device_uid=f"ESP32-WM-10{i + 1}",
                 firmware_version="v2.4.1-MXene",
                 comm_mode="BLE_5_0" if i == 3 else "WIFI_MQTT",
@@ -305,6 +311,7 @@ async def seed_demo_data_if_empty(
         patch_models = ("CHRONIC", "POST_OP", "CHRONIC", "CHRONIC")
         patches = [
             Patch(
+                is_simulated=True,
                 patch_sn=f"PATCH-WM-10{i + 1}",
                 batch_no="ISO13485-2026B04",
                 patch_model=patch_models[i],
@@ -350,6 +357,7 @@ async def seed_demo_data_if_empty(
         mon_sessions: list[MonitoringSession] = []
         for idx in range(4):
             ms = MonitoringSession(
+                is_simulated=True,
                 wound_id=wounds[idx].id,
                 device_id=devices[idx].id,
                 patch_id=patches[idx].id,
@@ -684,6 +692,7 @@ async def seed_demo_data_if_empty(
             ),
         ]
         session.add_all(initial_alerts)
+        await ensure_demo_policies_initialized(session)
         await session.commit()
 
         # 10. Seed 5 authoritative medical & nanozyme RAG documents + offline BM25 index
