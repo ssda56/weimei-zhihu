@@ -574,6 +574,10 @@ class KnowledgeDoc(Base):
     journal: Mapped[str] = mapped_column(String(256), nullable=False, default="", server_default="")
     publication_types_json: Mapped[str | None] = mapped_column(Text, nullable=True)
     mesh_terms_json: Mapped[str | None] = mapped_column(Text, nullable=True)
+    fulltext_source_channel: Mapped[str] = mapped_column(
+        String(32), server_default="", nullable=False
+    )
+    fulltext_source_url: Mapped[str] = mapped_column(String(512), server_default="", nullable=False)
     fulltext_license: Mapped[str] = mapped_column(
         String(128), nullable=False, default="", server_default=""
     )

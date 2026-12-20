@@ -39,6 +39,8 @@ from app.schemas.rag import (
     PubMedResults,
     PubMedSearch,
     PubMedTranslation,
+    PubMedVerifyFulltextRequest,
+    PubMedVerifyFulltextResponse,
     RagProgress,
     RagSearchRequest,
     RagSearchResponse,
@@ -60,7 +62,7 @@ from app.services.rag import (
 from app.services.rag.ingestion import document_progress
 from app.services.rag.jobs import RagJobs, Work
 from app.services.rag.pubmed_client import PubMedClient, PubMedError
-from app.services.rag.pubmed_importer import PubMedBatches, search
+from app.services.rag.pubmed_importer import PubMedBatches, search, verify_fulltext_availability
 from app.services.rag.pubmed_query import links, translate_query
 
 
@@ -157,6 +159,8 @@ async def _documents(
                 publication_types=json.loads(doc.publication_types_json or "[]"),
                 mesh_terms=json.loads(doc.mesh_terms_json or "[]"),
                 fulltext_license=doc.fulltext_license,
+                fulltext_source_channel=doc.fulltext_source_channel,
+                fulltext_source_url=doc.fulltext_source_url,
                 **links(doc.pmid, doc.pmcid, doc.doi_normalized),
                 external_id=doc.external_id,
                 pmid=doc.pmid,
@@ -454,6 +458,16 @@ async def pubmed_search(
         raise HTTPException(502, "文献服务暂不可用，请稍后重试") from None
 
 
+@router.post("/pubmed/verify-fulltext")
+async def pubmed_verify_fulltext(
+    payload: PubMedVerifyFulltextRequest, request: Request, doctor: Doctor, settings: Config
+) -> PubMedVerifyFulltextResponse:
+    items = await verify_fulltext_availability(
+        _pubmed(request, settings), payload.items, payload.strategy
+    )
+    return PubMedVerifyFulltextResponse(items=items)
+
+
 async def _submit_pubmed(
     items: list[PubMedImportItem],
     background: bool,
@@ -485,7 +499,17 @@ async def pubmed_import(
     settings: Config,
 ) -> PubMedJob:
     return await _submit_pubmed(
-        payload.items, payload.async_mode, request, response, doctor, settings
+        [
+            i
+            if "import_mode" in i.model_fields_set
+            else i.model_copy(update={"import_mode": payload.import_mode})
+            for i in payload.items
+        ],
+        payload.async_mode,
+        request,
+        response,
+        doctor,
+        settings,
     )
 
 
@@ -503,7 +527,9 @@ async def pubmed_retry(
     job_id: str, request: Request, response: Response, doctor: Doctor, settings: Config
 ) -> PubMedJob:
     batch = await pubmed_progress(job_id, request, doctor)
-    if batch.status != "FAILED":
+    items: list[PubMedImportItem] = [
+        i for i in batch.items if i.status == "FAILED" or (i.status == "SKIPPED" and i.retryable)
+    ]
+    if batch.status not in {"FAILED", "COMPLETED"} or not items:
         raise HTTPException(409, "当前没有可重试的失败批次")
-    items: list[PubMedImportItem] = [i for i in batch.items if i.status == "FAILED"]
     return await _submit_pubmed(items, True, request, response, doctor, settings)

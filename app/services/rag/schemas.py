@@ -138,6 +138,8 @@ class DocumentLifecycleResponse(BaseModel):
     deleted_by_name: str = ""
     deleted_by_user_id: int | None = None
     vector_cleanup_pending: bool = False
+    fulltext_source_channel: str = ""
+    fulltext_source_url: str = ""
     message: str = ""
 
 
@@ -188,11 +190,56 @@ class PubMedSuggestion(BaseModel):
     )
 
 
-class PubMedHit(PubMedArticle, PubMedSuggestion):
+FulltextChannel = Literal["", "PMC", "EUROPE_PMC", "PUBLISHER_PDF", "PUBLISHER_HTML"]
+FulltextReasonCode = Literal[
+    "OK",
+    "NETWORK_ERROR",
+    "RATE_LIMITED",
+    "SOURCE_UNAVAILABLE",
+    "LICENSE_ERROR",
+    "PARSE_ERROR",
+    "INCOMPLETE_CONTENT",
+]
+ImportMode = Literal["PREFER_FULLTEXT", "FULLTEXT_ONLY", "ABSTRACT_ONLY"]
+VerifyStrategy = Literal["PMC_ONLY", "ALL_CHANNELS"]
+FulltextStatus = Literal["VERIFIED", "UNVERIFIED", "ABSTRACT_ONLY", "METADATA_ONLY"]
+
+
+class PubMedVerifyItem(BaseModel):
+    pmid: str = Field(pattern=r"^[1-9][0-9]{0,8}$")
+    pmcid: str | None = None
+    has_abstract: bool = True
+    doi_normalized: str | None = Field(None, max_length=256)
+    title: str = Field("", max_length=4096)
+
+
+class PubMedVerifyFulltextRequest(BaseModel):
+    strategy: VerifyStrategy = "PMC_ONLY"
+    items: list[PubMedVerifyItem] = Field(min_length=1, max_length=20)
+
+
+class PubMedFulltextCheck(BaseModel):
+    pmid: str
+    pmcid: str | None
+    fulltext_status: FulltextStatus = "METADATA_ONLY"
+    fulltext_available: bool
+    can_deep_verify: bool = False
+    fulltext_license: str = ""
+    fulltext_source_channel: FulltextChannel = ""
+    fulltext_source_url: str = ""
+    retryable: bool = False
+    fulltext_reason_code: FulltextReasonCode | Literal[""] = ""
+    fulltext_reason: str = ""
+
+
+class PubMedVerifyFulltextResponse(BaseModel):
+    items: list[PubMedFulltextCheck]
+
+
+class PubMedHit(PubMedArticle, PubMedSuggestion, PubMedFulltextCheck):
     pubmed_url: str | None
     pmc_url: str | None
     doi_url: str | None
-    fulltext_available: bool
     local_status: str = "NOT_IMPORTED"
     local_doc_id: int | None = None
     local_content_scope: str | None = None
@@ -207,6 +254,7 @@ class PubMedResults(BaseModel):
 
 
 class PubMedImportItem(BaseModel):
+    import_mode: ImportMode = "PREFER_FULLTEXT"
     pmid: str = Field(pattern=r"^[1-9][0-9]{0,8}$")
     source_type: Literal["GUIDELINE", "SCI_PAPER", "PROJECT_EXP", "SOP"] | None = None
     evidence_level: Literal["LEVEL_1A", "LEVEL_2", "PRECLINICAL"] | None = None
@@ -215,10 +263,18 @@ class PubMedImportItem(BaseModel):
 
 
 class PubMedProgress(PubMedImportItem):
-    status: str = "QUEUED"
+    downgraded: bool = False
+    status: Literal[
+        "QUEUED", "FETCHING", "IMPORTED", "UPGRADED", "DUPLICATE", "IN_TRASH", "SKIPPED", "FAILED"
+    ] = "QUEUED"
     doc_id: int | None = None
     content_scope: str | None = None
     fulltext_license: str = ""
+    fulltext_source_channel: FulltextChannel = ""
+    fulltext_source_url: str = ""
+    retryable: bool = False
+    fulltext_reason_code: FulltextReasonCode | Literal[""] = ""
+    fulltext_reason: str = ""
     error: str = ""
 
 

@@ -34,6 +34,8 @@ def _response(doc: Doc) -> DocumentLifecycleResponse:
         deleted_by_user_id=doc.deleted_by_user_id,
         deleted_by_name=doc.deleted_by_name,
         vector_cleanup_pending=doc.vector_cleanup_pending,
+        fulltext_source_channel=doc.fulltext_source_channel,
+        fulltext_source_url=doc.fulltext_source_url,
     )
 
 

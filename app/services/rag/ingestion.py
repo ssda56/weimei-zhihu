@@ -66,6 +66,8 @@ class DocumentMetadata:
     publication_types: list[str] | None = None
     mesh_terms: list[str] | None = None
     fulltext_license: str = ""
+    fulltext_source_channel: str = ""
+    fulltext_source_url: str = ""
 
     def card(self) -> bytes:
         fields = [
@@ -747,6 +749,8 @@ async def _ingest(
         if metadata.publication_types is not None:
             doc.publication_types_json = json.dumps(metadata.publication_types, ensure_ascii=False)
         doc.journal = metadata.journal[:256] or doc.journal or ""
+        doc.fulltext_source_channel = metadata.fulltext_source_channel
+        doc.fulltext_source_url = metadata.fulltext_source_url
         doc.fulltext_license = metadata.fulltext_license[:128]
         if existing is None:
             await session.flush()
