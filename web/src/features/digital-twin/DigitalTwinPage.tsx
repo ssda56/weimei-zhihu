@@ -1,3 +1,4 @@
+import { PatchLifecycleBadge } from "@/components/shared/PatchLifecycleBadge";
 import { useRouteWoundContext, WoundSelectionPrompt } from "@/components/shared/WoundRoute";
 import { useEffect, useMemo, useState } from "react";
 import {
@@ -168,6 +169,7 @@ function WoundTwin({ selectedWoundId }: { selectedWoundId: number }) {
   const activeSession = sessions.find(
     (s) => s.woundId === selectedWoundId && s.status === "ACTIVE",
   );
+  const patch = useTelemetryStore(s => s.patches.find(p => p.id === activeSession?.patchId));
   const device = devices.find((d) => d.id === activeSession?.deviceId);
   const readings = readingsByWound[selectedWoundId] ?? [];
   const latestValid = useMemo(
@@ -241,6 +243,12 @@ function WoundTwin({ selectedWoundId }: { selectedWoundId: number }) {
         />
       </div>
 
+      {subView !== "simulator" && (
+        <div className="flex flex-wrap items-center gap-2 text-xs text-ink-secondary">
+          贴片 {patch?.patchSn || activeSession?.patchSn || "未登记"}
+          <PatchLifecycleBadge snapshot={activeSession} shelfLifeHours={patch?.shelfLifeHours} />
+        </div>
+      )}
       {subView === "structure" ? (
         <div className="grid grid-cols-1 xl:grid-cols-12 gap-5 items-stretch">
           {/* Left 7 Cols: 2.5D Isometric Scientific SVG Canvas + 3 Controls */}

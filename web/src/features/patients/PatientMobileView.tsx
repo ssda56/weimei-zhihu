@@ -1,3 +1,4 @@
+import { PatchLifecycleBadge } from "@/components/shared/PatchLifecycleBadge";
 import { useRouteWoundContext, WoundSelectionPrompt } from "@/components/shared/WoundRoute";
 import { ClinicalDataStatus } from "@/components/shared/ClinicalDataStatus";
 import { useMemo, useState, type FormEvent } from "react";
@@ -27,7 +28,6 @@ import {
   formatDateOnly,
   formatFullDateTime,
   getMetricSeverity,
-  hoursSince,
   resolveSourceProvenance,
 } from "@/lib/formatters";
 import { useAuthStore } from "@/stores/authStore";
@@ -152,7 +152,6 @@ function PatientWoundView({
   ]);
 
   const provenance = resolveSourceProvenance(latestValid?.dataSource, device);
-  const elapsedHours = session ? hoursSince(session.startedAt) : 0;
   const areaDeltaPct = latestMeasurement
     ? (
         ((latestMeasurement.areaCm2 - wound.initialAreaCm2) /
@@ -423,13 +422,7 @@ function PatientWoundView({
                   <Watch className="w-3.5 h-3.5 text-brand" />
                   <span>贴片佩戴时长</span>
                 </div>
-                <div className="text-base font-bold text-ink-primary tabular-nums">
-                  {elapsedHours}h
-                  <span className="text-[10px] font-normal text-ink-secondary">
-                    {" "}
-                    / 参考上限 {patch?.shelfLifeHours ?? 72}h
-                  </span>
-                </div>
+                <PatchLifecycleBadge snapshot={session} shelfLifeHours={patch?.shelfLifeHours} detailed />
                 <div className="text-[10px] text-ink-secondary flex items-center gap-1 tabular-nums">
                   <BatteryCharging className="w-3 h-3 text-teal-clinical" />
                   <span>主控电量 {device?.batteryPct ?? "--"}%</span>

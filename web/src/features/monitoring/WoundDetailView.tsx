@@ -1,3 +1,4 @@
+import { PatchLifecycleBadge } from "@/components/shared/PatchLifecycleBadge";
 import { buildWoundRoute, useRouteWoundContext, WoundSelectionPrompt } from "@/components/shared/WoundRoute";
 import { useEffect, useMemo, useState } from "react";
 import { useNavigate } from "react-router-dom";
@@ -51,7 +52,6 @@ import {
   formatFullDateTime,
   formatShortTime,
   getMetricSeverity,
-  hoursSince,
   resolveQualityBadge,
   resolveSourceProvenance,
 } from "@/lib/formatters";
@@ -395,7 +395,6 @@ function WoundDetail({ wound }: { wound: WoundRecord }) {
     device,
     isHistoricalSession,
   );
-  const elapsedHours = activeSession ? hoursSince(activeSession.startedAt) : 0;
 
   return (
     <div className="space-y-4">
@@ -430,9 +429,9 @@ function WoundDetail({ wound }: { wound: WoundRecord }) {
             <p className="text-xs text-ink-secondary mt-1">
               创面部位：{wound.woundSite} · {activeSession ? "监测中" : "暂无监测会话"} · 主控板{" "}
               <span className="font-mono">{device?.deviceUid ?? "--"}</span> · 贴片{" "}
-              <span className="font-mono">{patch?.patchSn ?? "--"}</span>（已佩戴{" "}
-              <span className="tabular-nums font-medium">{elapsedHours}h</span> / 参考上限 {patch?.shelfLifeHours ?? "--"}h）
+              <span className="font-mono">{patch?.patchSn || activeSession?.patchSn || "--"}</span>
             </p>
+            <PatchLifecycleBadge snapshot={activeSession} shelfLifeHours={patch?.shelfLifeHours} detailed />
           </div>
         </div>
 
@@ -734,20 +733,7 @@ function WoundDetail({ wound }: { wound: WoundRecord }) {
                   <span className="text-ink-secondary">序列号 / 批次</span>
                   <span className="font-mono">{patch?.patchSn ?? "--"} / {patch?.batchNo ?? "--"}</span>
                 </div>
-                <div className="flex justify-between">
-                  <span className="text-ink-secondary">已佩戴 / 参考上限</span>
-                  <span className="font-semibold tabular-nums">
-                    {elapsedHours}h / {patch?.shelfLifeHours ?? "--"}h
-                  </span>
-                </div>
-                <div className="w-full h-2 rounded-full bg-surface overflow-hidden border border-hairline">
-                  <div
-                    className="h-full bg-brand rounded-full"
-                    style={{
-                      width: `${Math.min(100, (elapsedHours / (patch?.shelfLifeHours ?? 72)) * 100)}%`,
-                    }}
-                  />
-                </div>
+                <PatchLifecycleBadge snapshot={activeSession} shelfLifeHours={patch?.shelfLifeHours} detailed />
               </div>
 
               <div className="rounded-xl bg-subtle/70 border border-hairline p-3 space-y-2">

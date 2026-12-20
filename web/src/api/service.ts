@@ -14,6 +14,7 @@ import {
   mapPubMedHit,
   mapMeasurement,
   mapPatch,
+  mapPatchSnapshot,
   mapPatientsPayload,
   mapReading,
   mapSession,
@@ -27,6 +28,8 @@ import type {
   AlertRecord,
   CareEvent,
   CareEventType,
+  DemoLifecycleOverview,
+  DemoPatchLifecycleItem,
   DeviceRecord,
   KineticsAssessment,
   KnowledgeDocument,
@@ -153,6 +156,103 @@ export interface BootstrapBundle {
   careEventsByWound: Record<number, CareEvent[]>;
   aiReportsByWound: Record<number, AiReport[]>;
   alerts: AlertRecord[];
+}
+
+const demoPath = "/demo/patch-lifecycle";
+
+async function demoRequest(
+  path: string,
+  method = "GET",
+  payload?: object,
+): Promise<DemoLifecycleOverview> {
+  if (useAuthStore.getState().user?.role !== "DOCTOR") {
+    throw new Error("仅医护账号可管理演示数据。");
+  }
+  const raw = await apiFetch<{
+    global_auto_rotate_enabled: boolean;
+    server_time: string;
+    items: Record<string, unknown>[];
+  }>(demoPath + path, {
+    token: currentToken(),
+    method,
+    body: payload && JSON.stringify(payload),
+    signal: AbortSignal.timeout(30000),
+  });
+  if (
+    typeof raw.global_auto_rotate_enabled !== "boolean" ||
+    !raw.server_time ||
+    !Array.isArray(raw.items)
+  )
+    throw new Error("演示数据不完整。");
+  return {
+    globalAutoRotateEnabled: raw.global_auto_rotate_enabled,
+    serverTime: raw.server_time,
+    items: raw.items.map((item): DemoPatchLifecycleItem => {
+      if (
+        !Number.isInteger(item.wound_id) ||
+        item.is_simulated === false ||
+        typeof item.auto_rotate_enabled !== "boolean" ||
+        !Number.isFinite(item.remaining_seconds)
+      )
+        throw new Error("模拟贴片资料不完整。");
+      return {
+        ...mapPatchSnapshot({
+          ...item,
+          server_time: raw.server_time,
+          is_simulated: true,
+          patch_lifecycle_status: item.lifecycle_status ?? item.patch_lifecycle_status,
+        }),
+        patientId: Number(item.patient_id),
+        patientCode: String(item.patient_code ?? ""),
+        patientName: String(item.patient_name ?? "姓名未登记"),
+        woundId: Number(item.wound_id),
+        woundCode: String(item.wound_code ?? ""),
+        woundType: item.wound_type as DemoPatchLifecycleItem["woundType"],
+        sessionId: Number(item.session_id),
+        patchId: Number(item.patch_id),
+        deviceId: Number(item.device_id),
+        deviceUid: String(item.device_uid ?? "未登记"),
+        autoRotateEnabled: item.auto_rotate_enabled,
+        holdExpired: item.hold_expired === true,
+        nextAutoRotateAt: item.next_auto_rotate_at ? String(item.next_auto_rotate_at) : null,
+        rotationCount: Number(item.rotation_count),
+        lastRotatedAt: item.last_rotated_at ? String(item.last_rotated_at) : null,
+        defaultUsedHours: Number(item.default_used_hours),
+        defaultScenario: String(item.default_scenario ?? ""),
+      };
+    }),
+  };
+}
+
+export const fetchDemoPatchLifecycleApi = () => demoRequest("");
+export const updateDemoLifecycleSettingsApi = (enabled: boolean) =>
+  demoRequest("/settings", "PATCH", { global_auto_rotate_enabled: enabled });
+export const updateDemoPatientAutoRotateApi = (id: number, enabled: boolean) =>
+  demoRequest("/patients/" + id, "PATCH", { auto_rotate_enabled: enabled });
+export const rotateDemoPatchApi = (id: number) =>
+  demoRequest("/patients/" + id + "/rotate", "POST");
+export const setDemoPatchProgressApi = (
+  id: number,
+  usedHours: number,
+  holdExpired = usedHours === 72,
+) =>
+  demoRequest("/patients/" + id + "/progress", "POST", {
+    used_hours: usedHours,
+    hold_expired: holdExpired,
+  });
+export const resetDemoScenarioApi = (id: number | null = null) =>
+  demoRequest("/reset", "POST", { wound_id: id });
+
+export async function fetchActivePatchSessionsApi() {
+  const token = currentToken();
+  const [sessions, patches] = await Promise.all([
+    apiFetch<Record<string, unknown>[]>("/patients", {
+      token,
+      signal: AbortSignal.timeout(30000),
+    }).then((rows) => mapPatientsPayload(rows).sessions),
+    apiFetch<Record<string, unknown>[]>("/patches", { token, signal: AbortSignal.timeout(30000) }),
+  ]);
+  return { sessions, patches: patches.map(mapPatch) };
 }
 
 export async function fetchBootstrapData(
