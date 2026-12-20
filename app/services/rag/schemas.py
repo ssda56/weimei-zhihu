@@ -26,6 +26,8 @@ class LiteratureEvidence(BaseModel):
     doc_id: int
     chunk_id: int
     title: str
+    title_zh: str = ""
+    collection_name: str = ""
     source_type: str
     evidence_level: str
     year: int
@@ -190,7 +192,7 @@ class PubMedSuggestion(BaseModel):
     )
 
 
-FulltextChannel = Literal["", "PMC", "EUROPE_PMC", "PUBLISHER_PDF", "PUBLISHER_HTML"]
+FulltextChannel = Literal["", "LOCAL_PDF", "PMC", "EUROPE_PMC", "PUBLISHER_PDF", "PUBLISHER_HTML"]
 FulltextReasonCode = Literal[
     "OK",
     "NETWORK_ERROR",

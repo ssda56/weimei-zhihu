@@ -44,6 +44,15 @@ class Settings(BaseSettings):
     jwt_algorithm: str = "HS256"
     jwt_expire_minutes: int = 1440
 
+    rag_batch_tmp_dir: Path = Path("./data/tmp_imports")
+    rag_batch_chunk_size_bytes: int = Field(default=2097152, gt=0)
+    rag_batch_max_upload_bytes: int = Field(default=314572800, gt=0)
+    rag_batch_max_extracted_bytes: int = Field(default=629145600, gt=0)
+    rag_batch_max_single_file_bytes: int = Field(default=31457280, gt=0)
+    rag_batch_max_files: int = Field(default=500, gt=0)
+    rag_batch_parse_concurrency: int = Field(default=2, gt=0)
+    rag_batch_session_ttl_hours: int = Field(default=24, gt=0)
+    rag_batch_bm25_flush_interval: int = Field(default=10, gt=0)
     # NCBI literature search and import
     ncbi_api_key: str | None = Field(default=None, repr=False)
     ncbi_email: str | None = None

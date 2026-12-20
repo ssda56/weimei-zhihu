@@ -16,6 +16,7 @@ from app.services.demo_lifecycle_service import (
     DemoLifecycleMonitor,
     ensure_demo_policies_initialized,
 )
+from app.services.rag.batch_importer import BatchImportManager
 from app.services.rag.bm25_index import close_bm25_index, get_bm25_index
 from app.services.rag.ingestion import rebuild_knowledge_assertions
 from app.services.rag.jobs import RagJobs
@@ -50,6 +51,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     app.state.simulator_adapter = simulator
     app.state.mqtt_adapter = mqtt_adapter
 
+    app.state.batch_imports = BatchImportManager(db, settings)
     start_workers(settings.rag_max_worker_threads)
     await run_blocking(get_bm25_index, settings)
     await mqtt_adapter.start()
@@ -83,9 +85,11 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     if settings.app_env != "test":
         monitor.start()
     try:
+        await app.state.batch_imports.recover()
         yield
     finally:
         await monitor.close()
+        await app.state.batch_imports.close()
         await app.state.rag_jobs.close()
         await run_blocking(close_vector_stores)
         await run_blocking(close_bm25_index)

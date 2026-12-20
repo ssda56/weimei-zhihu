@@ -1,6 +1,7 @@
 """Isolated pdfplumber child process. Read one bounded PDF from stdin."""
 
 import io
+import json
 import sys
 
 
@@ -52,17 +53,30 @@ def main() -> None:
 
     raw = sys.stdin.buffer.read()
     with pdfplumber.open(io.BytesIO(raw)) as pdf:
+        if pdf.doc.encryption or not pdf.pages:
+            raise SystemExit(3)
+        probe = "--probe" in sys.argv
         if len(pdf.pages) > int(sys.argv[1]):
             raise SystemExit(2)
         parts = []
         size = 0
-        for page in pdf.pages:
+        for page in pdf.pages[:2] if probe else pdf.pages:
             text = (page.extract_text() or "").strip()
             size += len(text)
             if size > 1_000_000:
                 raise SystemExit(2)
             parts.append(text)
             page.close()
+        if probe:
+            meta = {
+                k: str(v)[:1024]
+                for k, v in pdf.metadata.items()
+                if k in {"Title", "Author", "CreationDate", "DOI"}
+            }
+            sys.stdout.buffer.write(
+                json.dumps(dict(meta=meta, pages=len(pdf.pages), text=" ".join(parts))).encode()
+            )
+            return
         sys.stdout.buffer.write("\n\n".join(parts).strip().encode())
 
 

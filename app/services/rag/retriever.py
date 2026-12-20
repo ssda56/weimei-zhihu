@@ -308,6 +308,8 @@ async def retrieve_evidence_detailed(
                 doc_id=item.doc_id,
                 chunk_id=item.chunk_id,
                 title=item.title,
+                title_zh=item.title_zh,
+                collection_name=item.collection_name,
                 source_type=item.source_type,
                 evidence_level=item.evidence_level,
                 year=item.year,
