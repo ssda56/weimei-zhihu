@@ -110,7 +110,10 @@ function DocumentHits({ hits, mode }: { hits: RagSearchHit[]; mode: string }) {
   return (
     <article className="rounded-xl bg-subtle/50 border border-hairline p-3 space-y-2 text-xs [overflow-wrap:anywhere]">
       <div className="flex items-start justify-between gap-2">
-        <h4 className="font-semibold text-ink-primary leading-snug">{first.docTitle}</h4>
+        <div>
+          <h4 className="font-semibold text-ink-primary leading-snug">{first.docTitle}</h4>
+          {first.titleZh && <p className="mt-1 text-ink-secondary">{first.titleZh}</p>}
+        </div>
         <span className="px-1.5 py-0.5 rounded bg-brand-soft text-brand font-mono text-[10px] shrink-0 tabular-nums">
           {scoreLabel} {first.rerankScore.toFixed(3)}
         </span>

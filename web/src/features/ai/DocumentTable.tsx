@@ -103,6 +103,12 @@ export function DocumentTable({
                 )}
                 <td className="min-w-36 max-w-xs break-words">
                   <p className="font-semibold leading-relaxed">{d.title}</p>
+                  {d.titleZh && <p className="text-xs text-ink-secondary">{d.titleZh}</p>}
+                  {d.collectionName && (
+                    <span className="inline-block max-w-full rounded-md bg-brand-soft px-2 py-0.5 text-[11px] text-ink-primary [overflow-wrap:anywhere]">
+                      收藏夹 · {d.collectionName}
+                    </span>
+                  )}
                   <p className="text-[11px] text-ink-secondary">
                     {SOURCE_ORIGIN_LABELS[d.sourceOrigin ?? ""] ?? "其他来源"} ·{" "}
                     {CONTENT_SCOPE_LABELS[d.contentScope ?? ""] ?? "范围未标注"}
