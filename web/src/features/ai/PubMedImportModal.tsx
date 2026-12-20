@@ -6,18 +6,70 @@ import {
   restoreKnowledgeDocApi,
   retryPubMedImportJobApi,
   searchPubMedApi,
+  verifyPubMedFulltextApi,
 } from "@/api/service";
 import {
   PUBMED_IMPORT_ITEM_STATUS_LABELS as labels,
+  PUBMED_CHANNEL_LABELS,
+  type PubMedImportMode,
+  type PubMedImportItemProgress,
+  type PubMedSearchItem,
+  type PubMedVerifyStrategy,
   type PubMedImportJob,
   type PubMedImportRequestItem,
   type PubMedSearchParams,
   type PubMedSearchResult,
 } from "@/api/types";
-import { Button, Dialog } from "@/components/ui/Primitives";
+import { Button, Dialog, Switch } from "@/components/ui/Primitives";
 import { GENERATING_QUERY, PubMedSearchForm } from "./PubMedSearchForm";
 import { canImport, PubMedArticleCard, suggestion } from "./PubMedArticleCard";
 import { EvidenceScope } from "./AcademicInfo";
+
+const reasons: Record<string, string> = {
+  NETWORK_ERROR: "全文服务连接超时或异常",
+  RATE_LIMITED: "全文服务请求受限",
+  SOURCE_UNAVAILABLE: "未找到可用的开放全文来源",
+  LICENSE_ERROR: "无法确认开放许可",
+  PARSE_ERROR: "无法安全解析全文",
+  INCOMPLETE_CONTENT: "未获取到完整正文",
+};
+
+function canRetry(item: PubMedImportItemProgress) {
+  return item.status === "FAILED" || (item.status === "SKIPPED" && item.retryable);
+}
+
+function retryCount(job: PubMedImportJob) {
+  return job.status === "FAILED" || job.status === "COMPLETED"
+    ? job.items.filter(canRetry).length
+    : 0;
+}
+
+function Outcome({ item }: { item: PubMedImportItemProgress }) {
+  const channel = item.fulltextSourceChannel && PUBMED_CHANNEL_LABELS[item.fulltextSourceChannel];
+  const explain = item.downgraded || item.status === "FAILED" || item.status === "SKIPPED";
+  const reason =
+    item.fulltextReason ||
+    reasons[item.fulltextReasonCode] ||
+    item.error ||
+    (item.status === "SKIPPED" ? "未满足所选入库条件" : "未取得可入库的全文");
+  return (
+    <>
+      <EvidenceScope scope={item.contentScope} />
+      {item.contentScope === "FULL_TEXT" && (
+        <span className="text-brand">
+          {[channel, item.fulltextLicense].filter(Boolean).join(" · ")}
+        </span>
+      )}
+      {explain && (
+        <span className="basis-full text-amber-800 [[data-theme=roadshow-dark]_&]:text-amber-300 [overflow-wrap:anywhere]">
+          {item.downgraded ? "已降级入库 · " : ""}
+          {reason}
+          {canRetry(item) ? " · 可重试" : ""}
+        </span>
+      )}
+    </>
+  );
+}
 
 function Progress({
   job,
@@ -28,6 +80,7 @@ function Progress({
   retry: () => void;
   titles: Map<string, string>;
 }) {
+  const retryable = retryCount(job);
   const counts = new Map<string, number>();
   for (const item of job.items) counts.set(item.status, (counts.get(item.status) ?? 0) + 1);
   return (
@@ -44,23 +97,29 @@ function Progress({
               </span>
             ),
         )}
-        {job.status === "FAILED" && job.failed > 0 && (
+        {retryable > 0 && (
           <Button className="ml-auto" size="xs" variant="outline" onClick={retry}>
             <RefreshCw size={13} />
-            重试失败篇目（{job.failed}）
+            重试可重试篇目（{retryable}）
           </Button>
         )}
       </div>
       <progress className="w-full h-2 accent-brand" max={job.total} value={job.completed} />
-      <ul className="max-h-32 overflow-auto divide-y divide-hairline">
+      <ul className="max-h-48 overflow-auto divide-y divide-hairline">
         {job.items.map((item) => (
           <li key={item.pmid} className="flex gap-2 items-center py-1 flex-wrap">
             <span>PMID {item.pmid}</span>
             <span className="truncate flex-1 min-w-20">{titles.get(item.pmid)}</span>
-            <span className={item.status === "FAILED" ? "text-red-700" : "text-ink-secondary"}>
-              {labels[item.status] ?? "状态待核对"} {item.error}
+            <span
+              className={
+                item.status === "FAILED"
+                  ? "text-red-700 [[data-theme=roadshow-dark]_&]:text-red-300"
+                  : "text-ink-secondary"
+              }
+            >
+              {labels[item.status] ?? "状态待核对"}
             </span>
-            <EvidenceScope scope={item.contentScope} />
+            <Outcome item={item} />
           </li>
         ))}
       </ul>
@@ -80,21 +139,91 @@ export function PubMedImportModal({
   const [params, setParams] = useState<PubMedSearchParams>();
   const [result, setResult] = useState<PubMedSearchResult>();
   const [reviews, setReviews] = useState<Record<string, PubMedImportRequestItem>>({});
-  const [selected, select] = useState<string[]>([]);
+  const [selection, select] = useState<string[]>([]);
   const [job, setJob] = useState<PubMedImportJob>();
   const [busy, setBusy] = useState("");
   const [error, setError] = useState("");
   const [paused, setPaused] = useState(false);
   const [message, setMessage] = useState("");
 
+  const [mode, setMode] = useState<PubMedImportMode>("PREFER_FULLTEXT");
+  const [verifiedFirst, setVerifiedFirst] = useState(true);
+  const [checking, setChecking] = useState<string[]>([]);
+  const [checkNotice, setCheckNotice] = useState("");
+  const verification = useRef(new AbortController());
+
+  useEffect(() => () => verification.current.abort(), []);
+
+  function cancelVerification() {
+    verification.current.abort();
+    verification.current = new AbortController();
+    setChecking([]);
+    setCheckNotice("");
+  }
+
+  // The signal also identifies this page, even if a response arrives after cancellation.
+  async function verify(articles: PubMedSearchItem[], strategy: PubMedVerifyStrategy) {
+    if (!articles.length) return;
+    const { signal } = verification.current;
+    const ids = articles.map((a) => a.pmid);
+    setChecking((prev) => [...prev, ...ids]);
+    setCheckNotice("");
+    try {
+      const checks = await verifyPubMedFulltextApi(articles, strategy, signal);
+      if (signal.aborted) return;
+      const updates = new Map(checks.map((check) => [check.pmid, check]));
+      setResult(
+        (prev) =>
+          prev && {
+            ...prev,
+            items: prev.items.map((a) => {
+              const check = updates.get(a.pmid);
+              return check ? { ...a, ...check } : a;
+            }),
+          },
+      );
+      if (strategy === "ALL_CHANNELS" && checks.some((c) => c.fulltextStatus === "UNVERIFIED")) {
+        setCheckNotice("本次未能确认全文，稍后可点击待验证标记重试。");
+      }
+    } catch {
+      if (!signal.aborted) setCheckNotice("全文核验暂时不可用，可稍后点击待验证标记重试。");
+    } finally {
+      if (!signal.aborted) setChecking((prev) => prev.filter((id) => !ids.includes(id)));
+    }
+  }
+
+  function checkPage(articles: PubMedSearchItem[]) {
+    const pending = articles.filter((a) => a.pmcid && a.fulltextStatus === "UNVERIFIED");
+    for (let offset = 0; offset < pending.length; offset += 20) {
+      void verify(pending.slice(offset, offset + 20), "PMC_ONLY");
+    }
+  }
+
+  function changeMode(next: PubMedImportMode) {
+    if (next === "ABSTRACT_ONLY") cancelVerification();
+    else if (mode === "ABSTRACT_ONLY") {
+      cancelVerification();
+      checkPage(items);
+    }
+    select(selection.filter((id) => items.some((a) => a.pmid === id && canImport(a, next))));
+    setMode(next);
+  }
+
   const running = job?.status === "QUEUED" || job?.status === "FETCHING";
   const locked = !!busy || (running && !paused);
   const items = result?.items ?? [];
-  const eligible = items.filter(canImport).map((a) => a.pmid);
+  const ordered = verifiedFirst
+    ? [...items].sort(
+        (a, b) => Number(b.fulltextStatus === "VERIFIED") - Number(a.fulltextStatus === "VERIFIED"),
+      )
+    : items;
+  const eligible = items.filter((a) => canImport(a, mode)).map((a) => a.pmid);
+  const selected = selection.filter((id) => eligible.includes(id));
   const all = eligible.length > 0 && eligible.every((id) => selected.includes(id));
   const pages = result ? Math.ceil(result.total / result.pageSize) : 0;
 
   function reset() {
+    cancelVerification();
     setResult(undefined);
     setJob(undefined);
     setError("");
@@ -119,10 +248,11 @@ export function PubMedImportModal({
   }
   async function search(request: PubMedSearchParams) {
     reset();
-    setBusy((current) => current === GENERATING_QUERY ? "正在检索 PubMed…" : current);
+    setBusy((current) => (current === GENERATING_QUERY ? "正在检索 PubMed…" : current));
     const data = await searchPubMedApi(request);
     setParams(request);
     setResult(data);
+    if (mode !== "ABSTRACT_ONLY") checkPage(data.items);
     setReviews(Object.fromEntries(data.items.map((a) => [a.pmid, suggestion(a)])));
   }
   function page(number: number) {
@@ -148,16 +278,22 @@ export function PubMedImportModal({
       restored(id);
     });
   }
-  function submit(ids: string[]) {
+  function submit(ids: string[], single = false) {
     void run("正在提交导入任务…", async () => {
-      const batch = await importPubMedDocsApi(ids.map((id) => reviews[id]));
+      const batch = await importPubMedDocsApi(
+        ids.map((id) => ({
+          ...reviews[id],
+          allowContentUpgrade: single && reviews[id].allowContentUpgrade,
+        })),
+        mode,
+      );
       setJob(batch);
       select([]);
     });
   }
   function retry() {
-    if (!job || job.status !== "FAILED") return;
-    void run("正在重试失败篇目…", async () => setJob(await retryPubMedImportJobApi(job.jobId)));
+    if (!job || !retryCount(job)) return;
+    void run("正在重试可重试篇目…", async () => setJob(await retryPubMedImportJobApi(job.jobId)));
   }
 
   useEffect(() => {
@@ -218,7 +354,16 @@ export function PubMedImportModal({
   }, [job, refresh]);
 
   return (
-    <Dialog open title="从 PubMed 导入" maxWidth="max-w-5xl" closeDisabled={locked} onClose={close}>
+    <Dialog
+      open
+      title="从 PubMed 导入"
+      maxWidth="max-w-5xl"
+      closeDisabled={locked}
+      onClose={() => {
+        cancelVerification();
+        close();
+      }}
+    >
       <div className="text-xs space-y-3 tabular-nums accent-brand">
         {busy && busy !== GENERATING_QUERY && (
           <p role="status" className="text-brand">
@@ -266,6 +411,30 @@ export function PubMedImportModal({
           )}
           {result && (
             <>
+              <div className="flex flex-wrap gap-3 items-center">
+                <label className="flex items-center gap-2">
+                  入库模式
+                  <select
+                    className="rounded-lg border border-hairline bg-surface p-1.5"
+                    value={mode}
+                    onChange={(e) => changeMode(e.target.value as PubMedImportMode)}
+                  >
+                    <option value="PREFER_FULLTEXT">优先全文（推荐）</option>
+                    <option value="FULLTEXT_ONLY">仅全文</option>
+                    <option value="ABSTRACT_ONLY">仅摘要</option>
+                  </select>
+                </label>
+                <Switch
+                  checked={verifiedFirst}
+                  onCheckedChange={setVerifiedFirst}
+                  label="已验证全文优先"
+                />
+              </div>
+              {checkNotice && (
+                <p role="status" className="text-ink-secondary">
+                  {checkNotice}
+                </p>
+              )}
               <div className="flex flex-wrap gap-2 items-center">
                 <label className="flex gap-1 items-center">
                   <input
@@ -295,10 +464,13 @@ export function PubMedImportModal({
                     未找到匹配文献，请调整关键词或筛选条件。
                   </p>
                 )}
-                {items.map((a) => (
+                {ordered.map((a) => (
                   <PubMedArticleCard
                     key={a.pmid}
                     article={a}
+                    mode={mode}
+                    checking={checking.includes(a.pmid)}
+                    verify={() => void verify([a], "ALL_CHANNELS")}
                     review={reviews[a.pmid]}
                     change={(v) => setReviews({ ...reviews, [a.pmid]: v })}
                     checked={selected.includes(a.pmid)}
@@ -309,7 +481,7 @@ export function PubMedImportModal({
                           : [...selected, a.pmid],
                       )
                     }
-                    submit={() => submit([a.pmid])}
+                    submit={() => submit([a.pmid], true)}
                     restore={restore}
                   />
                 ))}

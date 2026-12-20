@@ -18,6 +18,7 @@ import type {
   KineticsAssessment,
   AcademicMetadata,
   PubMedSearchItem,
+  PubMedFulltextCheck,
   KnowledgeDocument,
   LiteratureCitation,
   MetricQualityMap,
@@ -340,10 +341,47 @@ function mapAcademicMetadata(raw: RawObj): AcademicMetadata {
   };
 }
 
+export function mapPubMedFulltext(raw: RawObj): PubMedFulltextCheck {
+  const pmcid = asStr(raw.pmcid).trim() || null;
+  const doi = asStr(raw.doi_normalized).trim();
+  const hasAbstract = asStr(raw.abstract).trim().length > 0;
+  const code = asStr(raw.fulltext_reason_code);
+  const temporary =
+    raw.retryable === true || /TIMEOUT|NETWORK|RATE_LIMIT|THROTTL|TEMPORARY|429/i.test(code);
+  const status = raw.fulltext_status;
+  const pending =
+    status === "UNVERIFIED" ||
+    temporary ||
+    raw.can_deep_verify === true ||
+    (code === "NO_PMCID" && doi) ||
+    (!status && (pmcid || doi));
+  return {
+    pmid: asStr(raw.pmid),
+    pmcid,
+    fulltextStatus:
+      status === "VERIFIED"
+        ? "VERIFIED"
+        : pending
+          ? "UNVERIFIED"
+          : !hasAbstract || status === "METADATA_ONLY"
+            ? "METADATA_ONLY"
+            : "ABSTRACT_ONLY",
+    fulltextAvailable: raw.fulltext_available === true,
+    fulltextLicense: asStr(raw.fulltext_license),
+    fulltextSourceChannel: asStr(
+      raw.fulltext_source_channel,
+    ) as PubMedFulltextCheck["fulltextSourceChannel"],
+    fulltextSourceUrl: asStr(raw.fulltext_source_url),
+    fulltextReasonCode: code,
+    fulltextReason: asStr(raw.fulltext_reason),
+    retryable: raw.retryable === true,
+    canDeepVerify: raw.can_deep_verify === true,
+  };
+}
+
 export function mapPubMedHit(raw: RawObj): PubMedSearchItem {
   return {
     ...mapAcademicMetadata(raw),
-    pmid: asStr(raw.pmid),
     title: asStr(raw.title),
     year: asNum(raw.year),
     abstract: asStr(raw.abstract),
@@ -354,7 +392,7 @@ export function mapPubMedHit(raw: RawObj): PubMedSearchItem {
       raw.suggested_evidence_level as PubMedSearchItem["suggestedEvidenceLevel"],
     suggestedWoundTags: strings(raw.suggested_wound_tags),
     cautionNote: asStr(raw.caution_note),
-    fulltextAvailable: raw.fulltext_available === true,
+    ...mapPubMedFulltext(raw),
     localStatus: raw.local_status as PubMedSearchItem["localStatus"],
     localDocId: asNum(raw.local_doc_id) || null,
     localContentScope: asStr(raw.local_content_scope) || null,

@@ -636,6 +636,7 @@ export const PUBMED_IMPORT_ITEM_STATUS_LABELS = {
   DUPLICATE: "已存在",
   IN_TRASH: "在回收站",
   FAILED: "导入失败",
+  SKIPPED: "已跳过",
 };
 export const PUBMED_TRANSLATION_LABELS: Record<string, string> = {
   dictionary_mesh: "医学词典 + MeSH 主题词",
@@ -678,8 +679,36 @@ export interface PubMedSearchParams {
   page: number;
   pageSize: number;
 }
-export interface PubMedSearchItem extends AcademicMetadata {
+export type PubMedFulltextStatus = "VERIFIED" | "UNVERIFIED" | "ABSTRACT_ONLY" | "METADATA_ONLY";
+export type PubMedImportMode = "PREFER_FULLTEXT" | "FULLTEXT_ONLY" | "ABSTRACT_ONLY";
+export type PubMedVerifyStrategy = "PMC_ONLY" | "ALL_CHANNELS";
+
+export const PUBMED_CHANNEL_LABELS = {
+  PMC: "PMC",
+  EUROPE_PMC: "Europe PMC",
+  PUBLISHER_PDF: "出版商 PDF",
+  PUBLISHER_HTML: "出版商 HTML",
+};
+
+interface PubMedAcquisition {
+  fulltextLicense: string;
+  fulltextSourceChannel: keyof typeof PUBMED_CHANNEL_LABELS | "";
+  fulltextSourceUrl: string;
+  fulltextReasonCode: string;
+  fulltextReason: string;
+  retryable: boolean;
+}
+
+export interface PubMedFulltextCheck extends PubMedAcquisition {
   pmid: string;
+  pmcid: string | null;
+  fulltextStatus: PubMedFulltextStatus;
+  fulltextAvailable: boolean;
+  canDeepVerify: boolean;
+}
+
+export interface PubMedSearchItem
+  extends Omit<AcademicMetadata, keyof PubMedFulltextCheck>, PubMedFulltextCheck {
   title: string;
   year: number;
   abstract: string;
@@ -689,7 +718,6 @@ export interface PubMedSearchItem extends AcademicMetadata {
   suggestedEvidenceLevel: KnowledgeDocument["evidenceLevel"];
   suggestedWoundTags: string[];
   cautionNote: string;
-  fulltextAvailable: boolean;
   localStatus: keyof typeof PUBMED_LOCAL_STATUS_LABELS;
   localDocId: number | null;
   localContentScope: string | null;
@@ -702,17 +730,19 @@ export interface PubMedSearchResult {
   items: PubMedSearchItem[];
 }
 export interface PubMedImportRequestItem {
+  importMode?: PubMedImportMode;
   pmid: string;
   sourceType?: KnowledgeDocument["sourceType"] | null;
   evidenceLevel?: KnowledgeDocument["evidenceLevel"] | null;
   woundTags?: string[] | null;
   allowContentUpgrade?: boolean;
 }
-export interface PubMedImportItemProgress extends PubMedImportRequestItem {
+export interface PubMedImportItemProgress extends PubMedImportRequestItem, PubMedAcquisition {
+  importMode: PubMedImportMode;
+  downgraded: boolean;
   status: keyof typeof PUBMED_IMPORT_ITEM_STATUS_LABELS;
   docId: number | null;
   contentScope: string | null;
-  fulltextLicense: string;
   error: string;
 }
 export interface PubMedImportJob {
