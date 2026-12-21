@@ -737,6 +737,18 @@ class DemoPatchPolicy(Base):
     hold_expired: Mapped[bool] = mapped_column(Boolean, default=False, server_default=text("0"))
     rotation_count: Mapped[int] = mapped_column(Integer, default=0, server_default=text("0"))
     last_rotated_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    auto_telemetry_enabled: Mapped[bool] = mapped_column(
+        Boolean, default=True, server_default=text("1"), nullable=False
+    )
+    last_sampled_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    last_sample_error: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    sample_lease_owner: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    sample_lease_expires_at: Mapped[datetime | None] = mapped_column(
+        DateTime, nullable=True, index=True
+    )
+    demo_scenario_mode: Mapped[str] = mapped_column(
+        String(24), default="STANDARD", server_default="STANDARD", nullable=False
+    )
     updated_at: Mapped[datetime] = mapped_column(
         DateTime, default=now_mysql_naive, onupdate=now_mysql_naive
     )

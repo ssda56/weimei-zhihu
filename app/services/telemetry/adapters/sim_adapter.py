@@ -5,6 +5,7 @@ import contextlib
 import math
 import random
 from dataclasses import dataclass
+from datetime import datetime
 
 from fastapi import HTTPException, status
 from sqlalchemy import desc, select
@@ -155,6 +156,7 @@ class SimulatorAdapter:
         *,
         add_jitter: bool = True,
         expected_session_id: int | None = None,
+        captured_at: datetime | None = None,
     ) -> TelemetryIngestResponse:
         """Encode a simulated 20B Hex frame and feed it through TelemetryPipeline."""
         custom = req.custom_metrics or {}
@@ -247,10 +249,58 @@ class SimulatorAdapter:
             payload_format="hex20",
             raw_hex=raw_hex,
             session_id=active_session_id,
-            captured_at=now,
+            captured_at=captured_at or now,
             received_at=now,
         )
         return await self._pipeline.ingest(session, envelope)
+
+    def is_streaming(self, device_uid: str) -> bool:
+        """Whether the 3-second high-frequency simulator stream is active."""
+        entry = self._streams.get(device_uid)
+        return bool(entry is not None and not entry.task.done())
+
+    def active_device_uids(self) -> list[str]:
+        """Return devices currently producing high-frequency simulated frames."""
+        return [uid for uid in self._streams if self.is_streaming(uid)]
+
+    def evolved_metrics(
+        self,
+        previous: dict[str, float] | None,
+        *,
+        scenario: str,
+        stage: str,
+        now: datetime,
+        wound_id: int,
+    ) -> dict[str, float]:
+        """Smooth, stage-aware low-frequency evolution from the last valid sample.
+
+        Mean reversion preserves the scenario phenotype, tiny deterministic rhythms
+        avoid a dead-flat series, and IDE humidity is physically coupled from
+        conductivity rather than independently invented.
+        """
+        canonical = SCENARIO_ALIASES.get(scenario, "NORMAL_HEALING")
+        target = dict(SCENARIO_PROFILES[canonical])
+        if stage in {"PROLIFERATION", "REMODELING"}:
+            normal = SCENARIO_PROFILES["NORMAL_HEALING"]
+            blend = 0.2 if stage == "PROLIFERATION" else 0.35
+            for key in ("ph", "ros", "glucose", "temp", "conductivity"):
+                target[key] = target[key] + (normal[key] - target[key]) * blend
+        phase = now.timestamp() / 3600.0 + wound_id * 0.77
+        amplitudes = {
+            "ph": 0.025,
+            "ros": max(1.5, target["ros"] * 0.025),
+            "glucose": 0.12,
+            "temp": 0.04,
+            "conductivity": 0.08,
+        }
+        source = previous or target
+        values: dict[str, float] = {}
+        for index, key in enumerate(("ph", "ros", "glucose", "temp", "conductivity")):
+            anchor = float(source.get(key, target[key]))
+            tremor = amplitudes[key] * math.sin(phase * 2.0 + index * 0.9)
+            values[key] = anchor + (target[key] - anchor) * 0.18 + tremor
+        values["humidity"] = round(conductivity_to_humidity(values["conductivity"]), 1)
+        return values
 
     async def start_stream(
         self,

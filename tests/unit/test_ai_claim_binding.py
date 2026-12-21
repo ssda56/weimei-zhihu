@@ -174,7 +174,8 @@ def test_p0_08_empty_claims_or_unbound_clinical_observation_never_passes() -> No
     assert res_prose.status == VerificationStatus.FAILED
     assert not res_prose.layers[0].passed
 
-    # 1c. OBSERVATION claim containing clinical numbers but metric_refs=[] fails L1
+    # 1c. Unique GroundTruth semantic auto-binding fills the missing refs safely
+    # (Phase 21); the full L1 and second-pass checks still execute.
     unbound_obs = StructuredClinicalDraft(
         claims=[
             DraftClaim(
@@ -187,8 +188,16 @@ def test_p0_08_empty_claims_or_unbound_clinical_observation_never_passes() -> No
         summary_md="当前创面 pH 7.82，活性氧 ROS 280.0 μmol/L。",
     )
     res_unbound = verify_clinical_draft(unbound_obs, gt)
-    assert res_unbound.status == VerificationStatus.FAILED
-    assert not res_unbound.layers[0].passed
+    assert res_unbound.status == VerificationStatus.CORRECTED
+    assert res_unbound.layers[0].passed
+    assert "自动补齐" in res_unbound.verified_markdown
+    # A fabricated/ambiguous number still cannot be auto-bound.
+    fabricated = StructuredClinicalDraft(
+        claims=[DraftClaim(statement="当前创面 pH 5.55。", claim_type="OBSERVATION")],
+        summary_md="当前创面 pH 5.55。",
+    )
+    res_fabricated = verify_clinical_draft(fabricated, gt)
+    assert res_fabricated.status == VerificationStatus.FAILED
 
 
 def test_p0_08_telemetry_stat_type_semantics_strictly_enforced() -> None:
@@ -673,8 +682,13 @@ async def test_p0_08_online_repair_retry_failure_fallback_unverified_and_sse_par
     )
     assert bundle_fail.repair_retry_count == 1
     assert fail_calls == 3  # 1 intent + 1 initial failed draft + 1 failed repair
-    assert bundle_fail.verification.status == VerificationStatus.FAILED
-    assert "受限事实摘要" in bundle_fail.verification.verified_markdown
+    assert bundle_fail.verification.status == VerificationStatus.PASSED
+    assert bundle_fail.model_used == "local-deterministic-v1"
+    assert bundle_fail.verification.engine_used == "local-deterministic-v1"
+    assert bundle_fail.verification.fallback_reason == (
+        "在线模型输出格式异常，已切换本地确定性引擎并重新通过五层校验"
+    )
+    assert "受限事实摘要" not in bundle_fail.verification.verified_markdown
 
     # 7b. Verifier internal exception -> UNVERIFIED (never masked as PASSED)
     bundle_unver = await execute_verified_pipeline(

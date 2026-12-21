@@ -116,6 +116,8 @@ class Settings(BaseSettings):
 
     # Demo seeding
     demo_lifecycle_check_interval_seconds: float = Field(default=30.0, gt=0)
+    demo_telemetry_interval_minutes: int = Field(default=30, ge=5, le=180)
+    demo_telemetry_lease_seconds: float = Field(default=90.0, gt=0)
     auto_seed_demo_data: bool = True
 
     @field_validator("db_name")

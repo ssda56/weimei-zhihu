@@ -14,10 +14,19 @@ from app.services.ai.healing_service import HealingAssessmentResult
 from app.services.ai.intent_router import IntentPlan
 from app.services.ai.schemas import (
     DraftClaim,
+    FailureCategory,
     MetricReference,
+    StatType,
     StructuredClinicalDraft,
+    TaskCheck,
     VerificationLayerDetail,
     VerificationResult,
+)
+from app.services.ai.sufficiency import (
+    TASK_LABELS,
+    WoundReadiness,
+    evaluate_wound_readiness,
+    legacy_requested_tasks,
 )
 from app.services.ai.trend_service import TrendAnalysisResult
 from app.services.data_provenance import REAL_TELEMETRY_SOURCES
@@ -145,7 +154,25 @@ _UNIT_CANONICAL_MAP: dict[str, str] = {
     "day": "天",
     "days": "天",
     "次": "次",
+    "times": "次",
+    "count": "次",
+    "counts": "次",
     "分": "分",
+    "points": "分",
+    "point": "分",
+    "小时": "小时",
+    "个小时": "小时",
+    "hour": "小时",
+    "hours": "小时",
+    "hrs": "小时",
+    "hr": "小时",
+    "分钟": "分钟",
+    "minute": "分钟",
+    "minutes": "分钟",
+    "mins": "分钟",
+    "min": "分钟",
+    "percent": "%",
+    "percentage": "%",
 }
 
 _UNIT_TOKEN_VARIANTS: tuple[str, ...] = (
@@ -157,6 +184,30 @@ _UNIT_TOKEN_VARIANTS: tuple[str, ...] = (
     "毫西/厘米",
     "平方厘米",
     "摄氏度",
+    "平方厘米",
+    "小时",
+    "个小时",
+    "hours",
+    "hour",
+    "hrs",
+    "hr",
+    "minutes",
+    "minute",
+    "mins",
+    "min",
+    "分钟",
+    "天",
+    "days",
+    "day",
+    "次",
+    "times",
+    "counts",
+    "count",
+    "points",
+    "point",
+    "分",
+    "percent",
+    "percentage",
     "μmol/L",
     "µmol/L",
     "umol/L",
@@ -1265,6 +1316,178 @@ def render_verified_markdown_from_claims(
     return "\n\n".join(lines)
 
 
+def _autobind_candidates(
+    gt: ClinicalGroundTruth, hint: str
+) -> list[tuple[MetricReference, _ResolvedFact]]:
+    """All GroundTruth facts whose semantics and canonical unit allow this hint."""
+    window = f"{gt.intent.time_window_hours}h"
+    out: list[tuple[MetricReference, _ResolvedFact]] = []
+
+    def add(ref: MetricReference) -> None:
+        fact, error = _resolve_metric_fact(ref, gt)
+        if error is None and fact is not None:
+            out.append((ref, fact))
+
+    for key, spec in METRIC_REGISTRY.items():
+        if not _hint_allows_metric(hint, key):
+            continue
+        stat = gt.trend.metrics.get(key)
+        if stat is None:
+            continue
+        telemetry_candidates: tuple[tuple[StatType, float], ...] = (
+            ("latest", stat.latest),
+            ("mean", stat.mean),
+            ("min", stat.min_val),
+            ("max", stat.max_val),
+        )
+        for telemetry_stat, telemetry_value in telemetry_candidates:
+            add(
+                MetricReference(
+                    metric_key=key,
+                    value=telemetry_value,
+                    unit=spec.unit,
+                    time_window=window,
+                    stat_type=telemetry_stat,
+                    data_source=gt.trend.latest_data_source,
+                )
+            )
+
+    macro: dict[str, tuple[StatType, float | None]] = {
+        "initial_area_cm2": ("value", gt.healing.initial_area_cm2),
+        "latest_area_cm2": ("latest", gt.healing.latest_area_cm2),
+        "area_change_pct": ("delta", gt.healing.area_change_pct),
+        "measurement_count": ("value", float(gt.healing.measurement_count)),
+        "predicted_healing_days": ("value", gt.healing.predicted_healing_days),
+        "predicted_healing_low_days": (
+            "range_low",
+            gt.healing.predicted_healing_range_days[0]
+            if gt.healing.predicted_healing_range_days
+            else None,
+        ),
+        "predicted_healing_high_days": (
+            "range_high",
+            gt.healing.predicted_healing_range_days[1]
+            if gt.healing.predicted_healing_range_days
+            else None,
+        ),
+    }
+    macro_unit = {
+        "initial_area_cm2": "cm²",
+        "latest_area_cm2": "cm²",
+        "area_change_pct": "%",
+        "measurement_count": "次",
+        "predicted_healing_days": "天",
+        "predicted_healing_low_days": "天",
+        "predicted_healing_high_days": "天",
+    }
+    for macro_key, (macro_stat, macro_value) in macro.items():
+        if macro_value is None or not _hint_allows_metric(hint, macro_key):
+            continue
+        add(
+            MetricReference(
+                metric_key=macro_key,
+                value=float(macro_value),
+                unit=macro_unit[macro_key],
+                time_window=window,
+                stat_type=macro_stat,
+                data_source=gt.healing.measurement_provenance,
+            )
+        )
+
+    kinetics: dict[str, float | int | None] = {
+        "lacs_release_rate_pct": gt.healing.latest_lacs_release_rate_pct,
+        "cumulative_lacs_release_pct": (
+            gt.healing.cumulative_lacs_release_pct
+            if gt.healing.active_session_id is not None
+            else None
+        ),
+        "zfms_pod_activity": gt.healing.latest_zfms_pod_activity,
+        "zfms_sod_activity": gt.healing.latest_zfms_sod_activity,
+        "risk_score": gt.healing.latest_risk_score,
+    }
+    for kinetic_key, kinetic_value in kinetics.items():
+        if kinetic_value is None or not _hint_allows_metric(hint, kinetic_key):
+            continue
+        add(
+            MetricReference(
+                metric_key=kinetic_key,
+                value=float(kinetic_value),
+                unit="分" if kinetic_key == "risk_score" else "%",
+                time_window=window,
+                stat_type="latest",
+                data_source=gt.trend.latest_data_source,
+                model_version=gt.healing.model_version,
+            )
+        )
+    return out
+
+
+def _auto_bind_unregistered_claim_refs(claim: DraftClaim, gt: ClinicalGroundTruth) -> list[str]:
+    """Strictly unique GroundTruth-only auto-binding for unregistered clinical numbers."""
+    tokens = _extract_clinical_numeric_tokens(claim.statement)
+    if not tokens:
+        return []
+    coverage: list[_CoveredValue] = []
+    for ref in claim.metric_refs:
+        canon = _canonicalize_unit(ref.unit) if ref.unit else ""
+        if canon:
+            coverage.append(_CoveredValue(ref.value, canon, ref.metric_key))
+        fact, error = _resolve_metric_fact(ref, gt)
+        if error is None and fact is not None:
+            expected_unit = _canonicalize_unit(fact.expected_unit)
+            coverage.append(_CoveredValue(fact.expected_value, expected_unit, ref.metric_key))
+            coverage.append(
+                _CoveredValue(
+                    round(fact.expected_value, fact.precision), expected_unit, ref.metric_key
+                )
+            )
+
+    notes: list[str] = []
+    for token in tokens:
+        if _token_covered(token.value, token.unit, coverage, token.metric_hint):
+            continue
+        if not token.metric_hint:
+            continue
+        matches: list[tuple[MetricReference, _ResolvedFact]] = []
+        for candidate, fact in _autobind_candidates(gt, token.metric_hint):
+            if _canonicalize_unit(fact.expected_unit) != token.unit:
+                continue
+            rounded = round(fact.expected_value, fact.precision)
+            if abs(token.value - rounded) > 1e-9 and abs(token.value - fact.expected_value) > 1e-9:
+                continue
+            if _stat_label_conflict(claim.statement, fact, candidate.stat_type) is not None:
+                continue
+            matches.append((candidate, fact))
+        if len(matches) != 1:
+            continue
+        candidate, fact = matches[0]
+        if any(
+            existing.metric_key == candidate.metric_key
+            and existing.stat_type == candidate.stat_type
+            and abs(existing.value - candidate.value) <= 1e-9
+            for existing in claim.metric_refs
+        ):
+            continue
+        claim.metric_refs.append(candidate)
+        coverage.append(
+            _CoveredValue(
+                fact.expected_value, _canonicalize_unit(fact.expected_unit), candidate.metric_key
+            )
+        )
+        coverage.append(
+            _CoveredValue(
+                round(fact.expected_value, fact.precision),
+                _canonicalize_unit(fact.expected_unit),
+                candidate.metric_key,
+            )
+        )
+        notes.append(
+            f"未登记数值「{token.snippet}」按 GroundTruth 语义、单位与精度唯一匹配，"
+            f"已自动补齐 {candidate.metric_key}（{candidate.stat_type}）结构化绑定"
+        )
+    return notes
+
+
 def _check_layer1_numeric(
     draft: StructuredClinicalDraft,
     gt: ClinicalGroundTruth,
@@ -1279,6 +1502,8 @@ def _check_layer1_numeric(
         fatal_errors.append(
             "草稿缺少结构化 claims 声明（claims 为空），无法完成正文与 GroundTruth 事实绑定"
         )
+    if not summary_text.strip():
+        fatal_errors.append("草稿正文 summary_md 为空，无法完成正文与 GroundTruth 事实绑定")
 
     expected_hours = gt.intent.time_window_hours
     expected_window = f"{expected_hours}h"
@@ -1287,6 +1512,10 @@ def _check_layer1_numeric(
 
     for claim in verified_claims:
         claim_covered_tokens: list[_CoveredValue] = []
+
+        # Safe pre-L1 auto-binding: only an unambiguous GroundTruth fact may fill a
+        # missing MetricReference; the normal full L1 and second-pass checks still run.
+        corrections.extend(_auto_bind_unregistered_claim_refs(claim, gt))
 
         if not _has_substantive_text(claim.statement):
             fatal_errors.append(
@@ -1691,39 +1920,85 @@ def _check_layer3_entailment(
     )
 
 
+def _requested_task_keys(gt: ClinicalGroundTruth) -> list[str]:
+    requested = list(
+        dict.fromkeys(task for task in (gt.intent.requested_tasks or []) if task in TASK_LABELS)
+    )
+    if requested:
+        return requested
+    return [task for task in legacy_requested_tasks(gt.intent) if task in TASK_LABELS]
+
+
+def _layer4_task_checks(
+    gt: ClinicalGroundTruth, readiness: WoundReadiness | None = None
+) -> list[TaskCheck]:
+    readiness = readiness or evaluate_wound_readiness(gt.trend, gt.healing, gt.evidences)
+    by_key = {check.task_key: check for check in readiness.task_checks}
+    return [by_key[key] for key in _requested_task_keys(gt) if key in by_key]
+
+
 def _check_layer4_sufficiency(
     gt: ClinicalGroundTruth,
     cited: set[int] | None = None,
-) -> tuple[VerificationLayerDetail, list[str], bool, bool]:
-    """Layer 4: Check valid telemetry count, span, and longitudinal measurement sufficiency.
-
-    Returns `(detail, missing_items, is_hard_insufficient, is_partial)`.
-    """
-    missing: list[str] = []
-    partial_notes: list[str] = []
-
+) -> tuple[VerificationLayerDetail, list[str], bool, bool, list[TaskCheck]]:
+    """Layer 4: task-aware 8-dimension data sufficiency with quantified limitations."""
+    readiness = evaluate_wound_readiness(gt.trend, gt.healing, gt.evidences)
+    checks = _layer4_task_checks(gt, readiness)
+    missing = list(dict.fromkeys(c.detail for c in checks if c.status != "READY"))
+    ready = [c for c in checks if c.status == "READY"]
+    limited_or_insufficient = [c for c in checks if c.status != "READY"]
     total_usable = gt.trend.valid_count + gt.trend.suspect_count
+
     if total_usable == 0:
         missing.append(f"近 {gt.intent.time_window_hours}h 无任何可用非 INVALID 传感器实测读数")
-
-    if gt.intent.requires_forecast and not gt.healing.forecast_eligible:
-        missing.extend(gt.healing.missing_sufficiency_items)
-
-    # Hard insufficient: no usable readings or forecast requested without enough data
-    if total_usable == 0 or (gt.intent.requires_forecast and not gt.healing.forecast_eligible):
-        dedup_missing = list(dict.fromkeys(missing))
         return (
             VerificationLayerDetail(
                 layer="data_sufficiency",
                 passed=False,
-                message="当前数据未达到可靠推断门槛：" + "；".join(dedup_missing),
+                message="当前数据未达到可靠推断门槛：" + "；".join(dict.fromkeys(missing)),
             ),
-            dedup_missing,
+            list(dict.fromkeys(missing)),
             True,
             False,
+            checks,
         )
 
-    # Soft/partial limitations
+    # New task-aware requests require at least one clinically READY requested task
+    # (literature alone is not patient evidence); otherwise the composite output has
+    # no sufficiently supported core and must be blocked as INSUFFICIENT_EVIDENCE.
+    explicit_requested = bool(gt.intent.requested_tasks)
+    core_checks = [c for c in checks if c.task_key != "literature_assist"]
+    if explicit_requested and core_checks and not any(c.status == "READY" for c in core_checks):
+        missing = missing or ["所请求的分析任务缺少足够实测/测量数据"]
+        return (
+            VerificationLayerDetail(
+                layer="data_sufficiency",
+                passed=False,
+                message="当前数据未达到可靠推断门槛：" + "；".join(dict.fromkeys(missing)),
+            ),
+            list(dict.fromkeys(missing)),
+            True,
+            False,
+            checks,
+        )
+
+    # Legacy callers without explicit requested_tasks keep the prior LIMITED semantics:
+    # if every task is hard INSUFFICIENT (no READY and no LIMITED), block the output.
+    if not ready and not any(c.status == "LIMITED" for c in checks):
+        missing = missing or ["所请求的分析任务缺少足够实测/测量数据"]
+        return (
+            VerificationLayerDetail(
+                layer="data_sufficiency",
+                passed=False,
+                message="当前数据未达到可靠推断门槛：" + "；".join(dict.fromkeys(missing)),
+            ),
+            list(dict.fromkeys(missing)),
+            True,
+            False,
+            checks,
+        )
+
+    partial_notes = [f"{c.label}（{c.status}）：{c.detail}" for c in limited_or_insufficient]
     if gt.trend.suspect_count > 0:
         partial_notes.append(
             f"窗口内包含 {gt.trend.suspect_count} 条 SUSPECT 低置信度读数（如电极高阻或低电量）"
@@ -1747,6 +2022,7 @@ def _check_layer4_sufficiency(
         )
         if markers:
             partial_notes.append(f"文献 {markers} 为{limitation}")
+
     if partial_notes:
         return (
             VerificationLayerDetail(
@@ -1754,9 +2030,10 @@ def _check_layer4_sufficiency(
                 passed=True,
                 message="核心观测可用，但存在部分数据局限：" + "；".join(partial_notes),
             ),
-            [],
+            missing,
             False,
             True,
+            checks,
         )
 
     return (
@@ -1765,12 +2042,14 @@ def _check_layer4_sufficiency(
             passed=True,
             message=(
                 f"样本充分（VALID {gt.trend.valid_count} 条，跨度 {gt.trend.span_hours:.1f}h，"
-                f"宏观测量 {gt.healing.measurement_count} 次）"
+                f"宏观测量 {gt.healing.measurement_count} 次；请求任务 "
+                f"{', '.join(c.task_key for c in checks)} 全部就绪）"
             ),
         ),
         [],
         False,
         False,
+        checks,
     )
 
 
@@ -1835,6 +2114,44 @@ def _check_layer5_clinical_scope(
     )
 
 
+def _failure_category_for_layers(
+    layer1: VerificationLayerDetail,
+    l2_fatal: bool,
+    l3_fatal: bool,
+    l5_fatal: bool,
+) -> FailureCategory:
+    if l5_fatal:
+        return "CLINICAL_SCOPE"
+    if l2_fatal or l3_fatal:
+        return "CITATION_ERROR"
+    message = layer1.message
+    numeric_markers = (
+        "数值冲突",
+        "统计口径冲突",
+        "统计口径表述冲突",
+        "单位未在正文中唯一定位",
+        "数值未在正文中唯一定位",
+        "时间窗无效",
+        "旧时间窗未完全修正",
+        "模型版本冲突",
+        "自动修正后二次核验未通过",
+    )
+    if any(marker in message for marker in numeric_markers):
+        return "NUMERIC_BINDING"
+    format_markers = (
+        "claims 为空",
+        "空白声明",
+        "未在 metric_refs 中申报",
+        "未在 metric_refs 登记",
+        "未在已校验 claims.metric_refs 中登记",
+        "缺少结构化 claims",
+        "summary_md 为空",
+    )
+    if any(marker in message for marker in format_markers):
+        return "FORMAT_ERROR"
+    return "NUMERIC_BINDING"
+
+
 def verify_clinical_draft(
     draft: StructuredClinicalDraft,
     gt: ClinicalGroundTruth,
@@ -1849,8 +2166,10 @@ def verify_clinical_draft(
         layer1, verified_claims, l1_fatal = _check_layer1_numeric(draft, gt)
         layer2, l2_fatal = _check_layer2_citations(verified_claims, draft.summary_md, gt)
         layer3, l3_fatal = _check_layer3_entailment(verified_claims, gt)
-        layer4, missing_items, l4_hard_insufficient, l4_partial = _check_layer4_sufficiency(
-            gt, {cid for claim in verified_claims for cid in claim.citation_ids}
+        layer4, missing_items, l4_hard_insufficient, l4_partial, task_checks = (
+            _check_layer4_sufficiency(
+                gt, {cid for claim in verified_claims for cid in claim.citation_ids}
+            )
         )
 
         can_render_claims = (
@@ -1901,27 +2220,17 @@ def verify_clinical_draft(
 
         layers = [layer1, layer2, layer3, layer4, layer5]
         all_corrections = [*layer1.corrections, *layer2.corrections]
+        fatal_non_l4 = l1_fatal or l2_fatal or l3_fatal or l5_fatal
 
-        # Priority 1: Layer 4 hard data insufficiency -> INSUFFICIENT_EVIDENCE
-        if l4_hard_insufficient:
-            restricted_md = build_restricted_factual_summary(
-                gt,
-                reason="第 4 层数据充分性门禁拦截：缺少支撑趋势或个体愈合预测的足够实测/测量数据。",
-                missing_data=missing_items,
-            )
-            return VerificationResult(
-                status=VerificationStatus.INSUFFICIENT_EVIDENCE,
-                label=STATUS_LABELS[VerificationStatus.INSUFFICIENT_EVIDENCE],
-                layers=layers,
-                missing_data=missing_items,
-                verified_markdown=restricted_md,
-            )
-
-        # Priority 2: Hard failure on L1 (numeric/binding), L2 (unbound citations), L3, or L5
-        if l1_fatal or l2_fatal or l3_fatal or l5_fatal:
+        # A clinical red-line or factual binding failure can never be cleared by a
+        # data-sufficiency fallback; surface FAILED with every failed layer reason.
+        if fatal_non_l4:
             failed_reasons = [
-                layer.message for layer in (layer1, layer2, layer3, layer5) if not layer.passed
+                layer.message
+                for layer in (layer1, layer2, layer3, layer4, layer5)
+                if not layer.passed
             ]
+            category = _failure_category_for_layers(layer1, l2_fatal, l3_fatal, l5_fatal)
             restricted_md = build_restricted_factual_summary(
                 gt,
                 reason="模型草稿未通过五层一致性门禁（"
@@ -1932,8 +2241,29 @@ def verify_clinical_draft(
                 status=VerificationStatus.FAILED,
                 label=STATUS_LABELS[VerificationStatus.FAILED],
                 layers=layers,
-                missing_data=[],
+                missing_data=missing_items if (l4_hard_insufficient or l4_partial) else [],
                 verified_markdown=restricted_md,
+                failure_category=category,
+                summary_reason="；".join(failed_reasons),
+                task_checks=task_checks,
+            )
+
+        # Layer 4 hard data insufficiency -> INSUFFICIENT_EVIDENCE.
+        if l4_hard_insufficient:
+            restricted_md = build_restricted_factual_summary(
+                gt,
+                reason="第 4 层数据充分性门禁拦截：请求任务缺少足够实测/测量数据支撑。",
+                missing_data=missing_items,
+            )
+            return VerificationResult(
+                status=VerificationStatus.INSUFFICIENT_EVIDENCE,
+                label=STATUS_LABELS[VerificationStatus.INSUFFICIENT_EVIDENCE],
+                layers=layers,
+                missing_data=missing_items,
+                verified_markdown=restricted_md,
+                failure_category="INSUFFICIENT_DATA",
+                summary_reason="数据不足：" + "；".join(missing_items),
+                task_checks=task_checks,
             )
 
         if all_corrections:
@@ -1949,12 +2279,20 @@ def verify_clinical_draft(
         if l4_partial:
             notes.append(f"> **数据局限提示**：{layer4.message}。")
         final_md = rendered_markdown + ("\n\n" + "\n\n".join(notes) if notes else "")
+        if status == VerificationStatus.PARTIAL:
+            summary_reason = "部分请求任务数据不足：" + "；".join(missing_items)
+        elif status == VerificationStatus.CORRECTED:
+            summary_reason = "已安全修正轻微偏差并通过二次核验：" + "；".join(all_corrections)
+        else:
+            summary_reason = "全部请求任务数据充分并通过五层校验"
         return VerificationResult(
             status=status,
             label=STATUS_LABELS[status],
             layers=layers,
-            missing_data=[],
+            missing_data=missing_items if l4_partial else [],
             verified_markdown=final_md,
+            summary_reason=summary_reason,
+            task_checks=task_checks,
         )
     except Exception as exc:
         logger.error("ai_verifier_internal_error", error=str(exc))
@@ -1974,6 +2312,9 @@ def verify_clinical_draft(
             ],
             missing_data=[],
             verified_markdown=safe_md,
+            failure_category="VERIFIER_ERROR",
+            summary_reason="校验器内部异常，无法完成五层核验，未将内容标记为通过",
+            task_checks=[],
         )
 
 

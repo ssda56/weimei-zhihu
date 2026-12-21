@@ -27,6 +27,56 @@ class IntentPlan(BaseModel):
         "general"
     )
     requires_forecast: bool = False
+    requested_tasks: list[str] = Field(default_factory=list)
+
+
+_ALL_TASKS = [
+    "microenv_interpretation",
+    "infection_trend",
+    "area_change",
+    "healing_forecast",
+    "lacs_release",
+    "zfms_activity",
+    "intervention_association",
+    "literature_assist",
+]
+
+
+def _detect_requested_tasks(question: str, requires_forecast: bool) -> list[str]:
+    """Deterministically identify one or more requested clinical analysis tasks."""
+    q = question.lower()
+    tasks: list[str] = []
+
+    def add(*keys: str) -> None:
+        for key in keys:
+            if key not in tasks:
+                tasks.append(key)
+
+    if ("完整" in q or "全面" in q) and any(k in q for k in ("报告", "评估", "诊断")):
+        add(*_ALL_TASKS)
+    if any(k in q for k in ("微环境", "microenvironment", "拐点", "ph", "ph值")):
+        add("microenv_interpretation")
+    if any(k in q for k in ("感染", "infection", "mrsa", "耐药", "炎症", "红肿")):
+        add("infection_trend", "microenv_interpretation")
+    if any(k in q for k in ("面积", "area", "随访", "缩小", "愈合进展")):
+        add("area_change")
+    if requires_forecast or any(k in q for k in ("愈合周期", "愈合预测", "多久愈合", "几天能好")):
+        add("healing_forecast")
+    if any(k in q for k in ("lacs", "释药", "药物释放")):
+        add("lacs_release", "zfms_activity")
+    if any(k in q for k in ("zfms", "pod", "sod", "纳米酶", "双酶")):
+        add("zfms_activity", "lacs_release")
+    if any(k in q for k in ("干预", "换贴片", "换药", "护理事件", "时间关联", "事件关联")):
+        add("intervention_association")
+    if any(k in q for k in ("文献", "循证", "指南", "证据", "研究")):
+        add("literature_assist")
+    if "ros" in q or "活性氧" in q:
+        add("microenv_interpretation")
+    if not tasks:
+        add("healing_forecast") if requires_forecast else add(
+            "microenv_interpretation", "infection_trend"
+        )
+    return tasks
 
 
 _HOURS_RE = re.compile(r"(\d{1,3})\s*(?:小时|h|hr|hours)", re.IGNORECASE)
@@ -115,6 +165,7 @@ def _rule_based_intent(
         recommended_charts=charts,
         question_focus=focus,
         requires_forecast=requires_forecast,
+        requested_tasks=_detect_requested_tasks(q, requires_forecast),
     )
 
 
@@ -138,7 +189,10 @@ async def route_intent(
         "run_trend (bool), run_healing (bool), run_rag (bool), rag_keywords (list[str]), "
         "recommended_charts (list[str] from ['microenv_trend','lacs_kinetics','area_healing']), "
         "question_focus ('general'|'infection'|'healing'|'patch_kinetics'|'home_care'), "
-        "requires_forecast (bool)."
+        "requires_forecast (bool), requested_tasks (list[str] from ["
+        "'microenv_interpretation','infection_trend','area_change','healing_forecast',"
+        "'lacs_release','zfms_activity','intervention_association','literature_assist']). "
+        "A compound question may request multiple tasks."
     )
     payload = {
         "model": settings.ai_model,
@@ -172,6 +226,8 @@ async def route_intent(
             parsed = IntentPlan.model_validate(json.loads(cleaned))
             if explicit_hours is not None:
                 parsed.time_window_hours = explicit_hours
+            if not parsed.requested_tasks:
+                parsed.requested_tasks = fallback.requested_tasks
             return parsed
     except Exception as exc:
         logger.warning("intent_router_fallback_to_rules", error=str(exc))
