@@ -367,7 +367,7 @@ function Preview({
     <>
       <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
         {Object.entries({
-          文献总数: s.total,
+          文献总数: data.totalItems ?? "—",
           已匹配有效全文: s.readyFulltext,
           缺失附件: s.missingAttachment,
           知识库已存在: s.duplicateInLibrary,
@@ -530,6 +530,38 @@ function uploadPercent(s: Summary) {
 function stage(s: Summary) {
   return BATCH_STAGE_LABELS[s.status] ?? "处理中";
 }
+/** True while the backend reports a submitted selection being imported. */
+function importing(s: Summary) {
+  const active = s.status === "QUEUED" || s.status === "RUNNING" || s.status === "COMPLETED";
+  const ended = s.status === "FAILED" || s.status === "CANCELLED";
+  return (
+    active ||
+    (ended && s.retryTarget !== "PARSING" && s.selectedItems !== null && s.selectedItems > 0)
+  );
+}
+/** Real counts of the current parse stage, or null while the server reports no countable total. */
+function parseCounts(s: Summary) {
+  const p = s.parseProgress;
+  return p && p.completed !== null && p.total !== null && p.total > 0
+    ? { completed: Math.min(p.completed, p.total), total: p.total }
+    : null;
+}
+function parseText(s: Summary) {
+  const p = s.parseProgress;
+  if (!p?.label) return "正在解析…";
+  const c = parseCounts(s);
+  return c ? `${p.label} · ${c.completed} / ${c.total}` : p.label;
+}
+/** One wording for the recovery bar, the task list and the detail window. */
+function progressText(s: Summary) {
+  if (s.status === "UPLOADING") return `${stage(s)} · ${uploadPercent(s)}%`;
+  if (s.status === "PARSING") return `${stage(s)} · ${parseText(s)}`;
+  if (s.status === "PREVIEW")
+    return s.totalItems === null ? stage(s) : `${stage(s)} · ${s.totalItems} 篇`;
+  if (importing(s) && s.completed !== null && s.total !== null)
+    return `${stage(s)} · ${s.completed} / ${s.total} 篇`;
+  return stage(s);
+}
 
 export function BatchTasks({
   request,
@@ -565,17 +597,7 @@ export function BatchTasks({
       try {
         const rows = await listBatchSessionsApi();
         if (!live) return;
-        rows.forEach((s) => {
-          const previous = known.current.get(s.sessionUid);
-          if (
-            previous &&
-            previous.status !== "PREVIEW" &&
-            previous.total > 0 &&
-            previous.total < s.total
-          )
-            s.total = previous.total;
-          observe(s);
-        });
+        rows.forEach(observe);
         setOffline(false);
         setSessions(rows);
         if (rows.some((s) => !finished(s) && s.status !== "PREVIEW" && s.status !== "UPLOADING"))
@@ -614,16 +636,7 @@ export function BatchTasks({
                 onClick={() => open({ uid: s.sessionUid })}
               >
                 <strong>{s.files[0]?.filename || "文献任务 " + s.sessionUid.slice(-6)}</strong>
-                <span>
-                  {stage(s)} ·{" "}
-                  {s.status === "UPLOADING"
-                    ? uploadPercent(s) + "%"
-                    : s.status === "PREVIEW"
-                      ? s.total + " 篇"
-                      : finished(s)
-                        ? "已处理 " + s.completed + " 篇"
-                        : s.completed + " / " + s.total}
-                </span>
+                <span>{progressText(s)}</span>
                 <span className="ml-auto underline">查看详情</span>
               </button>
               {finished(s) && (
@@ -642,14 +655,45 @@ export function BatchTasks({
   );
 }
 
+/** Real server-side parse progress; never a made-up percentage. */
+function Parsing({ data: d }: { data: Detail }) {
+  const p = d.parseProgress;
+  const c = parseCounts(d);
+  return (
+    <>
+      <p role="status">{p?.label || "正在解析文件…"}</p>
+      {c ? (
+        <>
+          <progress className="w-full accent-brand" value={c.completed} max={c.total} />
+          <p className="text-ink-secondary">
+            {c.completed} / {c.total}
+          </p>
+        </>
+      ) : (
+        // No server total for this stage: an indeterminate bar instead of a guessed percentage.
+        <progress className="w-full accent-brand" aria-label="解析进行中" />
+      )}
+      <p className="text-ink-secondary">
+        解析在后台继续，可关闭此窗口，稍后在任务条查看。
+      </p>
+    </>
+  );
+}
+
 function Progress({ data: d }: { data: Detail }) {
+  const counted = importing(d) && d.completed !== null && d.total !== null;
+  const completed = d.completed ?? 0;
+  const total = d.total ?? 0;
   return (
     <>
       <p role="status">
-        已完成 {d.completed} / {d.total} · 成功 {d.success} · 升级 {d.upgraded} · 跳过 {d.skipped} ·
-        失败 {d.failed}
+        {counted
+          ? `已完成 ${completed} / ${total} · 成功 ${d.success} · 升级 ${d.upgraded} · 跳过 ${d.skipped} · 失败 ${d.failed}`
+          : stage(d)}
       </p>
-      <progress className="w-full accent-brand" value={d.completed} max={d.total || 1} />
+      {counted && (
+        <progress className="w-full accent-brand" value={completed} max={total || 1} />
+      )}
       <ul className="max-h-[48vh] overflow-y-auto divide-y divide-hairline">
         {d.items.map((i) => (
           <li key={i.itemId} className="py-2 space-y-1">
@@ -765,6 +809,8 @@ export function BatchImportModal({
   }, []);
   const uploading = !data || data.status === "UPLOADING";
   const preview = data?.status === "PREVIEW";
+  const parsing = data?.status === "PARSING";
+  const parseFailed = data?.status === "FAILED" && data.retryTarget === "PARSING";
   useEffect(() => {
     if (!data || finished(data) || preview || uploading || busy) return;
     const operation = controller.current;
@@ -798,7 +844,7 @@ export function BatchImportModal({
       close();
       return;
     }
-    void run("正在取消", () => cancelBatchSessionApi(uid.current!));
+    void run("正在取消", (signal) => cancelBatchSessionApi(uid.current!, signal));
   }
   return (
     <Dialog
@@ -814,7 +860,20 @@ export function BatchImportModal({
             {error}
           </p>
         )}
-        {data?.error && <p role="status">{data.error}</p>}
+        {data?.error && (
+          <p
+            role={parseFailed ? "alert" : "status"}
+            className={parseFailed ? "bg-subtle p-2 rounded-lg" : undefined}
+          >
+            {parseFailed ? "解析失败：" : ""}
+            {data.error}
+          </p>
+        )}
+        {parseFailed && !data?.error && (
+          <p role="alert" className="bg-subtle p-2 rounded-lg">
+            解析失败：未能完成解析，请重试。
+          </p>
+        )}
         {!preview && (
           <strong role="status">
             {busy === "正在上传" && progress.percent === 100
@@ -872,19 +931,39 @@ export function BatchImportModal({
               }
             />
           )}
-          {data && !preview && !uploading && <Progress data={data} />}
+          {parsing && data && <Parsing data={data} />}
+          {data && !preview && !uploading && !parsing && !parseFailed && <Progress data={data} />}
         </fieldset>
         <div className="flex flex-wrap items-center justify-end gap-2">
           {busy && preview && <span role="status">{busy}</span>}
+          {parseFailed && data && (
+            <Button
+              size="sm"
+              disabled={!!busy}
+              onClick={() =>
+                void run("正在重新解析", (signal) =>
+                  retryBatchSessionApi(data.sessionUid, signal),
+                )
+              }
+            >
+              重试解析
+            </Button>
+          )}
           {data &&
-            ["COMPLETED", "FAILED"].includes(data.status) &&
-            data.items.some(
-              (i) => i.status === "FAILED" || (i.status === "SKIPPED" && i.retryable),
-            ) && (
+            (data.retryTarget === "IMPORT" ||
+              (data.retryTarget === undefined &&
+                ["COMPLETED", "FAILED"].includes(data.status) &&
+                data.items.some(
+                  (i) => i.status === "FAILED" || (i.status === "SKIPPED" && i.retryable),
+                ))) && (
               <Button
                 size="sm"
                 disabled={!!busy}
-                onClick={() => void run("正在重试", () => retryBatchSessionApi(data.sessionUid))}
+                onClick={() =>
+                  void run("正在重试", (signal) =>
+                    retryBatchSessionApi(data.sessionUid, signal),
+                  )
+                }
               >
                 重试可重试篇目
               </Button>

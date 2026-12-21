@@ -26,6 +26,7 @@ import type {
   BatchImportItem,
   BatchConflictKind,
   BatchImportSessionDetail,
+  BatchParseProgress,
   LiteratureCitation,
   MetricQualityMap,
   MonitoringSession,
@@ -810,6 +811,24 @@ export function mapPatientsPayload(rawPatients: RawObj[]): {
   return { patients, wounds, sessions };
 }
 
+const BATCH_IMPORT_ACTIVE = new Set(["QUEUED", "RUNNING", "COMPLETED"]);
+const BATCH_ENDED = new Set(["FAILED", "CANCELLED"]);
+
+function batchParseProgress(raw: unknown): BatchParseProgress | null {
+  if (!raw || typeof raw !== "object") return null;
+  const p = raw as RawObj;
+  // A missing or malformed count stays unknown; it is never shown as a real zero.
+  const count = (v: unknown) =>
+    typeof v === "number" && Number.isFinite(v) && v >= 0 ? v : null;
+  return {
+    // The label is what the UI shows; the stage is kept as reported.
+    stage: asStr(p.stage) as BatchParseProgress["stage"],
+    label: asStr(p.label),
+    completed: count(p.completed),
+    total: count(p.total),
+  };
+}
+
 function batchItem(r: RawObj): BatchImportItem {
   const attachment = [r.attachment_title, r.attachment_doi].filter(Boolean).join(" · ");
   const conflictKind = asStr(r.conflict_kind);
@@ -883,9 +902,26 @@ export function mapBatchSession(r: RawObj): BatchImportSessionDetail {
       }))
     : [];
   if (!r.session_uid || !r.status) throw new Error("无法确认导入会话。");
+  const status = r.status as BatchImportSessionDetail["status"];
+  const totalItems = asOptNum(r.total_items);
+  const selectedItems = asOptNum(r.selected_items);
+  const retryTarget =
+    r.retry_target === undefined
+      ? undefined
+      : r.retry_target === "PARSING" || r.retry_target === "IMPORT"
+        ? r.retry_target
+        : null;
+  // The submitted selection is the only authoritative total while importing; a parse failure or
+  // a cancel before submission never reports import counts.
+  const importing =
+    BATCH_IMPORT_ACTIVE.has(status) ||
+    (BATCH_ENDED.has(status) &&
+      retryTarget !== "PARSING" &&
+      selectedItems !== null &&
+      selectedItems > 0);
   return {
     sessionUid: asStr(r.session_uid),
-    status: r.status as BatchImportSessionDetail["status"],
+    status,
     sourceKind: r.source_kind as BatchImportSessionDetail["sourceKind"],
     expiresAt: asStr(r.expires_at),
     chunkSize: asNum(r.chunk_size),
@@ -901,16 +937,18 @@ export function mapBatchSession(r: RawObj): BatchImportSessionDetail {
         }))
       : [],
     error: asStr(r.error),
-    total:
-      asNum(r.total_items ?? r.total ?? s.total, items.length) -
-      items.filter((i) => i.status === "UNSELECTED").length,
-    completed: asNum(r.completed_items ?? r.completed),
-    success: asNum(r.imported_count ?? r.success),
-    failed: asNum(r.failed_count ?? r.failed),
-    skipped: asNum(r.skipped_count ?? r.skipped),
-    upgraded: asNum(r.upgraded_count ?? r.upgraded),
+    total: importing ? selectedItems : totalItems,
+    completed: asOptNum(r.completed_items),
+    totalItems,
+    selectedItems,
+    parseProgress: batchParseProgress(r.parse_progress),
+    retryTarget,
+    success: asNum(r.imported_count),
+    failed: asNum(r.failed_count),
+    skipped: asNum(r.skipped_count),
+    upgraded: asNum(r.upgraded_count),
     summary: {
-      total: asNum(s.total, items.length),
+      total: asNum(s.total),
       readyFulltext: asNum(s.ready_fulltext),
       missingAttachment: asNum(s.missing_attachment),
       duplicateInLibrary: asNum(s.duplicate_in_library),

@@ -888,6 +888,23 @@ export interface BatchSubmission {
 }
 
 export type BatchImportSourceKind = "MULTI_PDF" | "MEDCITE_ZIP" | "ZIP_PDF" | "EXCEL_LIST";
+/** Server-side stages of the background parse, in pipeline order. */
+export type BatchParseStage =
+  | "ASSEMBLING"
+  | "EXTRACTING"
+  | "PARSING_EXCEL"
+  | "PROBING_PDF"
+  | "MATCHING"
+  | "DEDUPLICATING"
+  | "AWAITING_CONFIRM";
+/** Real parse progress; counts are shown only when both are present and `total > 0`. */
+export interface BatchParseProgress {
+  stage: BatchParseStage;
+  label: string;
+  completed: number | null;
+  total: number | null;
+}
+export type BatchRetryTarget = "PARSING" | "IMPORT";
 export const BATCH_STAGE_LABELS = {
   UPLOADING: "上传中",
   PARSING: "解析中",
@@ -915,8 +932,16 @@ export interface BatchImportSessionSummary {
   sessionUid: string;
   sourceKind: BatchImportSourceKind;
   status: keyof typeof BATCH_STAGE_LABELS;
-  total: number;
-  completed: number;
+  /** Phase-authoritative count: submitted selection while importing, parsed items otherwise. */
+  total: number | null;
+  completed: number | null;
+  /** Parsed items (`total_items`); null when the server does not report it. */
+  totalItems: number | null;
+  /** Items actually submitted for import (`selected_items`); 0 before submission. */
+  selectedItems: number | null;
+  parseProgress: BatchParseProgress | null;
+  /** Omitted by a server that does not report it; null means nothing can be retried. */
+  retryTarget?: BatchRetryTarget | null;
   success: number;
   upgraded: number;
   skipped: number;
