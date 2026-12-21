@@ -13,8 +13,10 @@ import {
   FileCheck2,
   Send,
   Sparkles,
+  Trash2,
 } from "lucide-react";
 import {
+  deleteAiSessionApi,
   fetchAiSessionsApi,
   generateAiReportApi,
   isAiSessionMismatch,
@@ -32,7 +34,7 @@ import {
 } from "@/api/types";
 import { DataProvenanceBadge } from "@/components/shared/DataProvenanceBadge";
 import { SafeMarkdown } from "@/components/shared/SafeMarkdown";
-import { Button, SegmentedTabs } from "@/components/ui/Primitives";
+import { Button, Dialog, SegmentedTabs } from "@/components/ui/Primitives";
 import { formatMetricValue, METRIC_REGISTRY } from "@/config/metrics";
 import { AiEmbeddedChart } from "@/features/ai/AiEmbeddedChart";
 import { AiPipelineTracker } from "@/features/ai/AiPipelineTracker";
@@ -129,6 +131,11 @@ function WoundAiWorkspace({ wound, patientName }: { wound: WoundRecord; patientN
   );
   const [switchingSession, setSwitchingSession] = useState(false);
   const [sessionNotice, setSessionNotice] = useState<string | null>(null);
+  const [sessionStatus, setSessionStatus] = useState<string | null>(null);
+  const [pendingDelete, setPendingDelete] = useState<{ id: number; title: string } | null>(null);
+  const [deletingSession, setDeletingSession] = useState(false);
+  const [deleteError, setDeleteError] = useState<string | null>(null);
+  const deleteLock = useRef(false);
   const mountedRef = useRef(true);
   const currentWoundIdRef = useRef(wound.id);
   // Bumped by every conversation action; a stale history response can never land.
@@ -209,6 +216,7 @@ function WoundAiWorkspace({ wound, patientName }: { wound: WoundRecord; patientN
             setMessages(target.messages);
             setActiveAiSessionId(target.id);
             setSessionNotice(null);
+            setSessionStatus(null);
           } else {
             setSessionNotice("该会话已不存在或不属于当前创面。");
           }
@@ -248,7 +256,7 @@ function WoundAiWorkspace({ wound, patientName }: { wound: WoundRecord; patientN
   const runAnalysis = (promptText: string) => {
     const cleanPrompt = promptText.trim();
     // A pending session switch must never be bypassed by a question bound to the old session.
-    if (!cleanPrompt || isStreaming || switchingSession) return;
+    if (!cleanPrompt || isStreaming || switchingSession || deletingSession) return;
 
     const { id: requestWoundId, woundCode: requestWoundCode } = wound;
     const requestPatientName = patientName;
@@ -298,6 +306,7 @@ function WoundAiWorkspace({ wound, patientName }: { wound: WoundRecord; patientN
           setQuestion("");
           setSavedNotice(null);
           setSessionNotice(null);
+          setSessionStatus(null);
         },
         onStage: (pipelineSteps) => updateAnswer({ pipelineSteps }),
         onVerification: (verification) => updateAnswer({ verification }),
@@ -333,6 +342,7 @@ function WoundAiWorkspace({ wound, patientName }: { wound: WoundRecord; patientN
   };
 
   const handleNewConversation = () => {
+    if (deletingSession) return;
     cancelStream();
     historyAbortRef.current?.abort();
     historyAbortRef.current = null;
@@ -343,11 +353,80 @@ function WoundAiWorkspace({ wound, patientName }: { wound: WoundRecord; patientN
     setQuestion("");
     setSavedNotice(null);
     setSessionNotice(null);
+    setSessionStatus(null);
   };
 
   const handleSelectSession = (sessionId: number) => {
-    if (sessionId === activeAiSessionId) return;
+    if (deletingSession || sessionId === activeAiSessionId) return;
     void requestHistory("switch", sessionId);
+  };
+
+  const handleOpenDelete = () => {
+    if (activeAiSessionId === null || isStreaming || switchingSession || deletingSession) return;
+    const target = historySessions.find((s) => s.id === activeAiSessionId);
+    setDeleteError(null);
+    setSessionStatus(null);
+    setPendingDelete({
+      id: activeAiSessionId,
+      title: target?.title || `会话 #${activeAiSessionId}`,
+    });
+  };
+
+  const handleCancelDelete = () => {
+    if (deletingSession) return;
+    setPendingDelete(null);
+    setDeleteError(null);
+  };
+
+  const handleConfirmDelete = async () => {
+    const target = pendingDelete;
+    if (!target || deletingSession || deleteLock.current) return;
+    const requestWoundId = wound.id;
+    deleteLock.current = true;
+    setDeletingSession(true);
+    setDeleteError(null);
+    // Invalidate pending history responses so a stale list cannot restore the deleted row.
+    actionSeqRef.current += 1;
+    listSeqRef.current += 1;
+    historyAbortRef.current?.abort();
+    historyAbortRef.current = null;
+    try {
+      await deleteAiSessionApi(target.id);
+      if (!isStillCurrent(requestWoundId)) return;
+      setHistorySessions((prev) => prev.filter((s) => s.id !== target.id));
+      if (activeAiSessionId === target.id) {
+        setActiveAiSessionId(null);
+        setMessages([welcomeMessage()]);
+        setQuestion("");
+        setSavedNotice(null);
+        setActiveCitation(null);
+      }
+      setPendingDelete(null);
+      setSessionNotice(null);
+      setSessionStatus(`已删除会话「${target.title}」。`);
+    } catch (error) {
+      if (!isStillCurrent(requestWoundId)) return;
+      if (error instanceof Error && error.message.startsWith("API 404:")) {
+        // Already deleted elsewhere: reconcile the view instead of offering a futile retry.
+        setHistorySessions((prev) => prev.filter((s) => s.id !== target.id));
+        if (activeAiSessionId === target.id) {
+          setActiveAiSessionId(null);
+          setMessages([welcomeMessage()]);
+          setQuestion("");
+          setSavedNotice(null);
+          setActiveCitation(null);
+        }
+        setPendingDelete(null);
+        setSessionNotice("该会话已不存在，已从当前视图移除。");
+        setSessionStatus(null);
+        void requestHistory("list");
+      } else {
+        setDeleteError("删除失败，会话仍保留。请检查网络连接后重试。");
+      }
+    } finally {
+      deleteLock.current = false;
+      setDeletingSession(false);
+    }
   };
 
   const handleSubmit = (e: FormEvent) => {
@@ -497,7 +576,7 @@ function WoundAiWorkspace({ wound, patientName }: { wound: WoundRecord; patientN
                     <select
                       aria-label="当前创面的 AI 会话"
                       value={activeAiSessionId ?? ""}
-                      disabled={isStreaming || switchingSession}
+                      disabled={isStreaming || switchingSession || deletingSession}
                       onChange={(e) => {
                         const value = e.target.value;
                         if (value === "") handleNewConversation();
@@ -521,8 +600,26 @@ function WoundAiWorkspace({ wound, patientName }: { wound: WoundRecord; patientN
                       {activeAiSessionId === null ? "新对话" : `会话 #${activeAiSessionId}`}
                     </span>
                   )}
-                  <Button size="xs" variant="outline" onClick={handleNewConversation}>
+                  <Button
+                    size="xs"
+                    variant="outline"
+                    disabled={deletingSession}
+                    onClick={handleNewConversation}
+                  >
                     新建对话
+                  </Button>
+                  <Button
+                    size="xs"
+                    variant="outline"
+                    className="border-red-200 text-red-600 hover:bg-red-50"
+                    disabled={
+                      activeAiSessionId === null || isStreaming || switchingSession || deletingSession
+                    }
+                    onClick={handleOpenDelete}
+                    aria-label="删除当前 AI 会话"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                    删除会话
                   </Button>
                 </div>
                 {historyState === "loading" ? (
@@ -534,6 +631,9 @@ function WoundAiWorkspace({ wound, patientName }: { wound: WoundRecord; patientN
                 ) : null}
                 {sessionNotice ? (
                   <p role="alert" className="text-[11px] text-amber-800">{sessionNotice}</p>
+                ) : null}
+                {sessionStatus ? (
+                  <p role="status" className="text-[11px] text-emerald-700">{sessionStatus}</p>
                 ) : null}
               </div>
             </div>
@@ -690,7 +790,7 @@ function WoundAiWorkspace({ wound, patientName }: { wound: WoundRecord; patientN
                   <button
                     key={qp}
                     type="button"
-                    disabled={isStreaming || switchingSession}
+                    disabled={isStreaming || switchingSession || deletingSession}
                     onClick={() => void runAnalysis(qp)}
                     className="px-3 py-1 rounded-full bg-subtle hover:bg-brand-soft border border-hairline hover:border-brand/30 text-xs text-ink-primary transition-colors disabled:opacity-50"
                   >
@@ -703,13 +803,13 @@ function WoundAiWorkspace({ wound, patientName }: { wound: WoundRecord; patientN
                   type="text"
                   value={question}
                   onChange={(e) => setQuestion(e.target.value)}
-                  disabled={isStreaming || switchingSession}
+                  disabled={isStreaming || switchingSession || deletingSession}
                   placeholder={`向微酶智护 AI 提问关于 ${wound.woundCode} 的临床趋势、释药或愈合分析...`}
                   className="flex-1 px-3.5 py-2.5 rounded-xl bg-subtle/70 border border-hairline text-sm text-ink-primary focus:outline-none focus:border-brand"
                 />
                 <Button
                   type="submit"
-                  disabled={isStreaming || switchingSession || !question.trim()}
+                  disabled={isStreaming || switchingSession || deletingSession || !question.trim()}
                 >
                   <Send className="w-4 h-4" />
                   <span>分析</span>
@@ -725,6 +825,48 @@ function WoundAiWorkspace({ wound, patientName }: { wound: WoundRecord; patientN
         citation={activeCitation}
         onClose={() => setActiveCitation(null)}
       />
+
+      {pendingDelete ? (
+        <Dialog
+          open
+          closeDisabled={deletingSession}
+          onClose={handleCancelDelete}
+          title="删除 AI 会话？"
+          description={`会话 #${pendingDelete.id}`}
+        >
+          <div className="space-y-3 text-sm leading-relaxed">
+            <p>
+              即将永久删除会话「<strong className="break-words">{pendingDelete.title}</strong>」及其全部对话消息。
+            </p>
+            <p className="rounded-xl p-3 bg-red-50 text-red-800">
+              <strong>删除后无法恢复。</strong>其他 AI 会话及已归档的 AI 报告不受影响。
+            </p>
+            {deleteError ? (
+              <p role="alert" className="rounded-xl p-3 bg-red-50 text-red-800">
+                {deleteError}
+              </p>
+            ) : null}
+            <div className="flex justify-end gap-2">
+              <Button
+                variant="secondary"
+                disabled={deletingSession}
+                onClick={handleCancelDelete}
+              >
+                取消
+              </Button>
+              <Button
+                variant="outline"
+                className="border-red-200 text-red-600 hover:bg-red-50"
+                disabled={deletingSession}
+                onClick={() => void handleConfirmDelete()}
+              >
+                <Trash2 className="w-4 h-4" />
+                {deletingSession ? "正在删除…" : "确认删除会话"}
+              </Button>
+            </div>
+          </div>
+        </Dialog>
+      ) : null}
     </div>
   );
 }

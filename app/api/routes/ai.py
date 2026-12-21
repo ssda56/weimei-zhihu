@@ -2,7 +2,7 @@
 
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
+from fastapi import APIRouter, Depends, HTTPException, Path, Query, Request, status
 from fastapi.responses import StreamingResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -19,12 +19,14 @@ from app.core.security import TokenPayload
 from app.schemas.ai import (
     AiChatStreamRequest,
     AiReportResponse,
+    AiSessionDeleteResponse,
     AiSessionResponse,
     AiStatusResponse,
 )
 from app.services.ai.orchestrator import (
     AiSessionNotFoundError,
     AiSessionWoundMismatchError,
+    delete_user_ai_session,
     generate_and_persist_report,
     list_user_ai_sessions,
     list_wound_reports,
@@ -63,6 +65,27 @@ async def get_ai_sessions(
         wound = await authorize_wound_access(wound_id, current_user, session)
         return await list_user_ai_sessions(session, current_user.user_id, wound_id=wound.id)
     return await list_user_ai_sessions(session, current_user.user_id)
+
+
+@router.delete("/sessions/{ai_session_id}", response_model=AiSessionDeleteResponse)
+async def delete_ai_session(
+    ai_session_id: Annotated[int, Path(gt=0)],
+    current_user: Annotated[TokenPayload, Depends(get_current_user)],
+    session: Annotated[AsyncSession, Depends(get_db_session)],
+) -> AiSessionDeleteResponse:
+    """Permanently delete the current user's AI conversation and its messages."""
+    try:
+        await delete_user_ai_session(
+            session,
+            ai_session_id=ai_session_id,
+            user_id=current_user.user_id,
+        )
+    except AiSessionNotFoundError:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="AI conversation session not found",
+        ) from None
+    return AiSessionDeleteResponse(id=ai_session_id, deleted=True)
 
 
 @router.post("/chat/stream")

@@ -926,6 +926,21 @@ export async function fetchAiSessionsApi(
     .filter((session) => session.woundId === woundId);
 }
 
+/** Permanently delete one owned AI conversation; the server confirms this exact session id. */
+export async function deleteAiSessionApi(aiSessionId: number): Promise<void> {
+  if (!Number.isInteger(aiSessionId) || aiSessionId <= 0) {
+    throw new Error("无效的 AI 会话。");
+  }
+  if (USE_MOCK_DATA) return;
+  const raw = await apiFetch<Record<string, unknown>>(`/ai/sessions/${aiSessionId}`, {
+    token: currentToken(),
+    method: "DELETE",
+  });
+  if (positiveInt(raw?.id) !== aiSessionId || raw?.deleted !== true) {
+    throw new Error("无法确认会话删除结果，请刷新历史会话核对。");
+  }
+}
+
 export async function streamAiAnalysis(
   params: {
     question: string;
