@@ -86,34 +86,121 @@ _FORBIDDEN_PATIENT_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
 _CITATION_BRACKET_RE = re.compile(r"\[(\d+)\]")
 _WRONG_STABILITY_MULTIPLE_RE = re.compile(r"8640\s*倍")
 
-# Patterns excluded from clinical numeric extraction (material specs, windows, citations, IDs)
+# Patterns excluded from clinical numeric extraction (material specs, windows, citations, IDs).
+# ASCII-letter boundaries let English metric markers sit directly beside CJK text instead of
+# relying on Unicode `\b` (where CJK characters count as word characters).
 _NON_CLINICAL_MASK_PATTERNS: tuple[re.Pattern[str], ...] = (
-    re.compile(r"\b4(?:\.0)?\s*%\s*LACS\b", re.IGNORECASE),
+    re.compile(r"(?<![\d.])4(?:\.0)?\s*%\s*LACS(?![A-Za-z])", re.IGNORECASE),
     re.compile(r"\d+(?:\.\d+)?\s*倍"),
-    re.compile(r"\d+(?:\.\d+)?\s*(?:小时|分钟|秒|hrs?|mins?|ms|h|s)\b", re.IGNORECASE),
+    re.compile(r"(?<!\d)(?:19|20)\d{2}\s*年"),
+    re.compile(r"[（(]\s*(?:19|20)\d{2}\s*[）)]"),
+    re.compile(
+        r"\d+(?:\.\d+)?\s*(?:(?:小时|个小时|分钟|毫秒|秒钟|秒|hours?|hrs?|mins?|h|s)"
+        r"(?![A-Za-z])|ms(?![A-Za-z])(?!\s*/))",
+        re.IGNORECASE,
+    ),
     re.compile(r"\[\d+\]"),
-    re.compile(r"\b(?:WD|PAT|ESP32|PATCH|lacs-zfms)[A-Za-z0-9_.-]*\b", re.IGNORECASE),
-    re.compile(r"\bv\d+(?:\.\d+)+\b", re.IGNORECASE),
+    re.compile(
+        r"(?<![A-Za-z0-9])(?:WD|PAT|ESP32|PATCH|lacs-zfms)[A-Za-z0-9_.-]*",
+        re.IGNORECASE,
+    ),
+    re.compile(r"(?<![A-Za-z0-9])v\d+(?:\.\d+)+(?![A-Za-z0-9])", re.IGNORECASE),
+    re.compile(
+        r"(?<![A-Za-z])(?:doi|pmid|pmcid)\s*[:：]?\s*[A-Za-z0-9._/-]+",
+        re.IGNORECASE,
+    ),
+    re.compile(r"(?<![\d.])10\.\d{4,9}/[^\s，。；;]+"),
 )
 
-# Clinical numeric extraction patterns (ordered from most specific ranges to single tokens)
+# Clinical numeric unit aliases (Chinese, English abbreviations and Unicode micro signs).
+_UNIT_CANONICAL_MAP: dict[str, str] = {
+    "ph": "pH",
+    "μmol/l": "μmol/L",
+    "umol/l": "μmol/L",
+    "μm": "μmol/L",
+    "um": "μmol/L",
+    "微摩尔/升": "μmol/L",
+    "微摩尔每升": "μmol/L",
+    "mmol/l": "mmol/L",
+    "mm": "mmol/L",
+    "毫摩尔/升": "mmol/L",
+    "毫摩尔每升": "mmol/L",
+    "°c": "°C",
+    "℃": "°C",
+    "摄氏度": "°C",
+    "度": "°C",
+    "c": "°C",
+    "ms/cm": "mS/cm",
+    "毫西门子/厘米": "mS/cm",
+    "毫西/厘米": "mS/cm",
+    "cm²": "cm²",
+    "cm2": "cm²",
+    "cm^2": "cm²",
+    "平方厘米": "cm²",
+    "%": "%",
+    "％": "%",
+    "百分之": "%",
+    "天": "天",
+    "d": "天",
+    "day": "天",
+    "days": "天",
+    "次": "次",
+    "分": "分",
+}
+
+_UNIT_TOKEN_VARIANTS: tuple[str, ...] = (
+    "微摩尔/升",
+    "微摩尔每升",
+    "毫摩尔/升",
+    "毫摩尔每升",
+    "毫西门子/厘米",
+    "毫西/厘米",
+    "平方厘米",
+    "摄氏度",
+    "μmol/L",
+    "µmol/L",
+    "umol/L",
+    "μM",
+    "µM",
+    "uM",
+    "mmol/L",
+    "mM",
+    "mS/cm",
+    "cm²",
+    "cm2",
+    "cm^2",
+    "°C",
+    "℃",
+    "pH",
+    "%",
+    "％",
+    "度",
+)
+_UNIT_PATTERN = "|".join(
+    re.escape(variant) for variant in sorted(_UNIT_TOKEN_VARIANTS, key=len, reverse=True)
+)
+
+# Clinical numeric extraction patterns (ordered from most specific ranges to single tokens).
 _DAYS_RANGE_RE = re.compile(r"(\d+(?:\.\d+)?)\s*(?:[-–—~至到])\s*(\d+(?:\.\d+)?)\s*天")
 _UNIT_RANGE_RE = re.compile(
     r"([+-]?\d+(?:\.\d+)?)\s*(?:[-–—~至到])\s*([+-]?\d+(?:\.\d+)?)\s*"
-    r"(pH|μmol/L|µmol/L|umol/L|mmol/L|°C|℃|mS/cm|cm²|cm2|cm\^2|%)",
+    r"(" + _UNIT_PATTERN + r")(?![A-Za-z])",
     re.IGNORECASE,
 )
 _VALUE_UNIT_RE = re.compile(
-    r"([+-]?\d+(?:\.\d+)?)\s*(μmol/L|µmol/L|umol/L|mmol/L|mS/cm|°C|℃|cm²|cm2|cm\^2|pH)",
+    r"([+-]?\d+(?:\.\d+)?)\s*(" + _UNIT_PATTERN + r")(?![A-Za-z])",
     re.IGNORECASE,
 )
+_PERCENT_PREFIX_RE = re.compile(r"百分之\s*([+-]?\d+(?:\.\d+)?)")
 _PH_PREFIX_RE = re.compile(
-    r"\bpH\s*(?:值|为|约|达|达到|升至|降至|[:：=])?\s*([+-]?\d+(?:\.\d+)?)",
+    r"(?<![A-Za-z])pH(?![A-Za-z])\s*(?:值|为|约|达|达到|升至|降至|[:：=])?\s*"
+    r"([+-]?\d+(?:\.\d+)?)",
     re.IGNORECASE,
 )
 _PERCENT_RE = re.compile(r"([+-]?\d+(?:\.\d+)?)\s*%")
 _ENZYME_ACTIVITY_RE = re.compile(
-    r"\b(?:POD|SOD)\s*(?:活性|清除活性)?\s*(?:为|约|[:：=])?\s*(\d+(?:\.\d+)?)",
+    r"(?<![A-Za-z])(?:POD|SOD)(?![A-Za-z])\s*(?:活性|清除活性)?\s*(?:为|约|[:：=])?\s*"
+    r"(\d+(?:\.\d+)?)",
     re.IGNORECASE,
 )
 _RISK_SCORE_RE = re.compile(
@@ -123,27 +210,28 @@ _STANDALONE_SCORE_RE = re.compile(r"(\d+(?:\.\d+)?)\s*分(?!钟)")
 _DAYS_RE = re.compile(r"(\d+(?:\.\d+)?)\s*天")
 _MEASUREMENT_COUNT_RE = re.compile(r"(?:随访|测量)\s*(?:共|累计|达)?\s*(\d+)\s*次")
 
-_UNIT_CANONICAL_MAP: dict[str, str] = {
-    "ph": "pH",
-    "μmol/l": "μmol/L",
-    "µmol/l": "μmol/L",
-    "umol/l": "μmol/L",
-    "mmol/l": "mmol/L",
-    "°c": "°C",
-    "℃": "°C",
-    "c": "°C",
-    "ms/cm": "mS/cm",
-    "cm²": "cm²",
-    "cm2": "cm²",
-    "cm^2": "cm²",
-    "%": "%",
-    "天": "天",
-    "d": "天",
-    "day": "天",
-    "days": "天",
-    "次": "次",
-    "分": "分",
-}
+
+@dataclass(frozen=True, slots=True)
+class _ClinicalNumericToken:
+    """A clinical numeric token with optional metric ownership context."""
+
+    value: float
+    unit: str
+    snippet: str
+    metric_hint: str | None = None
+    raw_unit: str | None = None
+    start: int = 0
+    end: int = 0
+
+
+@dataclass(frozen=True, slots=True)
+class _CoveredValue:
+    """A covered GroundTruth value scoped to the metric key that justified it."""
+
+    value: float
+    unit: str
+    metric_key: str | None = None
+
 
 _KINETICS_METRIC_KEYS: frozenset[str] = frozenset(
     {
@@ -186,7 +274,7 @@ class ClinicalGroundTruth(BaseModel):
 
 
 def _canonicalize_unit(unit: str) -> str:
-    cleaned = unit.strip()
+    cleaned = unit.strip().replace("µ", "μ")
     return _UNIT_CANONICAL_MAP.get(cleaned.lower(), cleaned)
 
 
@@ -194,60 +282,167 @@ def _mask_span(text: str, start: int, end: int) -> str:
     return text[:start] + (" " * (end - start)) + text[end:]
 
 
-def _extract_clinical_numeric_tokens(text: str) -> list[tuple[float, str, str]]:
-    """Extract verifiable clinical `(value, canonical_unit, raw_snippet)` tuples from prose."""
-    if not text or not text.strip():
-        return []
+def _infer_metric_hint(text: str, start: int, end: int, canonical_unit: str) -> str | None:
+    """Infer a metric hint from nearby names, with unique-unit fallback."""
+    before = text[max(0, start - 36) : start]
+    before = re.split(r"[，,、；;。！？\n（）()]", before)[-1]
+    match_prefix = text[start:end]
+    first_digit = re.search(r"\d", match_prefix)
+    if first_digit is not None:
+        match_prefix = match_prefix[: first_digit.start()]
+    context = before + " " + match_prefix
+    names = list(_METRIC_HINT_RE.finditer(context))
+    if names:
+        return _METRIC_HINT_NAMES[names[-1].group(0).lower()]
+    return _UNIT_HINT_GROUPS.get(canonical_unit)
 
+
+def _hint_default_unit(hint: str | None) -> str | None:
+    if hint is None:
+        return None
+    if hint in _HINT_GROUP_DEFAULT_UNITS:
+        return _HINT_GROUP_DEFAULT_UNITS[hint]
+    return _HINT_DEFAULT_UNITS.get(hint)
+
+
+def _prepare_clinical_text(text: str) -> str:
     working = re.sub(r"[*_`]+", "", text)
     for mask_pat in _NON_CLINICAL_MASK_PATTERNS:
         working = mask_pat.sub(lambda m: " " * len(m.group(0)), working)
+    return working
 
-    tokens: list[tuple[float, str, str]] = []
+
+def _extract_clinical_numeric_tokens(text: str) -> list[_ClinicalNumericToken]:
+    """Extract clinical numeric tokens with canonical units and optional metric hints."""
+    if not text or not text.strip():
+        return []
+
+    working = _prepare_clinical_text(text)
+
+    tokens: list[_ClinicalNumericToken] = []
+
+    def _append_token(
+        value: float,
+        unit_raw: str,
+        start: int,
+        end: int,
+        snippet: str,
+        raw_unit: str | None,
+    ) -> None:
+        unit = _canonicalize_unit(unit_raw)
+        hint = _infer_metric_hint(working, start, end, unit)
+        tokens.append(_ClinicalNumericToken(value, unit, snippet, hint, raw_unit, start, end))
 
     def _consume_range(pat: re.Pattern[str], unit_fixed: str | None = None) -> None:
         nonlocal working
         for match in list(pat.finditer(working)):
-            v1 = float(match.group(1))
-            v2 = float(match.group(2))
-            unit_raw = unit_fixed if unit_fixed is not None else match.group(3)
-            unit = _canonicalize_unit(unit_raw)
             snippet = match.group(0).strip()
-            tokens.append((v1, unit, snippet))
-            tokens.append((v2, unit, snippet))
+            unit_raw = unit_fixed if unit_fixed is not None else match.group(3)
+            for group_index in (1, 2):
+                _append_token(
+                    float(match.group(group_index)),
+                    unit_raw,
+                    match.start(),
+                    match.end(),
+                    snippet,
+                    unit_raw,
+                )
             working = _mask_span(working, match.start(), match.end())
 
-    def _consume_single(pat: re.Pattern[str], unit_fixed: str | None = None) -> None:
+    def _consume_single(
+        pat: re.Pattern[str],
+        unit_fixed: str | None = None,
+        raw_unit_fixed: str | None = None,
+    ) -> None:
         nonlocal working
         for match in list(pat.finditer(working)):
-            val = float(match.group(1))
-            unit_raw = unit_fixed if unit_fixed is not None else match.group(2)
-            unit = _canonicalize_unit(unit_raw)
-            tokens.append((val, unit, match.group(0).strip()))
+            snippet = match.group(0).strip()
+            unit_raw: str
+            raw_unit: str | None
+            if unit_fixed is not None:
+                unit_raw = unit_fixed
+                raw_unit = raw_unit_fixed if raw_unit_fixed is not None else unit_fixed
+                if raw_unit_fixed is None and raw_unit not in snippet:
+                    raw_unit = None
+            else:
+                unit_raw = match.group(2)
+                raw_unit = unit_raw
+            _append_token(
+                float(match.group(1)),
+                unit_raw,
+                match.start(),
+                match.end(),
+                snippet,
+                raw_unit,
+            )
             working = _mask_span(working, match.start(), match.end())
 
     _consume_range(_DAYS_RANGE_RE, unit_fixed="天")
     _consume_range(_UNIT_RANGE_RE, unit_fixed=None)
     _consume_single(_VALUE_UNIT_RE, unit_fixed=None)
+    _consume_single(_PERCENT_PREFIX_RE, unit_fixed="%", raw_unit_fixed="百分之")
     _consume_single(_PH_PREFIX_RE, unit_fixed="pH")
     _consume_single(_PERCENT_RE, unit_fixed="%")
-    _consume_single(_ENZYME_ACTIVITY_RE, unit_fixed="%")
+    _consume_single(_ENZYME_ACTIVITY_RE, unit_fixed="%", raw_unit_fixed=None)
     _consume_single(_RISK_SCORE_RE, unit_fixed="分")
     _consume_single(_STANDALONE_SCORE_RE, unit_fixed="分")
     _consume_single(_DAYS_RE, unit_fixed="天")
     _consume_single(_MEASUREMENT_COUNT_RE, unit_fixed="次")
 
+    # Metric-name-guided bare numbers: omitting a unit must not bypass L1 verification.
+    bare_re = re.compile(
+        r"(?<![A-Za-z])(?P<name>" + _METRIC_HINT_ALT + r")(?![A-Za-z])"
+        r"\s*(?:的)?\s*(?:数值|水平|值|读数)?\s*"
+        r"(?:为|是|约|约为|达|达到|升至|降至|升高至|降低至|在|有|[:：=])?\s*"
+        r"(?P<value>[+-]?\d+(?:\.\d+)?)",
+        re.IGNORECASE,
+    )
+    while True:
+        match = bare_re.search(working)
+        if match is None:
+            break
+        hint = _METRIC_HINT_NAMES[match.group("name").lower()]
+        unit = _hint_default_unit(hint)
+        if unit is not None:
+            tokens.append(
+                _ClinicalNumericToken(
+                    float(match.group("value")),
+                    unit,
+                    match.group(0).strip(),
+                    hint,
+                    None,
+                    match.start(),
+                    match.end(),
+                )
+            )
+        working = _mask_span(working, match.start(), match.end())
+
     return tokens
+
+
+def _hint_allows_metric(hint: str, metric_key: str) -> bool:
+    members = _HINT_GROUP_MEMBERS.get(hint)
+    if members is not None:
+        return metric_key in members
+    return hint == metric_key
 
 
 def _token_covered(
     token_val: float,
     token_unit: str,
-    covered_refs: list[tuple[float, str]],
+    covered_refs: list[_CoveredValue],
+    metric_hint: str | None = None,
 ) -> bool:
-    for ref_val, ref_unit in covered_refs:
-        if ref_unit == token_unit and abs(token_val - ref_val) <= 1e-4:
-            return True
+    for covered in covered_refs:
+        if covered.unit != token_unit or abs(token_val - covered.value) > 1e-4:
+            continue
+        if (
+            metric_hint is not None
+            and covered.metric_key is not None
+            and not _hint_allows_metric(metric_hint, covered.metric_key)
+        ):
+            continue
+        return True
     return False
 
 
@@ -269,6 +464,74 @@ _METRIC_NAMES = {
 _METRIC_NAME_RE = re.compile(
     "|".join(map(re.escape, sorted(_METRIC_NAMES, key=len, reverse=True))), re.I
 )
+
+_METRIC_HINT_ALIASES: dict[str, tuple[str, ...]] = {
+    "latest_area_cm2": ("创面面积", "最新实测面积", "实测面积", "最新面积"),
+    "initial_area_cm2": ("基线面积", "初始面积"),
+    "area_change_pct": ("面积变化率", "面积变化", "较基线变化"),
+    "lacs_release_rate_pct": ("瞬时释药速率", "LACS 释药速率", "LACS释药速率", "释药速率"),
+    "cumulative_lacs_release_pct": ("累计释药率", "累计释药"),
+    "predicted_healing_days": (
+        "预计参考愈合周期",
+        "预测愈合周期",
+        "预计愈合周期",
+        "参考愈合周期",
+        "愈合周期",
+    ),
+    "predicted_healing_low_days": ("愈合周期下限", "预测下限"),
+    "predicted_healing_high_days": ("愈合周期上限", "预测上限"),
+}
+_METRIC_HINT_NAMES: dict[str, str] = dict(_METRIC_NAMES)
+for _hint_key, _hint_aliases in _METRIC_HINT_ALIASES.items():
+    _METRIC_HINT_NAMES[_hint_key.lower()] = _hint_key
+    for _hint_alias in _hint_aliases:
+        _METRIC_HINT_NAMES[_hint_alias.lower()] = _hint_key
+_METRIC_HINT_ALT = "|".join(map(re.escape, sorted(_METRIC_HINT_NAMES, key=len, reverse=True)))
+_METRIC_HINT_RE = re.compile(r"(?<![A-Za-z])(?:" + _METRIC_HINT_ALT + r")(?![A-Za-z])", re.I)
+
+_HINT_GROUP_MEMBERS: dict[str, frozenset[str]] = {
+    "area": frozenset({"latest_area_cm2", "initial_area_cm2"}),
+    "healing_days": frozenset(
+        {
+            "predicted_healing_days",
+            "predicted_healing_low_days",
+            "predicted_healing_high_days",
+        }
+    ),
+}
+_UNIT_HINT_GROUPS: dict[str, str] = {
+    "pH": "ph",
+    "μmol/L": "ros",
+    "mmol/L": "glucose",
+    "°C": "temp",
+    "mS/cm": "conductivity",
+    "cm²": "area",
+    "天": "healing_days",
+    "次": "measurement_count",
+    "分": "risk_score",
+}
+_HINT_GROUP_DEFAULT_UNITS: dict[str, str] = {"area": "cm²", "healing_days": "天"}
+_HINT_DEFAULT_UNITS: dict[str, str] = {
+    "ph": "pH",
+    "ros": "μmol/L",
+    "glucose": "mmol/L",
+    "temp": "°C",
+    "humidity": "%",
+    "conductivity": "mS/cm",
+    "zfms_pod_activity": "%",
+    "zfms_sod_activity": "%",
+    "risk_score": "分",
+    "lacs_release_rate_pct": "%",
+    "cumulative_lacs_release_pct": "%",
+    "latest_area_cm2": "cm²",
+    "initial_area_cm2": "cm²",
+    "area_change_pct": "%",
+    "measurement_count": "次",
+    "predicted_healing_days": "天",
+    "predicted_healing_low_days": "天",
+    "predicted_healing_high_days": "天",
+}
+
 _NUMBER_RE = re.compile(
     r"(?<![\d.\[+-])[+-]?\d+(?:\.\d+)?(?!\d|\.\d|\]|\s*(?:小时|hours?|hrs?|h|倍|分钟|秒))", re.I
 )
@@ -334,6 +597,188 @@ def _align_window(text: str, old: str, expected: str) -> str | None:
     if hours[1] != expected[:-1] and pattern.search(re.sub(r"[*_]+", "", updated)):
         return None
     return updated
+
+
+_NON_SUBSTANTIVE_RE = re.compile(r"[\s\W_]+", re.UNICODE)
+_WINDOW_NUMBER_UNIT_RE = re.compile(r"(?<![\d.])(\d+(?:\.\d+)?)\s*" + _HOURS, re.I)
+_WINDOW_CONTEXT_RE = re.compile(
+    r"监测|统计|趋势|均值|平均|波动|读数|数据|窗口|观测|观察|分析|样本|测量|快照|"
+    r"monitor|trend|mean|average|window|reading|data",
+    re.I,
+)
+_WINDOW_TEMPORAL_PREFIX_RE = re.compile(
+    r"(?:近|最近|过去|当前|本次|此次|近来|past|last|previous|recent|over)\s*$",
+    re.I,
+)
+_WINDOW_EXCLUDED_BEFORE_RE = re.compile(
+    r"(?:贴片|换药间隔|换药周期|换药时间|更换间隔|更换周期|使用上限|有效期|保质期|保存期|耗材|佩戴|间隔)"
+)
+_STAT_LABEL_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    (
+        "latest",
+        re.compile(
+            r"最新(?:值|测量值|读数|结果)?|当前(?:值|最新值)?|目前|(?<![A-Za-z])latest(?![A-Za-z])",
+            re.I,
+        ),
+    ),
+    ("mean", re.compile(r"平均值|均值|平均|(?<![A-Za-z])(?:mean|average)(?![A-Za-z])", re.I)),
+    ("min", re.compile(r"最低值?|最小值?|最小|(?<![A-Za-z])(?:min|minimum)(?![A-Za-z])", re.I)),
+    ("max", re.compile(r"最高值?|最大值?|最大|(?<![A-Za-z])(?:max|maximum)(?![A-Za-z])", re.I)),
+)
+
+
+def _has_substantive_text(text: str) -> bool:
+    """Reject blank / punctuation-only / markdown-decoration-only statements."""
+    return bool(_NON_SUBSTANTIVE_RE.sub("", text))
+
+
+def _monitoring_window_mentions(text: str) -> list[tuple[float, str]]:
+    """Find monitoring/statistical time-window mentions while excluding consumable durations."""
+    if not text:
+        return []
+    clean = re.sub(r"[*_`]+", "", text)
+    mentions: list[tuple[float, str]] = []
+    for match in _WINDOW_NUMBER_UNIT_RE.finditer(clean):
+        start, end = match.span()
+        before = clean[max(0, start - 18) : start]
+        before_clause = re.split(r"[。！？；;，,\n]", before)[-1]
+        after = clean[end : end + 24]
+        if _WINDOW_EXCLUDED_BEFORE_RE.search(before_clause):
+            continue
+        if re.match(r"\s*[/／]\s*\d", after):
+            continue
+        if re.match(r"\s*(?:后|之后)\s*(?:换药|更换|贴片|复查|复诊)", after):
+            continue
+        temporal = bool(_WINDOW_TEMPORAL_PREFIX_RE.search(before_clause))
+        context = bool(
+            _WINDOW_CONTEXT_RE.search(before_clause[-12:]) or _WINDOW_CONTEXT_RE.search(after)
+        )
+        within = after.lstrip().startswith("内")
+        if temporal or context or within:
+            mentions.append((float(match.group(1)), match.group(0).strip()))
+    return mentions
+
+
+def _find_conflicting_monitoring_windows(text: str, expected_hours: int) -> list[str]:
+    conflicts: list[str] = []
+    for hours, snippet in _monitoring_window_mentions(text):
+        if abs(hours - float(expected_hours)) > 1e-6:
+            conflicts.append(
+                "正文监测时间窗「" + snippet + f"」与期望窗口 {expected_hours}h 不一致"
+            )
+    return conflicts
+
+
+def _stat_label_conflict(text: str, fact: _ResolvedFact, declared_stat: str) -> str | None:
+    """Catch an explicit contradictory labelled stat word next to the numeric value."""
+    if declared_stat not in {"latest", "mean", "min", "max"}:
+        return None
+    tolerance = max(1e-4, 0.5 * (10 ** (-fact.precision)))
+    for number in re.finditer(r"[+-]?\d+(?:\.\d+)?", text):
+        value = float(number.group(0))
+        if abs(value - fact.expected_value) > tolerance:
+            continue
+        prefix = text[: number.start()]
+        prefix = re.split(r"[，,、；;。！？\n（）()]", prefix)[-1]
+        prefix = re.split(r"\d", prefix)[-1]
+        found: tuple[int, str] | None = None
+        for stat_name, pattern in _STAT_LABEL_PATTERNS:
+            for label in pattern.finditer(prefix):
+                if found is None or label.end() > found[0]:
+                    found = (label.end(), stat_name)
+        if found is None:
+            continue
+        label_stat = found[1]
+        if label_stat == declared_stat:
+            continue
+        other_value = fact.other_stats.get(label_stat)
+        if other_value is not None and abs(other_value - fact.expected_value) > 1e-6:
+            return (
+                f"{fact.label} 统计口径表述冲突：正文以「{label_stat}」标注数值 "
+                f"{value}，但 ref.stat_type={declared_stat}（{fact.expected_value}）；"
+                f"{label_stat}={other_value}"
+            )
+    return None
+
+
+def _written_unit_after_value(
+    text: str, ref: MetricReference, fact: _ResolvedFact
+) -> tuple[str, int, int] | None:
+    """Return the written unit adjacent to the bound numeric span, if any."""
+    span = _metric_span(text, ref, fact)
+    if span is None:
+        return None
+    suffix = text[span[1] :]
+    match = re.match(r"[\s*_`]*(" + _UNIT_PATTERN + r")(?![A-Za-z])", suffix, re.IGNORECASE)
+    if match is None:
+        return None
+    return match.group(1), span[1] + match.start(1), span[1] + match.end(1)
+
+
+def _second_pass_l1_issues(
+    verified_claims: list[DraftClaim],
+    rendered_markdown: str,
+    gt: ClinicalGroundTruth,
+) -> list[str]:
+    """Read-only L1 re-check of corrected claims and rendered claim bodies."""
+    issues: list[str] = []
+    expected_hours = gt.intent.time_window_hours
+    coverage: list[_CoveredValue] = []
+    for claim in verified_claims:
+        for ref in claim.metric_refs:
+            fact, error = _resolve_metric_fact(ref, gt)
+            if error is not None or fact is None:
+                issues.append(error or f"未知指标键 '{ref.metric_key}'")
+                continue
+            canonical = _canonicalize_unit(fact.expected_unit)
+            key = ref.metric_key.strip()
+            coverage.append(_CoveredValue(fact.expected_value, canonical, key))
+            coverage.append(
+                _CoveredValue(round(fact.expected_value, fact.precision), canonical, key)
+            )
+
+    def _check_body(body: str, source: str) -> None:
+        if not _has_substantive_text(body):
+            issues.append(f"{source} 存在空白声明")
+        if _WRONG_STABILITY_MULTIPLE_RE.search(body):
+            issues.append(f"{source} 残留稳定性倍数误算 8640 倍")
+        tokens = _extract_clinical_numeric_tokens(body)
+        for token in tokens:
+            if not _token_covered(token.value, token.unit, coverage, token.metric_hint):
+                issues.append(f"{source} 残留未覆盖临床数值：{token.snippet}")
+            if token.raw_unit is not None and token.raw_unit != token.unit:
+                issues.append(f"{source} 残留未规范化单位：{token.raw_unit} (应为 {token.unit})")
+        # A half-applied correction may leave an old decimal literal outside any token context.
+        residual = _prepare_clinical_text(body)
+        for token in tokens:
+            residual = _mask_span(residual, token.start, token.end)
+        for match in re.finditer(r"(?<![\d.])[+-]?\d+\.\d+(?![\d.])", residual):
+            leftover = float(match.group(0))
+            if any(abs(leftover - covered.value) <= 1e-4 for covered in coverage):
+                continue
+            after = residual[match.end() : match.end() + 6]
+            if re.match(r"\s*(?:条|例|名|岁|型|级|期|个|周|月|年|天|小时|分钟|秒|项|次)", after):
+                continue
+            issues.append(f"{source} 残留未覆盖临床数值：{match.group(0)}")
+        issues.extend(_find_conflicting_monitoring_windows(body, expected_hours))
+
+    for claim in verified_claims:
+        _check_body(claim.statement, "修正后 claims")
+
+    bullet_blocks = [
+        block.strip() for block in rendered_markdown.split("\n\n") if block.strip().startswith("- ")
+    ]
+    if len(bullet_blocks) != len(verified_claims):
+        issues.append("最终渲染正文的论断主体数量与已验证 claims 不一致")
+    for block in bullet_blocks:
+        _check_body(block[2:].strip(), "最终渲染正文")
+
+    return list(dict.fromkeys(issues))
+
+
+def _is_valid_window_format(value: str) -> bool:
+    """A metadata window must be a whole-hour token (e.g. 48h / 12 小时)."""
+    return re.fullmatch(r"\d+(?:\.\d+)?\s*" + _HOURS, value.strip(), re.I) is not None
 
 
 def _resolve_metric_fact(
@@ -828,18 +1273,26 @@ def _check_layer1_numeric(
     corrections: list[str] = []
     fatal_errors: list[str] = []
     verified_claims: list[DraftClaim] = [claim.model_copy(deep=True) for claim in draft.claims]
+    summary_text = draft.summary_md
 
     if not verified_claims:
         fatal_errors.append(
             "草稿缺少结构化 claims 声明（claims 为空），无法完成正文与 GroundTruth 事实绑定"
         )
 
-    expected_window = f"{gt.intent.time_window_hours}h"
-    all_covered_tokens: list[tuple[float, str]] = []
+    expected_hours = gt.intent.time_window_hours
+    expected_window = f"{expected_hours}h"
+    all_covered_tokens: list[_CoveredValue] = []
     math_multiple_fixed = False
 
     for claim in verified_claims:
-        claim_covered_tokens: list[tuple[float, str]] = []
+        claim_covered_tokens: list[_CoveredValue] = []
+
+        if not _has_substantive_text(claim.statement):
+            fatal_errors.append(
+                f"{claim.claim_type} 论断为空白声明（去除空白与装饰符后缺少实质文本）"
+            )
+            continue
 
         if _WRONG_STABILITY_MULTIPLE_RE.search(claim.statement):
             claim.statement = _WRONG_STABILITY_MULTIPLE_RE.sub("4320 倍", claim.statement)
@@ -904,85 +1357,130 @@ def _check_layer1_numeric(
                     )
                     ref_fatal = True
 
-            # Unit verification (auto-correctable minor deviation)
-            if not ref_fatal and orig_unit != fact.expected_unit:
-                updated, replaced = _replace_unit_in_text(claim.statement, ref, fact)
-                if not replaced or updated == claim.statement:
-                    fatal_errors.append(f"{fact.label} 单位未在正文中唯一定位，无法修正")
-                    continue
-                claim.statement = updated
-                corrections.append(
-                    f"指标 {fact.label} 单位由 '{ref.unit}' 修正为标准单位 '{fact.expected_unit}'"
-                )
-                ref.unit = fact.expected_unit
+            # Unit normalization: accept Chinese/English aliases and render canonical units.
+            if not ref_fatal:
+                expected_unit = fact.expected_unit
+                if expected_unit == "%":
+                    for percent_match in list(_PERCENT_PREFIX_RE.finditer(claim.statement)):
+                        if abs(float(percent_match.group(1)) - ref.value) <= 1e-4:
+                            claim.statement = (
+                                claim.statement[: percent_match.start()]
+                                + percent_match.group(1)
+                                + "%"
+                                + claim.statement[percent_match.end() :]
+                            )
+                            corrections.append(f"指标 {fact.label} 单位 '百分之' 规范化为 '%'")
+                            ref.unit = "%"
+                            orig_unit = "%"
+                            break
 
-            # Time window binding check for telemetry metrics
-            if (
-                not ref_fatal
-                and fact.check_time_window
-                and ref.time_window
-                and ref.time_window != expected_window
-            ):
-                old = ref.time_window.strip()
-                if not old:
-                    fatal_errors.append(f"{fact.label} 时间窗无效")
+                written = _written_unit_after_value(claim.statement, ref, fact)
+                written_is_alias = (
+                    written is not None
+                    and written[0] != expected_unit
+                    and _canonicalize_unit(written[0]) == expected_unit
+                )
+                if orig_unit != expected_unit or written_is_alias:
+                    if written is not None and (
+                        written[0] == orig_unit or _canonicalize_unit(written[0]) == expected_unit
+                    ):
+                        claim.statement = (
+                            claim.statement[: written[1]]
+                            + expected_unit
+                            + claim.statement[written[2] :]
+                        )
+                        corrections.append(
+                            f"指标 {fact.label} 单位由 '{orig_unit or written[0]}' "
+                            f"修正为标准单位 '{expected_unit}'"
+                        )
+                        ref.unit = expected_unit
+                    else:
+                        fatal_errors.append(f"{fact.label} 单位未在正文中唯一定位，无法修正")
+                        continue
+
+            # The numeric wording itself must not contradict the declared stat_type.
+            if not ref_fatal:
+                stat_conflict = _stat_label_conflict(claim.statement, fact, ref.stat_type)
+                if stat_conflict is not None:
+                    fatal_errors.append(stat_conflict)
                     continue
-                window_text = _align_window(claim.statement, old, expected_window)
-                if window_text is None:
-                    fatal_errors.append(f"{fact.label} 旧时间窗未完全修正")
+
+            # Time window metadata + body time-window consistency for telemetry metrics.
+            if not ref_fatal and fact.check_time_window:
+                old = (ref.time_window or "").strip()
+                if not _is_valid_window_format(old):
+                    fatal_errors.append(f"{fact.label} 时间窗无效：'{ref.time_window}'")
                     continue
-                changed = window_text != claim.statement
-                claim.statement = window_text
-                kind = "时间窗表述与元数据已" if changed else "结构化时间窗元数据"
-                corrections.append(f"{fact.label} {kind}由 '{old}' 对齐至 '{expected_window}'")
-                ref.time_window = expected_window
+                if old != expected_window:
+                    window_text = _align_window(claim.statement, old, expected_window)
+                    if window_text is None:
+                        fatal_errors.append(f"{fact.label} 旧时间窗未完全修正")
+                        continue
+                    changed = window_text != claim.statement
+                    claim.statement = window_text
+                    aligned_summary = _align_window(summary_text, old, expected_window)
+                    if aligned_summary is not None:
+                        summary_text = aligned_summary
+                    kind = "时间窗表述与元数据已" if changed else "结构化时间窗元数据"
+                    corrections.append(f"{fact.label} {kind}由 '{old}' 对齐至 '{expected_window}'")
+                    ref.time_window = expected_window
 
             if not ref_fatal:
                 canon_expected_unit = _canonicalize_unit(fact.expected_unit)
                 canon_orig_unit = _canonicalize_unit(orig_unit) if orig_unit else ""
+                metric_key = ref.metric_key.strip()
                 covered_entries = [
-                    (fact.expected_value, canon_expected_unit),
-                    (round(fact.expected_value, fact.precision), canon_expected_unit),
+                    _CoveredValue(fact.expected_value, canon_expected_unit, metric_key),
+                    _CoveredValue(
+                        round(fact.expected_value, fact.precision),
+                        canon_expected_unit,
+                        metric_key,
+                    ),
                 ]
                 claim_covered_tokens.extend(covered_entries)
                 # The draft summary still contains the original tokens.
-                covered_entries.append((orig_val, canon_expected_unit))
+                covered_entries.append(_CoveredValue(orig_val, canon_expected_unit, metric_key))
                 if canon_orig_unit:
-                    covered_entries.append((orig_val, canon_orig_unit))
-                    covered_entries.append((fact.expected_value, canon_orig_unit))
+                    covered_entries.append(_CoveredValue(orig_val, canon_orig_unit, metric_key))
+                    covered_entries.append(
+                        _CoveredValue(fact.expected_value, canon_orig_unit, metric_key)
+                    )
                 all_covered_tokens.extend(covered_entries)
 
-        # Claim-level numeric coverage gate (CARE_ADVICE without clinical figures allows [])
         stmt_tokens = _extract_clinical_numeric_tokens(claim.statement)
         if stmt_tokens and not claim.metric_refs:
-            samples = "、".join(s for _, _, s in stmt_tokens[:3])
+            samples = "、".join(token.snippet for token in stmt_tokens[:3])
             fatal_errors.append(
                 f"{claim.claim_type} 论断包含具体临床数值（{samples}），"
                 "但未在 metric_refs 中申报结构化绑定"
             )
         elif stmt_tokens:
             unmatched_stmt = [
-                snippet
-                for val, unit, snippet in stmt_tokens
-                if not _token_covered(val, unit, claim_covered_tokens)
+                token.snippet
+                for token in stmt_tokens
+                if not _token_covered(
+                    token.value, token.unit, claim_covered_tokens, token.metric_hint
+                )
             ]
             if unmatched_stmt:
                 fatal_errors.append(
                     f"{claim.claim_type} 论断存在未在 metric_refs 登记的临床数值："
                     + "、".join(unmatched_stmt[:3])
                 )
+        fatal_errors.extend(_find_conflicting_monitoring_windows(claim.statement, expected_hours))
 
     # Check known math-multiple error in summary_md even if absent in claims
-    if not math_multiple_fixed and _WRONG_STABILITY_MULTIPLE_RE.search(draft.summary_md):
+    if not math_multiple_fixed and _WRONG_STABILITY_MULTIPLE_RE.search(summary_text):
         fatal_errors.append("稳定性倍数误算未在结构化论断中定位，无法核实正文修正")
+    fatal_errors.extend(_find_conflicting_monitoring_windows(summary_text, expected_hours))
 
     # Summary markdown numeric coverage gate: block smuggled undeclared clinical numbers
-    if draft.summary_md.strip():
-        md_tokens = _extract_clinical_numeric_tokens(draft.summary_md)
+    if summary_text.strip():
+        md_tokens = _extract_clinical_numeric_tokens(summary_text)
         unmatched_md = [
-            snippet
-            for val, unit, snippet in md_tokens
-            if not _token_covered(val, unit, all_covered_tokens)
+            token.snippet
+            for token in md_tokens
+            if not _token_covered(token.value, token.unit, all_covered_tokens, token.metric_hint)
         ]
         if unmatched_md:
             fatal_errors.append(
@@ -1379,6 +1877,16 @@ def verify_clinical_draft(
                     l1_fatal = True
                     break
                 bullets.remove(bullet)
+
+        # Read-only second pass: re-run L1 checks over corrected claims and the rendered
+        # claim-body bullets only (exclude headings, source lines, safety tips and footnotes).
+        if can_render_claims and not l1_fatal:
+            final_issues = _second_pass_l1_issues(verified_claims, rendered_markdown, gt)
+            if final_issues:
+                layer1.passed = False
+                layer1.message = "自动修正后二次核验未通过：" + "；".join(final_issues)
+                layer1.corrections.clear()
+                l1_fatal = True
 
         # Layer 5 inspects final rendered markdown (when eligible) AND raw summary/claim prose
         l5_corpus_parts = [

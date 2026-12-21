@@ -27,7 +27,7 @@ class AiChatStreamRequest(BaseModel):
 
     wound_id: int
     question: str = Field(min_length=1, max_length=2000)
-    ai_session_id: int | None = None
+    ai_session_id: int | None = Field(default=None, gt=0)
     time_window_hours: int | None = Field(default=None, ge=1, le=720)
 
 

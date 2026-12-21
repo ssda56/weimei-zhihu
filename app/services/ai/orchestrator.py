@@ -44,6 +44,36 @@ from app.services.rag.schemas import LiteratureEvidence
 
 logger = get_logger(__name__)
 
+
+class AiSessionNotFoundError(LookupError):
+    """Requested AI conversation does not exist for this user."""
+
+
+class AiSessionWoundMismatchError(ValueError):
+    """Requested AI conversation belongs to a different wound."""
+
+
+async def validate_ai_session_binding(
+    session: AsyncSession,
+    *,
+    ai_session_id: int,
+    user_id: int,
+    wound_id: int,
+) -> AiSession:
+    """Enforce the `(user_id, wound_id, ai_session_id)` triple ownership contract."""
+    ai_sess = await session.scalar(
+        select(AiSession).where(
+            AiSession.id == ai_session_id,
+            AiSession.user_id == user_id,
+        )
+    )
+    if ai_sess is None:
+        raise AiSessionNotFoundError("AI conversation session not found")
+    if ai_sess.wound_id != wound_id:
+        raise AiSessionWoundMismatchError("AI session does not belong to the specified wound")
+    return ai_sess
+
+
 _STAGE_LABELS: dict[str, tuple[str, str]] = {
     "intent": ("意图理解", "Intent Router 结构化路由"),
     "parallel_evidence": ("三路证据分析", "趋势分析 / 愈合预测 / 独立 RAG 并行"),
@@ -844,6 +874,7 @@ async def execute_verified_pipeline(
 
 
 _STREAM_ERRORS = {
+    "session_mismatch": "AI 对话会话与当前用户或创面不匹配，未保存本次内容。",
     "evidence_error": "监测资料或文献查询失败，请稍后重试。",
     "chart_error": "分析图表生成失败，请重试。",
     "verification_error": "分析内容未能完成核验，请重试。",
@@ -868,6 +899,30 @@ async def stream_verified_chat_sse(
 
     `stage` -> `verification` -> `verified_chunk` -> `charts` -> `citations` -> `done`.
     """
+    # Stream-entry re-check: the route already validated before returning a StreamingResponse,
+    # but direct callers and concurrent state changes must not bypass the triple ownership guard.
+    if ai_session_id is not None:
+        try:
+            async with db.sessionmaker() as check_session:
+                await validate_ai_session_binding(
+                    check_session,
+                    ai_session_id=ai_session_id,
+                    user_id=current_user.user_id,
+                    wound_id=wound.id,
+                )
+        except (AiSessionNotFoundError, AiSessionWoundMismatchError):
+            yield _format_sse(
+                "error",
+                {
+                    "code": "session_mismatch",
+                    "stage": "intent",
+                    "message": _STREAM_ERRORS["session_mismatch"],
+                    "persisted": False,
+                    "terminal": True,
+                },
+            )
+            return
+
     started = time.perf_counter()
     steps: list[dict[str, Any]] = [
         {"key": k, "label": lbl, "sublabel": sub, "status": "pending"}
@@ -1036,18 +1091,22 @@ async def stream_verified_chat_sse(
         total_ms = max(1, int((time.perf_counter() - started) * 1000))
         steps[5] = {**steps[5], "status": "done", "duration_ms": max(1, total_ms // 10)}
         code = "persistence_error"
-        session_id_out, assistant_msg_id = await _persist_chat_turn(
-            db,
-            user_id=current_user.user_id,
-            wound_id=wound.id,
-            ai_session_id=ai_session_id,
-            question=question,
-            verification=verification,
-            pipeline_trace=steps,
-            charts=charts,
-            citations=citations_payload,
-            model_used=model_used,
-        )
+        try:
+            session_id_out, assistant_msg_id = await _persist_chat_turn(
+                db,
+                user_id=current_user.user_id,
+                wound_id=wound.id,
+                ai_session_id=ai_session_id,
+                question=question,
+                verification=verification,
+                pipeline_trace=steps,
+                charts=charts,
+                citations=citations_payload,
+                model_used=model_used,
+            )
+        except (AiSessionNotFoundError, AiSessionWoundMismatchError):
+            code = "session_mismatch"
+            raise
 
         code = "pipeline_error"
         # 5) Emit `done`
@@ -1101,13 +1160,15 @@ async def _persist_chat_turn(
     async with db.sessionmaker() as session:
         ai_sess: AiSession | None = None
         if ai_session_id is not None:
-            ai_sess = await session.scalar(
-                select(AiSession).where(
-                    AiSession.id == ai_session_id,
-                    AiSession.user_id == user_id,
-                )
+            # Persistence-time triple check: never fall back to creating a fresh session when
+            # an explicit id is missing, belongs to another user, or points at another wound.
+            ai_sess = await validate_ai_session_binding(
+                session,
+                ai_session_id=ai_session_id,
+                user_id=user_id,
+                wound_id=wound_id,
             )
-        if ai_sess is None:
+        else:
             ai_sess = AiSession(
                 user_id=user_id,
                 wound_id=wound_id,
@@ -1115,8 +1176,7 @@ async def _persist_chat_turn(
             )
             session.add(ai_sess)
             await session.flush()
-        else:
-            ai_sess.updated_at = now_mysql_naive()
+        ai_sess.updated_at = now_mysql_naive()
 
         user_msg = AiMessage(
             ai_session_id=ai_sess.id,
@@ -1333,16 +1393,15 @@ async def list_wound_reports(
 async def list_user_ai_sessions(
     session: AsyncSession,
     user_id: int,
+    *,
+    wound_id: int | None = None,
 ) -> list[AiSessionResponse]:
     """List historical AI conversation sessions and turns owned by `user_id`."""
+    stmt = select(AiSession).where(AiSession.user_id == user_id)
+    if wound_id is not None:
+        stmt = stmt.where(AiSession.wound_id == wound_id)
     sessions = list(
-        (
-            await session.scalars(
-                select(AiSession)
-                .where(AiSession.user_id == user_id)
-                .order_by(desc(AiSession.updated_at), desc(AiSession.id))
-            )
-        ).all()
+        (await session.scalars(stmt.order_by(desc(AiSession.updated_at), desc(AiSession.id)))).all()
     )
     results: list[AiSessionResponse] = []
     for s in sessions:
