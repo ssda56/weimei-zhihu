@@ -13,7 +13,7 @@ from test_ai_verifier_precision import gt as gt
 from app.api.deps import get_current_user
 from app.core.security import TokenPayload, UserRole
 from app.main import create_app
-from app.models import AiReport, KnowledgeChunk, User, Wound
+from app.models import AiReport, KnowledgeChunk, KnowledgeDoc, User, Wound
 from app.services.ai.orchestrator import generate_and_persist_report, list_wound_reports
 from app.services.ai.schemas import DraftClaim, StructuredClinicalDraft
 from app.services.ai.verifier import verify_clinical_draft
@@ -798,6 +798,21 @@ def test_unrelated_terms(abstract):
 @pytest.mark.parametrize(
     ("text", "expected"),
     [
+        ("Prior systematic reviews informed this randomized controlled trial", "RCT"),
+        ("Previous meta-analyses prompted this prospective cohort study", "OBSERVATIONAL_STUDY"),
+        (
+            "Guidelines recommend wound cleansing: a retrospective cohort study",
+            "OBSERVATIONAL_STUDY",
+        ),
+    ],
+)
+def test_p1_10_cited_prior_reviews_and_guideline_recommendations_do_not_promote(text, expected):
+    assert classify(PubMedArticle(pmid="1", title=text)).study_type_code == expected
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
         ("case-control study", "OBSERVATIONAL_STUDY"),
         ("cross sectional study", "OBSERVATIONAL_STUDY"),
         ("caseXcontrol", "OTHER"),
@@ -1163,6 +1178,9 @@ async def test_ojs_pdf_end_to_end(api, db_manager, test_settings):
             return httpx.Response(200, text=f"<PubmedArticleSet>{record}</PubmedArticleSet>")
         if path.endswith("elink.fcgi"):
             return httpx.Response(200, text="<eLinkResult/>")
+        if path.endswith("/tools/idconv/api/v1/articles/"):
+            # Unified PMCID enrichment now also checks the official NCBI converter.
+            return httpx.Response(200, json={"records": []})
         external.append(path)
         if path.endswith("/search"):
             return httpx.Response(200, json={"resultList": {"result": []}})
@@ -1434,3 +1452,281 @@ async def test_redirect_ip_recheck_and_dns(server, test_settings, monkeypatch):
     with pytest.raises(_Failure):
         await _download(client, "https://publisher.invalid")
     assert len(calls) == 1
+
+
+async def test_p1_11_search_marks_metadata_only_local_doc_as_upgradable(
+    api, db_manager, test_settings
+):
+    from app.services.rag.ingestion import DocumentMetadata, ingest_document
+
+    c, _, _ = api
+    async with db_manager.sessionmaker() as db:
+        await ingest_document(
+            db,
+            filename="metadata.txt",
+            content_bytes=b"unused",
+            settings=test_settings,
+            metadata=DocumentMetadata(
+                title="Local metadata", pmid="2", content_scope="METADATA_ONLY"
+            ),
+        )
+    response = await c.post("pubmed/search", json={"query": "糖尿病足"})
+    assert response.status_code == 200
+    hit = next(item for item in response.json()["items"] if item["pmid"] == "2")
+    assert hit["local_status"] == "UPGRADABLE_METADATA"
+    assert hit["local_content_scope"] == "METADATA_ONLY"
+
+
+async def test_p1_11_pubmed_metadata_only_upgrades_to_abstract_and_full_text(
+    api, server, db_manager
+):
+    c, app, _ = api
+    metadata_only = await import_mode(c, "3", "PREFER_FULLTEXT")
+    assert metadata_only["content_scope"] == "METADATA_ONLY"
+    key = metadata_only["doc_id"]
+
+    with_abstract = article("3").replace(
+        "<AuthorList>",
+        "<Abstract><AbstractText>New abstract after metadata import</AbstractText></Abstract>"
+        "<AuthorList>",
+    )
+
+    def abstract_handler(req):
+        if req.url.path.endswith("efetch.fcgi"):
+            return httpx.Response(200, text=f"<PubmedArticleSet>{with_abstract}</PubmedArticleSet>")
+        return server(req)
+
+    app.state.pubmed_transport = httpx.MockTransport(abstract_handler)
+    upgraded_abstract = await import_mode(c, "3", "ABSTRACT_ONLY")
+    assert upgraded_abstract["status"] == "UPGRADED"
+    assert upgraded_abstract["doc_id"] == key
+    assert upgraded_abstract["content_scope"] == "ABSTRACT_ONLY"
+
+    uid = "33999999"
+    record = (
+        article("3")
+        .replace("<PMID>3</PMID>", f"<PMID>{uid}</PMID>")
+        .replace("PMC3", f"PMC{uid}")
+        .replace("10.1234/ABC3", f"10.1234/ABC{uid}")
+    )
+
+    def metadata_handler(req):
+        if req.url.path.endswith("efetch.fcgi"):
+            return httpx.Response(200, text=f"<PubmedArticleSet>{record}</PubmedArticleSet>")
+        return server(req)
+
+    app.state.pubmed_transport = httpx.MockTransport(metadata_handler)
+    seeded_metadata = await import_mode(c, uid, "PREFER_FULLTEXT")
+    assert seeded_metadata["content_scope"] == "METADATA_ONLY"
+    server.full.add(uid)
+    clear_fulltext_cache()
+    upgraded_full = await import_mode(c, uid, "PREFER_FULLTEXT")
+    assert upgraded_full["status"] == "UPGRADED"
+    assert upgraded_full["doc_id"] == seeded_metadata["doc_id"]
+    assert upgraded_full["content_scope"] == "FULL_TEXT"
+    async with db_manager.sessionmaker() as db:
+        assert await db.get(KnowledgeDoc, key) is not None
+        assert await db.get(KnowledgeDoc, seeded_metadata["doc_id"]) is not None
+
+
+async def test_p1_11_upload_form_default_blocks_then_authorizes_fulltext_upgrade(
+    api, db_manager, test_settings
+):
+    from app.services.rag.ingestion import DocumentMetadata, ingest_document
+
+    c, _, _ = api
+    doi = "10.5555/upload-upgrade-18"
+    async with db_manager.sessionmaker() as db:
+        seeded = await ingest_document(
+            db,
+            filename="abstract.txt",
+            content_bytes=b"Original abstract body",
+            settings=test_settings,
+            metadata=DocumentMetadata(
+                title="Manual upload title",
+                source_type="PROJECT_EXP",
+                evidence_level="PRECLINICAL",
+                wound_tags=["LACS"],
+                title_zh="人工上传标题",
+                collection_name="人工上传合集",
+                pmid="88000001",
+                doi_or_ref=doi,
+                content_scope="ABSTRACT_ONLY",
+            ),
+        )
+    old_id = seeded.doc_id
+    form = {
+        "title": "Upload candidate title",
+        "source_type": "GUIDELINE",
+        "evidence_level": "LEVEL_1A",
+        "wound_tags": "DIABETIC_FOOT",
+        "year": "2024",
+        "doi_or_ref": doi,
+    }
+    body = "上传升级全文 独有上传升级标记 beta".encode()
+    default = await c.post(
+        "documents", data=form, files={"file": ("uploaded.md", body, "text/markdown")}
+    )
+    assert default.status_code == 201, default.text
+    blocked = default.json()
+    assert blocked["deduplicated"] and blocked["upgradable"] and not blocked["upgraded"]
+    assert blocked["existing_content_scope"] == blocked["content_scope"] == "ABSTRACT_ONLY"
+    async with db_manager.sessionmaker() as db:
+        doc = await db.get(KnowledgeDoc, old_id, populate_existing=True)
+        assert doc.content_scope == "ABSTRACT_ONLY" and doc.source_type == "PROJECT_EXP"
+
+    allowed = await c.post(
+        "documents",
+        data={**form, "allow_content_upgrade": "true"},
+        files={"file": ("uploaded.md", body, "text/markdown")},
+    )
+    assert allowed.status_code == 201, allowed.text
+    upgraded = allowed.json()
+    assert upgraded["upgraded"] and upgraded["doc_id"] == old_id
+    assert upgraded["content_scope"] == "FULL_TEXT"
+    assert upgraded["existing_content_scope"] == "ABSTRACT_ONLY"
+    async with db_manager.sessionmaker() as db:
+        doc = await db.get(KnowledgeDoc, old_id, populate_existing=True)
+        assert doc.content_scope == "FULL_TEXT"
+        assert doc.source_type == "PROJECT_EXP" and doc.evidence_level == "PRECLINICAL"
+        assert json.loads(doc.wound_tags_json) == ["LACS"]
+        assert doc.title_zh == "人工上传标题" and doc.collection_name == "人工上传合集"
+
+
+async def test_p1_09_shared_pmcid_enrichment_and_body_cache_reuse(api):
+    c, app, _ = api
+    uid = "37000001"
+    pmcid = "PMC37000111"
+    record = article(uid).replace(f'<ArticleId IdType="pmc">PMC{uid}</ArticleId>', "")
+    calls = {"elink": 0, "oai": 0}
+
+    def handle(req):
+        path = req.url.path
+        if path.endswith("efetch.fcgi"):
+            return httpx.Response(200, text=f"<PubmedArticleSet>{record}</PubmedArticleSet>")
+        if path.endswith("elink.fcgi"):
+            calls["elink"] += 1
+            return httpx.Response(
+                200,
+                text="<eLinkResult><LinkSet><IdList><Id>" + uid + "</Id></IdList>"
+                "<LinkSetDb><Link><Id>"
+                + pmcid[3:]
+                + "</Id></Link></LinkSetDb></LinkSet></eLinkResult>",
+            )
+        identifier = req.url.params.get("identifier", "")
+        if identifier:
+            calls["oai"] += 1
+            return httpx.Response(200, text=jats(identifier.split(":")[-1]))
+        return httpx.Response(404)
+
+    app.state.pubmed_transport = httpx.MockTransport(handle)
+    response = await c.post("pubmed/verify-fulltext", json={"items": [{"pmid": uid}]})
+    item = response.json()["items"][0]
+    assert (item["pmcid"], item["fulltext_status"]) == (pmcid, "VERIFIED")
+    assert calls["oai"] == 1
+
+    # Search and import receive the same PMCID and reuse the body-bearing cache.
+    hit = (await c.post("pubmed/search", json={"query": uid})).json()["items"][0]
+    assert (hit["pmcid"], hit["fulltext_status"]) == (pmcid, "VERIFIED")
+    imported = (await submit(c, uid))["items"][0]
+    assert imported["content_scope"] == "FULL_TEXT" and imported["status"] == "IMPORTED"
+    assert calls["oai"] == 1 and calls["elink"] >= 3
+
+
+@pytest.mark.parametrize(
+    ("title", "code", "level"),
+    [
+        (
+            "Retrospective analysis of adherence to clinical guidelines",
+            "OBSERVATIONAL_STUDY",
+            "LEVEL_2",
+        ),
+        (
+            "A prospective cohort study following clinical guidelines",
+            "OBSERVATIONAL_STUDY",
+            "LEVEL_2",
+        ),
+        ("Evaluation of clinical practice guidelines for wound care", "OTHER", "LEVEL_2"),
+        ("Discussion of meta-analyses and systematic reviews", "OTHER", "LEVEL_2"),
+        ("Adherence to clinical guidelines in wound care", "OTHER", "LEVEL_2"),
+        (
+            "Systematic review and meta-analysis of randomized controlled trials",
+            "META_ANALYSIS",
+            "LEVEL_1A",
+        ),
+        ("Randomized controlled trial of a guideline implementation strategy", "RCT", "LEVEL_2"),
+        ("A systematic review of clinical guidelines", "SYSTEMATIC_REVIEW", "LEVEL_1A"),
+        ("Animal model of wound healing", "ANIMAL_STUDY", "PRECLINICAL"),
+        ("In vitro wound model", "IN_VITRO_STUDY", "PRECLINICAL"),
+    ],
+)
+def test_p1_10_context_guarded_narrative_study_type(title, code, level):
+    hint = classify(PubMedArticle(pmid="1", title=title))
+    assert (hint.study_type_code, hint.suggested_evidence_level) == (code, level)
+
+
+def test_p1_10_authoritative_types_and_mesh_terms_take_precedence():
+    authoritative = PubMedArticle(
+        pmid="1",
+        title="Retrospective analysis of adherence to clinical guidelines",
+        publication_types=["Randomized Controlled Trial"],
+    )
+    assert classify(authoritative).study_type_code == "RCT"
+    animals_only = PubMedArticle(
+        pmid="1", title="Human randomized controlled trial", mesh_terms=["Animals"]
+    )
+    assert classify(animals_only).study_type_code == "ANIMAL_STUDY"
+    both_species = PubMedArticle(pmid="1", title="Cohort study", mesh_terms=["Animals", "Humans"])
+    assert classify(both_species).study_type_code == "OBSERVATIONAL_STUDY"
+    generic_review = PubMedArticle(
+        pmid="1",
+        title="Retrospective analysis of adherence to clinical guidelines",
+        publication_types=["Review"],
+    )
+    assert classify(generic_review).study_type_code == "OBSERVATIONAL_STUDY"
+
+
+async def test_p1_09_body_bearing_all_channel_cache_is_reused_by_import(
+    server, test_settings, monkeypatch
+):
+    from dataclasses import replace
+
+    from app.services.rag.fulltext_fetcher import _key, acquire, cached
+    from app.services.rag.pubmed_client import _clock, _remember
+    from app.services.rag.schemas import PubMedVerifyItem
+
+    client = PubMedClient(test_settings, httpx.MockTransport(server))
+    item = PubMedVerifyItem(pmid="1", pmcid="PMC1", title="Article", has_abstract=True)
+    pmc = await client.inspect_pmc_fulltext("PMC1")
+    now = _clock()
+    monkeypatch.setattr("app.services.rag.pubmed_client._clock", lambda: now + 181)
+    # Simulate a prior ALL_CHANNELS verification whose body cache is still alive
+    # while the PMC cache has degraded to an empty metadata shell.
+    _remember(_key(client, item), replace(pmc, source_channel="EUROPE_PMC"))
+    got, complete = cached(client, item)
+    assert complete and got and got.available and got.text
+    assert got.source_channel == "EUROPE_PMC"
+    before = len(server.requests)
+    reused = await acquire(client, item)
+    assert reused.available and reused.text and reused.source_channel == "EUROPE_PMC"
+    assert len(server.requests) == before
+
+
+async def test_p1_09_metadata_only_cache_is_not_reported_as_verified(
+    server, test_settings, monkeypatch
+):
+    from app.services.rag.fulltext_fetcher import acquire, cached
+    from app.services.rag.pubmed_client import _clock
+    from app.services.rag.schemas import PubMedVerifyItem
+
+    client = PubMedClient(test_settings, httpx.MockTransport(server))
+    item = PubMedVerifyItem(pmid="1", pmcid="PMC1")
+    assert (await client.inspect_pmc_fulltext("PMC1")).available
+    assert cached(client, item)[0].text
+    monkeypatch.setattr("app.services.rag.pubmed_client._clock", lambda: _clock() + 181)
+    # Hot text is evicted; only the metadata shell remains. It may not be shown as VERIFIED.
+    meta = client.cached_fulltext("PMC1")
+    assert meta is not None and meta.available and not meta.text
+    assert cached(client, item) == (None, False)
+    got = await acquire(client, item)
+    assert got.available and got.text and cached(client, item)[0] is not None

@@ -59,7 +59,13 @@ from app.services.rag import (
     retrieve_evidence_detailed,
     soft_delete_document,
 )
-from app.services.rag.batch_importer import BatchImportManager, Row, StartBatch, SubmitBatch
+from app.services.rag.batch_importer import (
+    BatchImportManager,
+    ItemPatch,
+    Row,
+    StartBatch,
+    SubmitBatch,
+)
 from app.services.rag.ingestion import document_progress
 from app.services.rag.jobs import RagJobs, Work
 from app.services.rag.pubmed_client import PubMedClient, PubMedError
@@ -291,6 +297,7 @@ async def post_rag_document(
     wound_tags: Annotated[str, Form()] = "",
     year: Annotated[int, Form()] = 2025,
     doi_or_ref: Annotated[str, Form()] = "",
+    allow_content_upgrade: Annotated[bool, Form()] = False,
     async_mode: Annotated[bool, Form()] = False,
     async_query: Annotated[bool, Query(alias="async_mode")] = False,
 ) -> IngestResult | RagProgress:
@@ -335,6 +342,7 @@ async def post_rag_document(
                     operator=_doctor,
                     settings=settings,
                     progress=job,
+                    allow_content_upgrade=allow_content_upgrade,
                 )
                 job.status = result.status
                 job.vector_status = result.vector_status
@@ -348,6 +356,7 @@ async def post_rag_document(
             metadata=metadata,
             operator=_doctor,
             settings=settings,
+            allow_content_upgrade=allow_content_upgrade,
         )
     except ValueError as exc:
         raise HTTPException(
@@ -599,6 +608,17 @@ async def submit_import(
     session_uid: str, payload: SubmitBatch, doctor: Doctor, manager: Manager
 ) -> Row:
     return await manager.submit(doctor.user_id, session_uid, payload)
+
+
+@_batches.patch("/{session_uid}/items/{item_id}")
+async def patch_import_item(
+    session_uid: str,
+    item_id: int,
+    payload: ItemPatch,
+    doctor: Doctor,
+    manager: Manager,
+) -> Row:
+    return await manager.patch_item(doctor.user_id, session_uid, item_id, payload)
 
 
 @_batches.post("/{session_uid}/retry")

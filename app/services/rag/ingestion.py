@@ -27,6 +27,25 @@ from app.services.rag.workers import run_blocking
 
 logger = get_logger(__name__)
 
+CONTENT_SCOPE_RANK: dict[str, int] = {
+    "METADATA_ONLY": 0,
+    "ABSTRACT_ONLY": 1,
+    "FULL_TEXT": 2,
+}
+
+
+def content_scope_rank(scope: str | None) -> int:
+    """Return the strict METADATA_ONLY < ABSTRACT_ONLY < FULL_TEXT level, or -1."""
+    return CONTENT_SCOPE_RANK.get(scope or "", -1)
+
+
+def can_upgrade_content(existing_scope: str | None, target_scope: str | None) -> bool:
+    """A content upgrade is allowed only when the target level is strictly higher."""
+    if target_scope not in CONTENT_SCOPE_RANK:
+        return False
+    return content_scope_rank(target_scope) > content_scope_rank(existing_scope)
+
+
 _HEADING_RE = re.compile(r"^#{1,4}\s+(.+)$")
 _SENTENCE_BREAK_CANDIDATE_RE = re.compile(r"[。！？!?]|\.")
 _ABBREV_BEFORE_DOT_RE = re.compile(
@@ -629,13 +648,13 @@ async def _ingest(
     defer_vector_index: bool,
     operator: TokenPayload | None,
 ) -> IngestResult:
-    upgrade = bool(
-        existing
+    original_scope = existing.content_scope if existing is not None else None
+    upgradable = bool(
+        existing is not None
         and not existing.is_deleted
-        and allow_content_upgrade
-        and existing.content_scope == "ABSTRACT_ONLY"
-        and metadata.content_scope == "FULL_TEXT"
+        and can_upgrade_content(existing.content_scope, metadata.content_scope)
     )
+    upgrade = upgradable and allow_content_upgrade
     if existing is not None and not upgrade:
         if not existing.is_deleted:
             existing.pmcid = existing.pmcid or metadata.pmcid
@@ -683,6 +702,8 @@ async def _ingest(
             file_sha256=existing.file_sha256,
             deduplicated=True,
             in_trash=existing.is_deleted,
+            upgradable=upgradable,
+            existing_content_scope=original_scope,
             matched_by=matched_by,
             content_scope=existing.content_scope,
             message="该文献已存在于回收站，可直接恢复" if existing.is_deleted else "",
@@ -714,7 +735,11 @@ async def _ingest(
                 .with_for_update()
                 .execution_options(populate_existing=True)
             )
-            if current is None or current.is_deleted or current.content_scope != "ABSTRACT_ONLY":
+            if (
+                current is None
+                or current.is_deleted
+                or not can_upgrade_content(current.content_scope, metadata.content_scope)
+            ):
                 raise ValueError("文献状态已变更，请重新提交")
             doc = current
             log = audit(
@@ -722,17 +747,18 @@ async def _ingest(
             )
             session.add(log)
             await session.execute(delete(KnowledgeChunk).where(KnowledgeChunk.doc_id == target))
-            doc.content_scope = "FULL_TEXT"
+            doc.content_scope = metadata.content_scope
             doc.file_sha256 = file_sha256
             doc.pmcid = doc.pmcid or metadata.pmcid
             doc.doi_normalized = doc.doi_normalized or metadata.doi_normalized
             doc.title = doc.title or metadata.title.strip()
             doc.pmid = doc.pmid or metadata.pmid
             doc.import_batch_id = metadata.import_batch_id or doc.import_batch_id
-            if metadata.source_origin == "PUBMED_API":
-                doc.source_type = metadata.source_type
-                doc.evidence_level = metadata.evidence_level
-                doc.wound_tags_json = json.dumps(metadata.wound_tags or [])
+            # Manual curation owns these fields on upgrade. Fill them only when blank.
+            doc.source_type = doc.source_type or metadata.source_type.upper()
+            doc.evidence_level = doc.evidence_level or metadata.evidence_level.upper()
+            if (not doc.wound_tags_json or doc.wound_tags_json == "[]") and metadata.wound_tags:
+                doc.wound_tags_json = json.dumps(metadata.wound_tags, ensure_ascii=False)
             doc.assertions_version = CURRENT_ASSERTIONS_VERSION
             doc.vector_error = ""
             doc.vector_indexed_at = None
@@ -811,6 +837,8 @@ async def _ingest(
         file_sha256=doc.file_sha256,
         deduplicated=False,
         upgraded=upgrade,
+        upgradable=upgradable,
+        existing_content_scope=original_scope,
         matched_by=matched_by,
         content_scope=doc.content_scope,
         parent_chunks=parent_count,

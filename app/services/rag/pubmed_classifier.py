@@ -96,18 +96,96 @@ def _lacs(text: str) -> bool:
     )
 
 
+_RULE_BY_CODE = {rule[0]: rule for rule in RULES}
+_HUMANS_RE = re.compile(r"\bhumans?\b", re.I)
+
+# Phrases that make a guideline/review term the object of a study rather than its design.
+# They prevent "adherence to clinical guidelines" or "evaluation of systematic reviews"
+# from being promoted to LEVEL_1A evidence for the paper being classified.
+_OBJECT_CONTEXT_RE = re.compile(
+    r"(?:discuss(?:ion|es|ed|ing)?|evaluat(?:e|es|ed|ing|ion)|"
+    r"assess(?:e|es|ed|ing|ment)|compar(?:e|es|ed|ing|ison)|"
+    r"adherence\s+(?:to|with)|adheren(?:t|ce)|adhere(?:s|d|nce)?\s+to|"
+    r"complian(?:ce|t)\s+with|concordan(?:ce|t)\s+with|"
+    r"implement(?:ation|ed|ing|s)?|uptake\s+of|use\s+of|using|based\s+on|"
+    r"according\s+to|knowledge\s+of|awareness\s+of|attitudes?\s+(?:to|toward|towards)|"
+    r"perceptions?\s+of|barriers?\s+to|facilitators?\s+of|"
+    r"analysis\s+of|review\s+of|overview\s+of|summary\s+of|survey\s+of|"
+    r"previous|prior|earlier|existing|reported|published|"
+    r"following|followed|follows)",
+    re.I,
+)
+_OBJECT_SUFFIX_RE = re.compile(
+    r"^\s*(?:[-–—]\s*)?(?:adherence|compliance|concordance|concordant|implementation|"
+    r"adoption|uptake|use|utilisation|utilization|knowledge|awareness|attitudes?|"
+    r"perceptions?|barriers?|facilitators?|based|recommended|recommendations?|recommend|suggested|"
+    r"directed)\b",
+    re.I,
+)
+_NEGATED_REVIEW_RE = re.compile(
+    r"^\s*(?:was|were|is|are)?\s*(?:not|never)\s+(?:performed|conducted|done)|"
+    r"^\s*(?:was|were)\s+not\s+(?:a|an)\s+",
+    re.I,
+)
+
+
+def _authoritative_rule(article: PubMedArticle) -> tuple[str, str, str, str, str] | None:
+    """Use bibliographic publication types and MeSH before title/abstract wording."""
+    mesh = " ".join(article.mesh_terms)
+    has_humans = bool(_HUMANS_RE.search(mesh))
+    for source in (" ".join(article.publication_types), mesh):
+        for rule in RULES:
+            if rule[0] == "ANIMAL_STUDY" and has_humans:
+                continue
+            if re.search(rule[2], source, re.I):
+                return rule
+    return None
+
+
+def _mentions_review_subject(text: str, pattern: str) -> bool:
+    for sentence in re.split(r"[.!?。！？\n]+", text):
+        for match in re.finditer(pattern, sentence, re.I):
+            prefix = sentence[max(0, match.start() - 100) : match.start()]
+            suffix = sentence[match.end() : match.end() + 60]
+            if _OBJECT_CONTEXT_RE.search(prefix) or _OBJECT_SUFFIX_RE.search(suffix):
+                continue
+            if _NEGATED_REVIEW_RE.search(suffix):
+                continue
+            return True
+    return False
+
+
+def _narrative_rule(article: PubMedArticle) -> tuple[str, str, str, str, str] | None:
+    """Classify only when title/abstract wording can support the study design safely.
+
+    An explicitly described review is identified before design words in its object
+    ("meta-analysis of randomized trials"). Context guards keep guideline-adherence
+    and guideline-evaluation papers from being promoted to guideline evidence.
+    """
+    text = article.title + "\n" + article.abstract
+    for code in ("META_ANALYSIS", "SYSTEMATIC_REVIEW", "CLINICAL_GUIDELINE"):
+        rule = _RULE_BY_CODE[code]
+        if _mentions_review_subject(text, rule[2]):
+            return rule
+    has_humans = bool(_HUMANS_RE.search(" ".join(article.mesh_terms)))
+    for rule in RULES:
+        if rule[0] in {"CLINICAL_GUIDELINE", "META_ANALYSIS", "SYSTEMATIC_REVIEW"}:
+            continue
+        if rule[0] == "ANIMAL_STUDY" and has_humans:
+            continue
+        if re.search(rule[2], text, re.I):
+            return rule
+    return None
+
+
 def classify(article: PubMedArticle) -> PubMedSuggestion:
-    types = " ".join(article.publication_types)
-    topics = " ".join(article.mesh_terms)
+    code, label, level = "OTHER", "其他", "LEVEL_2"
+    hit = _authoritative_rule(article) or _narrative_rule(article)
+    if hit:
+        code, label, _, level, _ = hit
     text = "\n".join(
         (*article.publication_types, *article.mesh_terms, article.title, article.abstract)
     )
-    code, label, level = "OTHER", "其他", "LEVEL_2"
-    for source in (types, article.title, topics, article.abstract):
-        hit = next((r for r in RULES if re.search(r[2], source, re.I)), None)
-        if hit:
-            code, label, _, level, _ = hit
-            break
     return PubMedSuggestion(
         study_type_code=code,
         study_type_label=label,

@@ -427,11 +427,18 @@ def _key(client: PubMedClient, item: Item) -> tuple[str, ...]:
     )
 
 
+def _cached_pmc(client: PubMedClient, pmcid: str | None) -> Result | None:
+    """Return only a body-bearing PMC cache entry; metadata alone is not VERIFIED."""
+    if not pmcid:
+        return None
+    return _cached((client.settings.ncbi_pmc_oai_base_url, pmcid), require_body=True)
+
+
 def cached(client: PubMedClient, item: Item) -> tuple[Result | None, bool]:
-    pmc = client.cached_fulltext(item.pmcid)
+    pmc = _cached_pmc(client, item.pmcid)
     if pmc and (pmc.available or pmc.license_blocked):
         return pmc, True
-    all_channels = _cached(_key(client, item))
+    all_channels = _cached(_key(client, item), require_body=True)
     return (all_channels, True) if all_channels else (pmc, False)
 
 
@@ -460,14 +467,12 @@ async def _acquire(client: PubMedClient, item: Item, strategy: VerifyStrategy) -
     s = client.settings
     end = time.monotonic() + s.fulltext_total_budget_seconds
     key = _key(client, item)
-    pmc = client.cached_fulltext(item.pmcid)
+    pmc = _cached_pmc(client, item.pmcid)
     if pmc and pmc.license_blocked:
         return pmc
-    if (
-        strategy == "ALL_CHANNELS"
-        and not (pmc and pmc.available)
-        and (hit := _cached(key, require_body=True))
-    ):
+    # A Verdict that was VERIFIED must carry its body into import. Metadata-only cache
+    # entries (hot body evicted) are not enough: continue to the real PMC fetch instead.
+    if strategy == "ALL_CHANNELS" and (hit := _cached(key, require_body=True)):
         return hit
     first = await _attempt(
         s.fulltext_pmc_timeout_seconds, lambda: client.inspect_pmc_fulltext(item.pmcid)
