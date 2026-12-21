@@ -7,7 +7,7 @@ from datetime import datetime, timedelta
 from uuid import uuid4
 
 from fastapi import HTTPException, status
-from sqlalchemy import CursorResult, desc, false, func, or_, select, update
+from sqlalchemy import CursorResult, case, desc, false, func, or_, select, update
 from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -1032,6 +1032,10 @@ async def create_monitoring_session(
             ended_at=None,
             end_reason=None,
             cumulative_lacs_release_pct=0.0,
+            lacs_integral_source_mode="",
+            lacs_last_assessed_at=None,
+            lacs_last_assessment_id=None,
+            lacs_last_release_rate_pct=None,
         )
         session.add(new_session)
         await session.flush()
@@ -1125,3 +1129,87 @@ async def create_monitoring_session(
         closed_session_ids=closed_ids,
         patch_change_event_id=patch_event.id,
     )
+
+
+async def list_wound_sessions(
+    session: AsyncSession,
+    wound: Wound,
+) -> list[MonitoringSessionResponse]:
+    """Return all ACTIVE + CLOSED monitoring sessions for an authorized wound.
+
+    Ordering is deterministic: ACTIVE first, then newest started_at / id.  Each row carries
+    its own device_uid, patch_sn and patch lifecycle snapshot so historical (closed) sessions
+    remain readable without loading the current patch inventory.
+    """
+    now = now_mysql_naive()
+    rows = (
+        await session.execute(
+            select(MonitoringSession, Device, Patch)
+            .outerjoin(Device, Device.id == MonitoringSession.device_id)
+            .outerjoin(Patch, Patch.id == MonitoringSession.patch_id)
+            .where(MonitoringSession.wound_id == wound.id)
+            .order_by(
+                case((MonitoringSession.status == "ACTIVE", 0), else_=1),
+                MonitoringSession.started_at.desc(),
+                MonitoringSession.id.desc(),
+            )
+        )
+    ).all()
+    if not rows:
+        return []
+
+    patient_is_simulated = bool(
+        await session.scalar(select(Patient.is_simulated).where(Patient.id == wound.patient_id))
+    )
+    demo_offset = 0
+    if patient_is_simulated:
+        demo_offset = int(
+            await session.scalar(
+                select(DemoPatchPolicy.demo_time_offset_seconds).where(
+                    DemoPatchPolicy.wound_id == wound.id
+                )
+            )
+            or 0
+        )
+
+    responses: list[MonitoringSessionResponse] = []
+    for monitoring_session, device, patch in rows:
+        shelf_life_hours = patch.shelf_life_hours if patch is not None else 72
+        offset = (
+            demo_offset
+            if monitoring_session.is_simulated
+            and patient_is_simulated
+            and device is not None
+            and device.is_simulated
+            and patch is not None
+            and patch.is_simulated
+            else 0
+        )
+        responses.append(
+            MonitoringSessionResponse(
+                id=monitoring_session.id,
+                wound_id=monitoring_session.wound_id,
+                device_id=monitoring_session.device_id,
+                patch_id=monitoring_session.patch_id,
+                device_uid=device.device_uid if device is not None else None,
+                patch_sn=patch.patch_sn if patch is not None else None,
+                status=monitoring_session.status,
+                started_at=monitoring_session.started_at,
+                ended_at=monitoring_session.ended_at,
+                end_reason=monitoring_session.end_reason,
+                cumulative_lacs_release_pct=round(
+                    monitoring_session.cumulative_lacs_release_pct, 2
+                ),
+                is_simulated=monitoring_session.is_simulated,
+                shelf_life_hours=shelf_life_hours,
+                server_time=now,
+                **compute_patch_lifecycle(
+                    monitoring_session.started_at,
+                    shelf_life_hours,
+                    now,
+                    is_simulated=monitoring_session.is_simulated,
+                    demo_time_offset_seconds=offset,
+                ).model_dump(),
+            )
+        )
+    return responses

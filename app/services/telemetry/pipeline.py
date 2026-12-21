@@ -21,7 +21,7 @@ from app.schemas.telemetry import (
     SensorReadingResponse,
     TelemetryIngestResponse,
 )
-from app.services.data_provenance import REAL_TELEMETRY_SOURCES
+from app.services.data_provenance import telemetry_source_stream
 from app.services.telemetry.consumers.alert_engine import evaluate_alerts
 from app.services.telemetry.consumers.analytics import run_kinetics_assessment
 from app.services.telemetry.consumers.broker import TelemetryBroker
@@ -207,8 +207,12 @@ class TelemetryPipeline:
                 detail=str(exc),
             ) from exc
 
+        source_stream = telemetry_source_stream(envelope.data_source)
         validation = await validate_and_deduplicate(
-            session, frame, received_at=envelope.received_at
+            session,
+            frame,
+            received_at=envelope.received_at,
+            source_stream=source_stream,
         )
         target_session_id = validation.monitoring_session.id
         target_device_id = validation.device.id
@@ -277,7 +281,11 @@ class TelemetryPipeline:
                 # observe all committed rows before touching Kalman or DB writes.
                 effective_recorded_at = frame.captured_at or envelope.received_at
                 resolved_epoch, existing_in_lock = await resolve_epoch_and_duplicate(
-                    session, target_session_id, frame, effective_recorded_at
+                    session,
+                    target_session_id,
+                    frame,
+                    effective_recorded_at,
+                    source_stream,
                 )
                 if existing_in_lock is not None:
                     dup_resp = self._duplicate_response(
@@ -291,24 +299,20 @@ class TelemetryPipeline:
                     select(SensorReading.id)
                     .where(
                         SensorReading.session_id == target_session_id,
-                        SensorReading.data_source.in_(REAL_TELEMETRY_SOURCES),
+                        SensorReading.source_stream == "CLINICAL",
                     )
                     .limit(1)
                 )
                 session_has_real_telemetry = real_reading_exists is not None
-                is_simulator_isolated = (
-                    session_has_real_telemetry and envelope.data_source == DataSource.SIMULATOR
-                )
+                is_simulator_isolated = session_has_real_telemetry and source_stream == "SIMULATOR"
 
-                # When comparing ordering in a clinical session, compare against real readings
-                # so prior simulator injections cannot make real hardware look out-of-order.
+                # Ordering is always scoped to the frame's own source stream.  In particular a
+                # first clinical frame is compared only with clinical history (never with a
+                # later-timestamped simulator frame), so it can never be misclassified as stale.
                 latest_stmt = select(func.max(SensorReading.recorded_at)).where(
-                    SensorReading.session_id == target_session_id
+                    SensorReading.session_id == target_session_id,
+                    SensorReading.source_stream == source_stream,
                 )
-                if session_has_real_telemetry and envelope.data_source != DataSource.SIMULATOR:
-                    latest_stmt = latest_stmt.where(
-                        SensorReading.data_source.in_(REAL_TELEMETRY_SOURCES)
-                    )
                 latest_session_recorded_at = await session.scalar(latest_stmt)
                 is_out_of_order = (
                     latest_session_recorded_at is not None
@@ -357,6 +361,7 @@ class TelemetryPipeline:
                 existing_dup = await session.scalar(
                     select(SensorReading).where(
                         SensorReading.session_id == target_session_id,
+                        SensorReading.source_stream == source_stream,
                         SensorReading.seq_epoch == resolved_epoch,
                         SensorReading.seq_no == frame.seq_no,
                     )
@@ -376,7 +381,9 @@ class TelemetryPipeline:
 
             # Publish Kalman candidates strictly after DB commit succeeds.
             if kalman_candidates:
-                self.normalizer.kalman_bank.commit_candidate(target_session_id, kalman_candidates)
+                self.normalizer.kalman_bank.commit_candidate(
+                    target_session_id, kalman_candidates, source_stream
+                )
 
             await session.refresh(reading)
             if kinetics is not None:

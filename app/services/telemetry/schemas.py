@@ -80,6 +80,7 @@ class NormalizedReading(BaseModel):
     raw_ide_impedance_ohm: float
     raw_hex_frame: str
     data_source: DataSource
+    source_stream: str = "CLINICAL"
     calibration_version: str = "cal-mxene-v1.0"
     quality_status: QualityStatus = QualityStatus.VALID
     metric_quality: dict[str, QualityStatus] = Field(default_factory=dict)

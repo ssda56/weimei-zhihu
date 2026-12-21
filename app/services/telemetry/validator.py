@@ -10,6 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.logging import get_logger
 from app.models import Device, MonitoringSession, SensorReading, Wound
 from app.models.base import now_mysql_naive, to_mysql_naive
+from app.services.data_provenance import telemetry_source_stream
 from app.services.telemetry.schemas import ParsedFrame
 
 logger = get_logger(__name__)
@@ -47,6 +48,7 @@ async def validate_and_deduplicate(
     frame: ParsedFrame,
     *,
     received_at: datetime | None = None,
+    source_stream: str = "CLINICAL",
 ) -> ValidationResult:
     """Verify live or backfill session ownership and check for replays."""
     device = await session.scalar(select(Device).where(Device.device_uid == frame.device_uid))
@@ -183,7 +185,11 @@ async def validate_and_deduplicate(
         )
 
     _, existing = await resolve_epoch_and_duplicate(
-        session, monitoring_session.id, frame, captured_at or effective_received_at
+        session,
+        monitoring_session.id,
+        frame,
+        captured_at or effective_received_at,
+        source_stream,
     )
     return ValidationResult(
         device=device,
@@ -200,9 +206,14 @@ async def resolve_epoch_and_duplicate(
     monitoring_session_id: int,
     frame: ParsedFrame,
     effective_recorded_at: datetime,
+    source_stream: str = "CLINICAL",
 ) -> tuple[int, SensorReading | None]:
-    """Resolve the generation without modifying state. Repeat under the session locks."""
-    readings = select(SensorReading).where(SensorReading.session_id == monitoring_session_id)
+    """Resolve generation/dedup within one `(session_id, source_stream)` partition."""
+    stream = telemetry_source_stream(source_stream)
+    readings = select(SensorReading).where(
+        SensorReading.session_id == monitoring_session_id,
+        SensorReading.source_stream == stream,
+    )
     same_seq = readings.where(SensorReading.seq_no == frame.seq_no)
     if frame.boot_epoch is not None:
         existing = await session.scalar(same_seq.where(SensorReading.seq_epoch == frame.boot_epoch))

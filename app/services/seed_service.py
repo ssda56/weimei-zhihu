@@ -459,6 +459,7 @@ async def seed_demo_data_if_empty(
                     raw_ide_impedance_ohm=raw_ide,
                     raw_hex_frame=hex_frame,
                     data_source="SIMULATOR",
+                    source_stream="SIMULATOR",
                     calibration_version="cal-mxene-v1.0",
                     quality_status=quality,
                     metric_quality_json=json.dumps(metric_q, ensure_ascii=False),
@@ -500,6 +501,14 @@ async def seed_demo_data_if_empty(
                 session_kinetics_points,
                 session_started_at=ms.started_at,
             )
+            if session_kinetics_points:
+                last_at, last_id, last_rate = max(
+                    session_kinetics_points, key=lambda point: (point[0], point[1])
+                )
+                ms.lacs_integral_source_mode = "SIMULATOR"
+                ms.lacs_last_assessed_at = last_at
+                ms.lacs_last_assessment_id = last_id
+                ms.lacs_last_release_rate_pct = last_rate
             wound.current_stage = (
                 "INFECTION" if idx == 0 else ("INFLAMMATION" if idx == 1 else "PROLIFERATION")
             )

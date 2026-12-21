@@ -139,7 +139,10 @@ class SimulatorAdapter:
     async def _next_seq_no(self, session: AsyncSession, session_id: int) -> int:
         last_seq = await session.scalar(
             select(SensorReading.seq_no)
-            .where(SensorReading.session_id == session_id)
+            .where(
+                SensorReading.session_id == session_id,
+                SensorReading.source_stream == "SIMULATOR",
+            )
             .order_by(desc(SensorReading.seq_epoch), desc(SensorReading.id))
             .limit(1)
         )

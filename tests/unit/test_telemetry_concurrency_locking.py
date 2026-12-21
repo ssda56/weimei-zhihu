@@ -528,8 +528,16 @@ async def test_p1_03_interleaved_patch_swap_and_inflight_telemetry(
     s1_validated = asyncio.Event()
     allow_s1_continue = asyncio.Event()
 
-    async def _gated_validate(session: AsyncSession, frame: Any, *, received_at: Any = None) -> Any:
-        res = await orig_validate(session, frame, received_at=received_at)
+    async def _gated_validate(
+        session: AsyncSession,
+        frame: Any,
+        *,
+        received_at: Any = None,
+        source_stream: str = "CLINICAL",
+    ) -> Any:
+        res = await orig_validate(
+            session, frame, received_at=received_at, source_stream=source_stream
+        )
         if frame.seq_no == 501:
             s1_validated.set()
             await allow_s1_continue.wait()

@@ -37,6 +37,7 @@ from app.services.clinical_service import (
     list_patches,
     list_patients_for_user,
     list_wound_measurements,
+    list_wound_sessions,
 )
 from app.services.demo_lifecycle_service import notify_session
 
@@ -139,6 +140,17 @@ async def post_wound_care_event(
     """Record a care event (DOCTOR: all types; PATIENT: PATIENT_SYMPTOM on own wound only)."""
     wound = await authorize_wound_access(wound_id, current_user, session)
     return await create_care_event(session, wound, current_user, payload)
+
+
+@router.get("/wounds/{wound_id}/sessions", response_model=list[MonitoringSessionResponse])
+async def get_wound_sessions(
+    wound_id: int,
+    current_user: Annotated[TokenPayload, Depends(get_current_user)],
+    session: Annotated[AsyncSession, Depends(get_db_session)],
+) -> list[MonitoringSessionResponse]:
+    """List all ACTIVE + CLOSED monitoring sessions for an authorized wound (RBAC inherited)."""
+    wound = await authorize_wound_access(wound_id, current_user, session)
+    return await list_wound_sessions(session, wound)
 
 
 @router.get("/devices", response_model=list[DeviceResponse])

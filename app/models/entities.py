@@ -26,6 +26,7 @@ from sqlalchemy.orm import Mapped, mapped_column, relationship, validates
 from sqlalchemy.sql.functions import FunctionElement
 
 from app.models.base import AutoBigInt, Base, now_mysql_naive
+from app.services.data_provenance import telemetry_source_stream
 
 
 class User(Base):
@@ -254,6 +255,13 @@ class MonitoringSession(Base):
         String(32), nullable=True
     )  # PATCH_CHANGE | HEALED | DEVICE_SWAP
     cumulative_lacs_release_pct: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
+    # Persisted O(1) incremental LACS integral cursor (authoritative source stream + last point).
+    lacs_integral_source_mode: Mapped[str] = mapped_column(
+        String(16), nullable=False, default="", server_default=""
+    )
+    lacs_last_assessed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    lacs_last_assessment_id: Mapped[int | None] = mapped_column(AutoBigInt, nullable=True)
+    lacs_last_release_rate_pct: Mapped[float | None] = mapped_column(Float, nullable=True)
 
     @validates("status")
     def _sync_active_flag(self, _key: str, value: str) -> str:
@@ -303,14 +311,29 @@ class SensorReading(Base):
 
     __tablename__ = "t_sensor_reading"
     __table_args__ = (
-        UniqueConstraint("session_id", "seq_epoch", "seq_no", name="uk_session_epoch_seq"),
+        UniqueConstraint(
+            "session_id",
+            "source_stream",
+            "seq_epoch",
+            "seq_no",
+            name="uk_session_stream_epoch_seq",
+        ),
         Index("idx_reading_session_time", "session_id", "recorded_at"),
+        Index(
+            "idx_reading_session_stream_time",
+            "session_id",
+            "source_stream",
+            "recorded_at",
+        ),
         Index("idx_reading_quality_source", "quality_status", "data_source"),
     )
 
     id: Mapped[int] = mapped_column(AutoBigInt, primary_key=True, autoincrement=True)
     session_id: Mapped[int] = mapped_column(
         AutoBigInt, ForeignKey("t_monitoring_session.id", ondelete="CASCADE"), nullable=False
+    )
+    source_stream: Mapped[str] = mapped_column(
+        String(16), nullable=False, default="CLINICAL", server_default="CLINICAL"
     )
     seq_epoch: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     seq_no: Mapped[int] = mapped_column(Integer, nullable=False)
@@ -355,6 +378,16 @@ class SensorReading(Base):
     assessments: Mapped[list["KineticsAssessment"]] = relationship(
         back_populates="reading", cascade="all, delete-orphan"
     )
+
+    @validates("data_source")
+    def _sync_source_stream(self, _key: str, value: str) -> str:
+        """Derive the canonical source stream for ORM-created readings (legacy/test helpers)."""
+        self.source_stream = telemetry_source_stream(value)
+        return value
+
+    @validates("source_stream")
+    def _normalize_source_stream(self, _key: str, value: str) -> str:
+        return telemetry_source_stream(value)
 
 
 class KineticsAssessment(Base):

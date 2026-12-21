@@ -181,7 +181,13 @@ async def test_rotation_and_stream(setup, db_manager, monkeypatch):
     async with db_manager.sessionmaker() as s:
         assert (await s.get(MS, old.session_id)).status == "CLOSED"
         assert (await s.get(Patch, old.patch_id)).status == "REPLACED"
-        assert (await s.get(MS, new.session_id)).cumulative_lacs_release_pct == 0
+        rotated = await s.get(MS, new.session_id)
+        assert rotated is not None
+        assert rotated.cumulative_lacs_release_pct == 0
+        assert rotated.lacs_integral_source_mode == ""
+        assert rotated.lacs_last_assessed_at is None
+        assert rotated.lacs_last_assessment_id is None
+        assert rotated.lacs_last_release_rate_pct is None
         assert (await s.get(Patch, new.patch_id)).status == "IN_USE"
         assert new.patch_sn.startswith("PATCH-SIM-")
         assert "模拟自动换片" in await s.scalar(

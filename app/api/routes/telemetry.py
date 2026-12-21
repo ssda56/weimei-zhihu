@@ -13,7 +13,7 @@ from fastapi import (
     WebSocketDisconnect,
     status,
 )
-from sqlalchemy import desc, select
+from sqlalchemy import and_, desc, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import (
@@ -38,6 +38,7 @@ from app.schemas.telemetry import (
     TelemetryIngestResponse,
 )
 from app.services.alert_service import trigger_sos
+from app.services.data_provenance import resolve_telemetry_context
 from app.services.telemetry.adapters.http_adapter import ingest_http_telemetry
 from app.services.telemetry.adapters.sim_adapter import SimulatorAdapter
 from app.services.telemetry.pipeline import TelemetryPipeline, reading_to_response
@@ -84,6 +85,7 @@ async def get_wound_readings(
     data_source: str | None = None,
     include_invalid: bool = True,
     limit: Annotated[int, Query(ge=1, le=2000)] = 500,
+    include_isolated_simulator: bool = False,
 ) -> list[SensorReadingResponse]:
     """Return chronological 6-metric telemetry history joined with LACS/ZFMs kinetics."""
     wound = await authorize_wound_access(wound_id, current_user, session)
@@ -110,12 +112,42 @@ async def get_wound_readings(
         if not target_session_ids:
             return []
 
+    # Auto provenance isolation is applied independently per requested session.  Explicit
+    # data_source (or include_isolated_simulator=True) remains the caller's opt-out.
+    if not data_source and not include_isolated_simulator:
+        source_rows = (
+            await session.execute(
+                select(SensorReading.session_id, SensorReading.data_source)
+                .where(SensorReading.session_id.in_(target_session_ids))
+                .distinct()
+            )
+        ).all()
+        sources_by_session: dict[int, set[str]] = {sid: set() for sid in target_session_ids}
+        for sid, reading_source in source_rows:
+            sources_by_session.setdefault(int(sid), set()).add(str(reading_source))
+        allowed_by_session = {
+            sid: resolve_telemetry_context(sources)[1]
+            for sid, sources in sources_by_session.items()
+        }
+
     stmt = (
         select(SensorReading)
         .where(SensorReading.session_id.in_(target_session_ids))
         .order_by(desc(SensorReading.recorded_at), desc(SensorReading.id))
         .limit(limit)
     )
+    if not data_source and not include_isolated_simulator:
+        stmt = stmt.where(
+            or_(
+                *[
+                    and_(
+                        SensorReading.session_id == sid,
+                        SensorReading.data_source.in_(allowed),
+                    )
+                    for sid, allowed in allowed_by_session.items()
+                ]
+            )
+        )
     if hours is not None:
         now = now_mysql_naive()
         cutoff = now - timedelta(hours=hours)

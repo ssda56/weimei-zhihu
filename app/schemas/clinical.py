@@ -181,8 +181,8 @@ class MonitoringSessionResponse(PatchLifecycle):
     wound_id: int
     device_id: int
     patch_id: int
-    device_uid: str = ""
-    patch_sn: str = ""
+    device_uid: str | None = None
+    patch_sn: str | None = None
     status: str
     started_at: datetime
     ended_at: datetime | None = None
