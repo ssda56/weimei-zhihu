@@ -1,6 +1,6 @@
 # FRONTEND_DESIGN.md — 微酶智护 (`weimei-zhihu`) 前端视觉与交互设计方案
 
-> **文档定位**：本项目前端 (`web/`) 的独立视觉、交互与组件实现蓝图。严格遵循 [ARCHITECTURE.md](ARCHITECTURE.md) 既定的 16 表领域模型、API/SSE/WebSocket 契约与 RBAC 边界。  
+> **文档定位**：本项目前端 (`web/`) 的独立视觉、交互与组件实现蓝图。严格遵循 [ARCHITECTURE.md](ARCHITECTURE.md) 既定的 21 表领域模型、API/SSE/WebSocket 契约与 RBAC 边界。  
 > **技术栈**：`React 19 + Vite + TypeScript + Tailwind CSS + shadcn/ui (Radix UI) + Framer Motion + React Bits (精选微交互) + ECharts 5 + Lucide Icons + Zustand`
 
 ---
@@ -159,7 +159,7 @@
     - **`模型` Tab**（整卡统一挂载 `[模型推演 · model_version]`，读取 `t_kinetics_assessment`）：LACS (4% 接枝) 24h 实时释药率与会话累计释药、ZFMs **POD vs SOD** 双酶活性平衡条、综合感染风险评分（0–100）。
     - **`AI` Tab**：该创面最新一次 AI 摘要（含 6 态 `VerificationStatus` 徽章）与一键跳转完整「AI 分析中心」按钮。
 - **第三行：底部详情按需展开（4 Tab 切换，避免首屏图表堆砌）**：
-  - **`监测历史`**：支持切换历史 `t_monitoring_session`、查看原始电化学量与滤波后物理量明细表（含来源与质控徽章）。
+  - **`监测历史`**：支持按 `GET /api/v1/wounds/{wound_id}/sessions` 切换活跃与已结束的历史 `t_monitoring_session`（只读历史横幅提示与独立 LACS 累计释药展示，严禁旧会话数据串入当前贴片实时指标），查看原始电化学量与滤波后物理量明细表（含来源与质控徽章）。
   - **`创面测量`**：Swift Medical 纵向追踪区——ECharts 双轴展示「创面面积 ($\text{cm}^2$) 实测变化（标注 `[人工测量]` 与测量日期）+ 证据充分时叠加 `[模型推演]` 趋势」及「肉芽覆盖率 (%)」柱状叠加，并附随访明细表；**注明：文献/实验研究中“愈合周期缩短约 40%”仅在标明来源的研究对照区展示，不直接作为当前个体患者的预测对照线（遵循 BMJ 临床预测模型验证原则）**。
   - **`护理事件`**：按时间倒序展示 `t_care_event` 干预时间轴（清创、换贴片、医嘱、患者自报症状、SOS 处置）。
   - **`AI 报告`**：展示该创面持久化 `t_ai_report` 历史列表，支持展开阅读完整报告、查看五项内容一致性检查明细与导出。
@@ -167,6 +167,7 @@
 #### C. AI 分析中心 (`/clinician/ai` — 参考 ClinicFrame + Perplexity)
 - **顶部双 Tab 切换**：`AI 临床决策工作台` | `医学知识库管理 (RAG)`。
 - **AI 临床决策工作台（左栏 4 列临床上下文 + 右栏 8 列 Perplexity 风格对话与报告区）**：
+  - **创面级会话隔离**：左栏按当前创面独立加载历史 `t_ai_session`（支持轻量切换同创面会话与「新建对话」），同创面连续提问绑定专属 `aiSessionId`，快速切换患者/创面时通过 `key` 重建 + 单调 `generationRef` + `AbortController` 立即取消旧流并丢弃过期响应。
   - **顶部常驻 `AiPipelineTracker`（Verify-Before-Emit 实时进度条 + 完成后自动收起）**：
     - 分析进行中时，随 SSE `stage` 事件逐节点亮起并显示耗时；**回答输出完成 (`done`) 后，自动将过程步骤条与校验/引用详情收起为单行紧凑状态胶囊**（如 `✅ 一致性校验通过 · 耗时 2.4s · 3 篇文献 [展开过程与引用]`），避免页面状态信息过多、突出临床正文与图表。
   - **Perplexity 风格回答卡片结构**（自上而下，层次极清晰）：
@@ -182,7 +183,9 @@
     4. **内嵌交互式 ECharts 图表区**：根据后端返回的 `charts` Spec 直接在回答内渲染趋势/愈合预测图，支持全屏放大与导出 PNG。
   - **底部提问区**：预置 4 个高价值临床快捷提问胶囊（“评估近 24h 感染风险趋势”、“预测创面愈合周期与 LACS 释药状态”、“解释换贴片后 ROS 变化原因”、“生成完整结构化 AI 诊断报告”）。
 - **医学知识库管理 Tab (`RAG`)**：
-  - 展示 `t_knowledge_doc` 列表（来源类型、证据等级、分块数、索引状态、`Hybrid / BM25-Only` 当前检索模式指示），支持拖拽上传 PDF/MD/DOCX 新文献与内置「检索效果调试框」（输入关键词即可查看命中的 Child/Parent 原文片段与 RRF/Rerank 分数）。
+  - 展示 `t_knowledge_doc` 列表（中英文标题、收藏夹、来源类型、证据等级、内容完整度、分块数、索引状态、`Hybrid / BM25-Only` 当前检索模式指示与回收站管理）；
+  - 复用统一本地上传入口自动路由单篇（PDF/MD/DOCX，支持题录/摘要二次确认原地升级）与批量导入（多 PDF / ZIP / MedCite 导出包 / Excel 清单，支持 2MB 分片上传、后台任务条、`BatchImportModal` 预览筛选及明确身份冲突对比纠偏/改绑/重验）；
+  - 集成 PubMed 检索导入弹窗（15s AI 检索式转换、异步三态开放全文核验与三模式入库、题录/摘要一键升级）与跨语言「检索效果调试框」（展示中文原词、英文转换词、真实检索模式、召回来源与按文献聚合的命中片段）。
 
 ---
 
