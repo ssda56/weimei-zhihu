@@ -1,4 +1,4 @@
-"""ORM entities for 微酶智护 (`weimei_db` — 21 canonical clinical, IoT, AI & RAG tables)."""
+"""ORM entities for 微酶智护 (`weimei_db` — 22 canonical clinical, IoT, AI & RAG tables)."""
 
 from datetime import datetime
 from typing import Any
@@ -750,6 +750,8 @@ class RagImportSession(Base):
     request_key: Mapped[str | None] = mapped_column(String(128))
     status: Mapped[str] = mapped_column(String(24), index=True)
     expires_at: Mapped[datetime] = mapped_column(DateTime, index=True)
+    lease_owner: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
+    lease_expires_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True, index=True)
     data: Mapped[dict[str, Any]] = mapped_column(JSON)
 
 
@@ -761,3 +763,15 @@ class RagImportItem(Base):
     item_id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=False)
     status: Mapped[str] = mapped_column(String(24), index=True)
     data: Mapped[dict[str, Any]] = mapped_column(JSON)
+
+
+class RagImportChunk(Base):
+    __tablename__ = "t_rag_import_chunk"
+    session_uid: Mapped[str] = mapped_column(
+        ForeignKey("t_rag_import_session.uid", ondelete="CASCADE"), primary_key=True
+    )
+    file_index: Mapped[int] = mapped_column(Integer, primary_key=True)
+    chunk_index: Mapped[int] = mapped_column(Integer, primary_key=True)
+    size_bytes: Mapped[int] = mapped_column(Integer, nullable=False)
+    sha256: Mapped[str] = mapped_column(String(64), nullable=False)
+    received_at: Mapped[datetime] = mapped_column(DateTime, nullable=False, default=now_mysql_naive)

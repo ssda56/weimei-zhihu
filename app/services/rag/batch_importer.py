@@ -4,23 +4,27 @@ import asyncio
 import hashlib
 import re
 import shutil
+import time
 from datetime import timedelta
 from difflib import SequenceMatcher
 from pathlib import Path, PureWindowsPath
 from typing import Any, Literal
 from uuid import uuid4
+from weakref import WeakValueDictionary
 
 import httpx
 import structlog
 from fastapi import HTTPException, UploadFile
 from pydantic import BaseModel, Field
-from sqlalchemy import func, select
+from sqlalchemy import delete, func, or_, select, update
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm.attributes import flag_modified
 
 from app.core.config import Settings
 from app.core.database import DatabaseManager
 from app.core.security import TokenPayload, UserRole
 from app.models import KnowledgeDoc as Doc
+from app.models import RagImportChunk as Chunk
 from app.models import RagImportItem as Item
 from app.models import RagImportSession as Batch
 from app.models.base import now_mysql_naive
@@ -106,14 +110,40 @@ ACTIVE = {"QUEUED", "RUNNING"}
 REJECT = {"DUPLICATE_IN_LIBRARY", "DUPLICATE_IN_BATCH", "PARSE_FAILED"}
 
 
+PARSE_STAGE_LABELS = {
+    "ASSEMBLING": "正在组装上传分片",
+    "EXTRACTING": "正在解压上传文件",
+    "PARSING_EXCEL": "正在解析文献清单",
+    "PROBING_PDF": "正在逐篇解析 PDF",
+    "MATCHING": "正在匹配文献与附件",
+    "DEDUPLICATING": "正在执行身份与重复校验",
+    "AWAITING_CONFIRM": "等待人工确认预览结果",
+}
+
+
+def parse_progress(stage: str, completed: int = 0, total: int = 0) -> Row:
+    return {
+        "stage": stage,
+        "label": PARSE_STAGE_LABELS[stage],
+        "completed": max(0, min(completed, total)) if total else max(0, completed),
+        "total": max(0, total),
+    }
+
+
 def check(ok: bool, message: str, code: int = 422) -> None:
     if not ok:
         raise HTTPException(code, message)
 
 
-def assemble(
-    folder: Path, files: list[Row], s: Settings
-) -> tuple[str, list[Row], list[tuple[str, Path]]]:
+_upload_locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
+
+
+def _upload_lock(uid: str) -> asyncio.Lock:
+    hold = _upload_locks.setdefault(uid, asyncio.Lock())
+    return hold
+
+
+def merge_upload_files(folder: Path, files: list[Row]) -> list[tuple[str, Path]]:
     paths = []
     for f in files:
         idx = f["file_index"]
@@ -127,7 +157,13 @@ def assemble(
         ):
             raise ValueError("文件校验失败")
         paths.append((f["filename"], path))
-    return unpack(paths, folder, s)
+    return paths
+
+
+def assemble(
+    folder: Path, files: list[Row], s: Settings
+) -> tuple[str, list[Row], list[tuple[str, Path]]]:
+    return unpack(merge_upload_files(folder, files), folder, s)
 
 
 _CONFLICT_PREVIEW_STATUS = {
@@ -268,6 +304,60 @@ class BatchImportManager:
         self.tasks: dict[str, asyncio.Task[None]] = {}
         self.transport: httpx.AsyncBaseTransport | None = None
         self.stopping = False
+        self.worker_id = f"worker-{uuid4().hex}"
+        self._cleanup_stop = asyncio.Event()
+        self._cleanup_task: asyncio.Task[None] | None = None
+
+    def _lease_deadline(self):
+        return now_mysql_naive() + timedelta(seconds=self.s.rag_batch_lease_seconds)
+
+    def _lease_available(self, now):
+        return or_(
+            Batch.lease_owner.is_(None),
+            Batch.lease_owner == self.worker_id,
+            Batch.lease_expires_at.is_(None),
+            Batch.lease_expires_at <= now,
+        )
+
+    async def _claim(self, uid: str, allowed: tuple[str, ...], target: str | None) -> bool:
+        now = now_mysql_naive()
+        values: dict[str, Any] = {
+            "lease_owner": self.worker_id,
+            "lease_expires_at": now + timedelta(seconds=self.s.rag_batch_lease_seconds),
+        }
+        if target is not None:
+            values["status"] = target
+        async with self.db.sessionmaker() as db:
+            result = await db.execute(
+                update(Batch)
+                .where(Batch.uid == uid, Batch.status.in_(allowed), self._lease_available(now))
+                .values(**values)
+            )
+            await db.commit()
+            return bool(getattr(result, "rowcount", 0))
+
+    async def _renew(self, uid: str, allowed: tuple[str, ...] | None = None) -> bool:
+        now = now_mysql_naive()
+        stmt = update(Batch).where(Batch.uid == uid, Batch.lease_owner == self.worker_id)
+        if allowed is not None:
+            stmt = stmt.where(Batch.status.in_(allowed))
+        async with self.db.sessionmaker() as db:
+            result = await db.execute(
+                stmt.values(
+                    lease_expires_at=now + timedelta(seconds=self.s.rag_batch_lease_seconds)
+                )
+            )
+            await db.commit()
+            return bool(getattr(result, "rowcount", 0))
+
+    async def _release_lease(self, uid: str) -> None:
+        async with self.db.sessionmaker() as db:
+            await db.execute(
+                update(Batch)
+                .where(Batch.uid == uid, Batch.lease_owner == self.worker_id)
+                .values(lease_owner=None, lease_expires_at=None)
+            )
+            await db.commit()
 
     def folder(self, uid: str) -> Path:
         return self.s.rag_batch_tmp_dir / uid
@@ -298,8 +388,34 @@ class BatchImportManager:
                 db.add(obj)
             await db.commit()
 
-    def view(self, b: Batch, items: list[Item] | None = None) -> Row:
+    async def view(self, b: Batch, items: list[Item] | None = None) -> Row:
+        async with self.db.sessionmaker() as db:
+            chunk_rows = (
+                await db.execute(
+                    select(Chunk.file_index, Chunk.chunk_index).where(Chunk.session_uid == b.uid)
+                )
+            ).all()
+        received: dict[int, list[int]] = {}
+        for file_index, chunk_index in chunk_rows:
+            received.setdefault(int(file_index), []).append(int(chunk_index))
         data = {k: v for k, v in b.data.items() if not k.startswith("_")}
+        data["files"] = [
+            {**file, "received_chunks": sorted(received.get(int(file.get("file_index", 0)), []))}
+            for file in data.get("files", [])
+        ]
+        summary = data.get("summary") or {}
+        data.setdefault("total_items", int(summary.get("total") or 0))
+        for key in (
+            "selected_items",
+            "completed_items",
+            "imported_count",
+            "upgraded_count",
+            "skipped_count",
+            "failed_count",
+        ):
+            data.setdefault(key, 0)
+        data.setdefault("parse_progress", None)
+        data.setdefault("retry_target", None)
         return dict(
             **data,
             session_uid=b.uid,
@@ -327,9 +443,10 @@ class BatchImportManager:
             batches = await db.scalars(
                 q.order_by(Batch.expires_at.desc()).offset((page - 1) * page_size).limit(page_size)
             )
-            return dict(
-                total=total, items=[self.view(b) for b in batches], page=page, page_size=page_size
-            )
+            views = []
+            for batch in batches:
+                views.append(await self.view(batch))
+            return dict(total=total, items=views, page=page, page_size=page_size)
 
     async def start(self, user: TokenPayload, req: StartBatch) -> Row:
         s = self.s
@@ -373,17 +490,21 @@ class BatchImportManager:
                     )
                     if old:
                         check(old.data["_request"] == req.model_dump(), "幂等键已用于其他文件", 409)
-                        return self.view(old)
+                        return await self.view(old)
             data = dict(
                 source_kind=req.source_kind,
                 files=files,
                 chunk_size=size,
                 summary={},
+                total_items=0,
+                selected_items=0,
                 completed_items=0,
                 imported_count=0,
                 upgraded_count=0,
                 skipped_count=0,
                 failed_count=0,
+                parse_progress=None,
+                retry_target=None,
                 _request=req.model_dump(),
                 _name=user.full_name,
             )
@@ -397,7 +518,7 @@ class BatchImportManager:
             )
             self.folder(b.uid).mkdir(parents=True)
             await self.save(b)
-            return self.view(b)
+            return await self.view(b)
 
     async def chunk(
         self,
@@ -408,19 +529,27 @@ class BatchImportManager:
         part: UploadFile,
         checksum: str | None,
     ) -> Row:
-        async with self.lock:
+        async with _upload_lock(uid):
             b = await self.get(uid, owner)
-            check(b.status == "UPLOADING" and b.expires_at > now_mysql_naive(), "上传已关闭", 409)
+            check(
+                b.status == "UPLOADING" and b.expires_at > now_mysql_naive(),
+                "上传已关闭",
+                409,
+            )
             files = b.data["files"]
             check(0 <= file_index < len(files), "文件编号错误")
             f = files[file_index]
             check(0 <= index < f["total_chunks"], "分片编号错误")
             size = b.data["chunk_size"]
             expected = min(size, f["size_bytes"] - index * size)
+            async with self.db.sessionmaker() as db:
+                already = await db.get(Chunk, (uid, file_index, index)) is not None
+            if already:
+                return await self.view(b)
             target = self.folder(uid) / f"{file_index}-{index}"
-            tmp = target.with_suffix(".part")
+            tmp = target.with_name(f"{target.name}.{uuid4().hex}.part")
 
-            def store() -> None:
+            def store() -> str:
                 h = hashlib.sha256()
                 try:
                     with tmp.open("wb") as out:
@@ -434,85 +563,230 @@ class BatchImportManager:
                             "分片校验失败",
                         )
                     tmp.replace(target)
+                    return h.hexdigest()
                 finally:
                     tmp.unlink(missing_ok=True)
 
-            await run_blocking(store)
-            f["received_chunks"] = sorted(set(f["received_chunks"]) | {index})
-            await self.save(b)
-            return self.view(b)
-
-    async def finalize(self, owner: int, uid: str) -> Row:
-        async with self.lock:
-            b = await self.get(uid, owner)
-            if b.status == "PREVIEW":
-                return self.view(b, await self.items(uid))
-            check(
-                b.status == "UPLOADING" and b.expires_at > now_mysql_naive(),
-                "任务状态不允许解析",
-                409,
-            )
-            check(
-                all(len(f["received_chunks"]) == f["total_chunks"] for f in b.data["files"]),
-                "分片不完整",
-            )
-            b.status = "PARSING"
-            await self.save(b)
-        try:
-            kind, rows, pdfs = await run_blocking(
-                assemble, self.folder(uid), b.data["files"], self.s
-            )
-
-            async def probe(name: str, path: Path) -> Row:
-                async with self.parse_slots:
-                    return await run_blocking(probe_pdf, path, name, self.s)
-
-            parsed = await asyncio.gather(*(probe(*p) for p in pdfs))
-            attachment_states = list(parsed)
-            rows = await run_blocking(match, rows, attachment_states)
-            check(len(rows) <= self.s.rag_batch_max_files, "文献数量超限")
-            async with self.db.sessionmaker() as db:
-                docs = (
-                    await db.execute(
-                        select(
-                            Doc.id,
-                            Doc.title,
-                            Doc.file_sha256,
-                            Doc.pmid,
-                            Doc.doi_normalized,
-                            Doc.content_scope,
-                            Doc.is_deleted,
-                            Doc.pmcid,
+            sha256 = await run_blocking(store)
+            try:
+                async with self.db.sessionmaker() as db:
+                    db.add(
+                        Chunk(
+                            session_uid=uid,
+                            file_index=file_index,
+                            chunk_index=index,
+                            size_bytes=expected,
+                            sha256=sha256,
+                            received_at=now_mysql_naive(),
                         )
                     )
-                ).all()
-            await run_blocking(preview, rows, list(docs))
-            attachments = public_attachments(attachment_states, rows)
-            for row in rows:
-                row["available_attachments"] = attachments
-            items = [
-                Item(session_uid=uid, item_id=i, status="PREVIEW", data=r)
-                for i, r in enumerate(rows, 1)
-            ]
-            summary = {
-                status.lower(): sum(r["preview_status"] == status for r in rows)
-                for status in PREVIEWS
-            }
-            b.data.update(
-                summary=dict(total=len(rows), **summary),
-                source_kind=kind,
-                attachments=attachments,
-                _attachments=attachment_states,
+                    await db.commit()
+            except IntegrityError:
+                # Concurrent duplicate delivery is idempotent: the first durable row wins.
+                pass
+            return await self.view(b)
+
+    async def _set_parse_progress(
+        self, uid: str, stage: str, completed: int = 0, total: int = 0
+    ) -> None:
+        async with self.db.sessionmaker() as db:
+            b = await db.get(Batch, uid)
+            if b is None or b.lease_owner != self.worker_id:
+                return
+            b.data = {**b.data, "parse_progress": parse_progress(stage, completed, total)}
+            flag_modified(b, "data")
+            await db.commit()
+
+    async def _reset_for_parse(self, uid: str, total_chunks: int) -> None:
+        async with self.db.sessionmaker() as db:
+            b = await db.get(Batch, uid)
+            if b is None or b.lease_owner != self.worker_id:
+                return
+            data = dict(b.data)
+            data.update(
+                parse_progress=parse_progress("ASSEMBLING", 0, total_chunks),
+                retry_target=None,
+                error="",
+                total_items=0,
+                selected_items=0,
+                completed_items=0,
+                imported_count=0,
+                upgraded_count=0,
+                skipped_count=0,
+                failed_count=0,
+                summary={},
             )
-            b.status = "PREVIEW"
-            await self.save(b, *items)
-            return self.view(b, items)
-        except BaseException as exc:
-            b.status = "UPLOADING"
-            await self.save(b)
-            if isinstance(exc, Exception):
-                raise HTTPException(422, "文献包校验失败，请检查格式、大小及文件完整性") from exc
+            data.pop("attachments", None)
+            data.pop("_attachments", None)
+            b.data = data
+            flag_modified(b, "data")
+            await db.execute(delete(Item).where(Item.session_uid == uid))
+            await db.commit()
+
+    async def _chunks_complete(self, uid: str, files: list[Row]) -> bool:
+        async with self.db.sessionmaker() as db:
+            rows = (
+                await db.execute(
+                    select(Chunk.file_index, Chunk.chunk_index, Chunk.size_bytes).where(
+                        Chunk.session_uid == uid
+                    )
+                )
+            ).all()
+        found = {
+            (int(file_index), int(chunk_index)): int(size) for file_index, chunk_index, size in rows
+        }
+        for file_index, f in enumerate(files):
+            indices = range(int(f["total_chunks"]))
+            if any((file_index, i) not in found for i in indices):
+                return False
+            if sum(found[(file_index, i)] for i in indices) != int(f["size_bytes"]):
+                return False
+        return True
+
+    async def finalize(self, owner: int, uid: str) -> Row:
+        b = await self.get(uid, owner)
+        if b.status in {"PARSING", "PREVIEW"}:
+            return await self.view(b, await self.items(uid))
+        check(b.expires_at > now_mysql_naive(), "任务状态不允许解析", 409)
+        if b.status == "FAILED" and b.data.get("retry_target") != "PARSING":
+            check(False, "任务状态不允许解析", 409)
+        check(b.status in {"UPLOADING", "FAILED"}, "任务状态不允许解析", 409)
+        files = b.data.get("files", [])
+        check(await self._chunks_complete(uid, files), "分片不完整")
+        allowed = ("UPLOADING",) if b.status == "UPLOADING" else ("FAILED",)
+        if not await self._claim(uid, allowed, "PARSING"):
+            latest = await self.get(uid, owner)
+            if latest.status in {"PARSING", "PREVIEW"}:
+                return await self.view(latest, await self.items(uid))
+            check(False, "任务状态不允许解析", 409)
+        await self._reset_for_parse(uid, sum(int(f["total_chunks"]) for f in files))
+        latest = await self.get(uid, owner)
+        response = await self.view(latest, await self.items(uid))
+        self.schedule_parse(uid)
+        return response
+
+    async def _mark_parse_failed(self, uid: str) -> None:
+        async with self.db.sessionmaker() as db:
+            b = await db.get(Batch, uid)
+            if b is None or b.lease_owner != self.worker_id or b.status != "PARSING":
+                return
+            b.status = "FAILED"
+            data = dict(b.data)
+            data.update(
+                parse_progress=None,
+                retry_target="PARSING",
+                error="文献包校验失败，请检查格式、大小及文件完整性",
+            )
+            b.data = data
+            flag_modified(b, "data")
+            await db.commit()
+
+    async def _parse_session(self, uid: str) -> None:
+        async with self.db.sessionmaker() as db:
+            b = await db.get(Batch, uid)
+        if b is None or b.status != "PARSING" or b.lease_owner != self.worker_id:
+            return
+        if not await self._renew(uid, ("PARSING",)):
+            return
+        files = b.data["files"]
+        total_chunks = sum(int(f["total_chunks"]) for f in files)
+        await self._set_parse_progress(uid, "ASSEMBLING", 0, total_chunks)
+        paths = await run_blocking(merge_upload_files, self.folder(uid), files)
+        await self._set_parse_progress(uid, "ASSEMBLING", total_chunks, total_chunks)
+        await self._set_parse_progress(uid, "EXTRACTING", 0, len(paths))
+        kind, rows, pdfs = await run_blocking(unpack, paths, self.folder(uid), self.s)
+        await self._set_parse_progress(uid, "PARSING_EXCEL", 0, len(pdfs))
+        await self._set_parse_progress(uid, "PROBING_PDF", 0, len(pdfs))
+        parsed = []
+        for index, (name, path) in enumerate(pdfs, 1):
+            if not await self._renew(uid, ("PARSING",)):
+                return
+            async with self.parse_slots:
+                result = await run_blocking(probe_pdf, path, name, self.s)
+            parsed.append(result)
+            await self._set_parse_progress(uid, "PROBING_PDF", index, len(pdfs))
+        if not await self._renew(uid, ("PARSING",)):
+            return
+        await self._set_parse_progress(uid, "MATCHING", 0, len(pdfs))
+        attachment_states = list(parsed)
+        rows = await run_blocking(match, rows, attachment_states)
+        check(len(rows) <= self.s.rag_batch_max_files, "文献数量超限")
+        await self._set_parse_progress(uid, "DEDUPLICATING", 0, len(rows))
+        async with self.db.sessionmaker() as db:
+            docs = (
+                await db.execute(
+                    select(
+                        Doc.id,
+                        Doc.title,
+                        Doc.file_sha256,
+                        Doc.pmid,
+                        Doc.doi_normalized,
+                        Doc.content_scope,
+                        Doc.is_deleted,
+                        Doc.pmcid,
+                    )
+                )
+            ).all()
+        await run_blocking(preview, rows, list(docs))
+        attachments = public_attachments(attachment_states, rows)
+        for row in rows:
+            row["available_attachments"] = attachments
+        summary = {
+            status.lower(): sum(r["preview_status"] == status for r in rows) for status in PREVIEWS
+        }
+        if not await self._renew(uid, ("PARSING",)):
+            return
+        async with self.db.sessionmaker() as db:
+            current = await db.get(Batch, uid)
+            if (
+                current is None
+                or current.status != "PARSING"
+                or current.lease_owner != self.worker_id
+            ):
+                return
+            current.data = {
+                **current.data,
+                **{
+                    "summary": dict(total=len(rows), **summary),
+                    "source_kind": kind,
+                    "attachments": attachments,
+                    "_attachments": attachment_states,
+                    "parse_progress": parse_progress("AWAITING_CONFIRM", len(rows), len(rows)),
+                    "retry_target": None,
+                    "error": "",
+                    "total_items": len(rows),
+                    "selected_items": 0,
+                    "completed_items": 0,
+                    "imported_count": 0,
+                    "upgraded_count": 0,
+                    "skipped_count": 0,
+                    "failed_count": 0,
+                },
+            }
+            current.status = "PREVIEW"
+            flag_modified(current, "data")
+            await db.execute(delete(Item).where(Item.session_uid == uid))
+            for i, row in enumerate(rows, 1):
+                db.add(Item(session_uid=uid, item_id=i, status="PREVIEW", data=row))
+            await db.commit()
+
+    def schedule_parse(self, uid: str) -> None:
+        task = asyncio.create_task(self.guarded_parse(uid))
+        self.tasks[uid] = task
+        task.add_done_callback(
+            lambda t: self.tasks.pop(uid, None) if self.tasks.get(uid) == t else None
+        )
+
+    async def guarded_parse(self, uid: str) -> None:
+        try:
+            await self._parse_session(uid)
+        except asyncio.CancelledError:
             raise
+        except Exception as exc:
+            structlog.get_logger().warning("batch_parse_failed", error_type=type(exc).__name__)
+            await self._mark_parse_failed(uid)
+        finally:
+            await self._release_lease(uid)
 
     async def patch_item(self, owner: int, uid: str, item_id: int, patch: ItemPatch) -> Row:
         async with self.lock:
@@ -663,11 +937,13 @@ class BatchImportManager:
             }
             b.data["summary"] = dict(total=len(items), **summary)
             await self.save(b, *items)
-            return self.view(b, items)
+            return await self.view(b, items)
 
     async def submit(self, owner: int, uid: str, req: SubmitBatch | None) -> Row:
         async with self.lock:
             b = await self.get(uid, owner)
+            if req is None and b.status == "FAILED" and b.data.get("retry_target") == "PARSING":
+                return await self.finalize(owner, uid)
             check(
                 b.expires_at > now_mysql_naive()
                 and (b.status == "PREVIEW" if req else b.status in {"FAILED", "COMPLETED"}),
@@ -724,11 +1000,16 @@ class BatchImportManager:
             if not any(i.status == "QUEUED" for i in items) and blocked_identity:
                 raise HTTPException(422, "所选条目存在身份冲突，未导入")
             check(any(i.status == "QUEUED" for i in items), "没有可导入的条目", 409)
+            b.data["selected_items"] = sum(bool(item.data.get("selected")) for item in items)
+            b.data["total_items"] = int((b.data.get("summary") or {}).get("total") or len(items))
+            b.data["parse_progress"] = None
+            b.data["retry_target"] = None
             b.status = "QUEUED"
             self.counts(b, items)
             await self.save(b, *items)
+            response = await self.view(b, items)
             self.schedule(uid)
-            return self.view(b, items)
+            return response
 
     def counts(self, b: Batch, items: list[Item]) -> None:
         n = 0
@@ -737,6 +1018,8 @@ class BatchImportManager:
             b.data[state.lower() + "_count"] = count
             n += count
         b.data["completed_items"] = n
+        if "total_items" not in b.data:
+            b.data["total_items"] = int((b.data.get("summary") or {}).get("total") or len(items))
 
     async def one(self, b: Batch, d: Row) -> str:
         if d.get("recovering"):
@@ -918,7 +1201,12 @@ class BatchImportManager:
                 b = await db.get(Batch, uid)
                 if b and b.status in ACTIVE:
                     b.status = "FAILED"
-                    b.data = {**b.data, "error": "批次处理异常，请重试"}
+                    b.data = {
+                        **b.data,
+                        "error": "批次处理异常，请重试",
+                        "parse_progress": None,
+                        "retry_target": "IMPORT",
+                    }
                     for item in await self.items(uid):
                         if item.status in ACTIVE:
                             item.status = "FAILED"
@@ -928,53 +1216,74 @@ class BatchImportManager:
 
     async def run(self, uid: str) -> None:
         async with self.worker:
-            async with self.db.sessionmaker() as db:
-                b = await db.get(Batch, uid)
-            if not b or b.status not in ACTIVE:
+            if not await self._claim(uid, ("QUEUED", "RUNNING"), "RUNNING"):
                 return
-            items = await self.items(uid)
-            pending = []
-            b.status = "RUNNING"
-            await self.save(b)
-            for i in items:
-                if i.status in {"IMPORTED", "UPGRADED"}:
-                    pending.append(i)
-                if i.status not in ACTIVE:
-                    continue
-                if self.stopping:
+            try:
+                async with self.db.sessionmaker() as db:
+                    b = await db.get(Batch, uid)
+                if not b or b.status != "RUNNING" or b.lease_owner != self.worker_id:
                     return
-                i.status = "RUNNING"
-                await self.save(b, i)
-                try:
-                    i.status = await self.one(b, i.data)
-                except Exception as exc:
-                    structlog.get_logger().warning(
-                        "batch_item_failed", item_id=i.item_id, kind=type(exc).__name__
+                items = await self.items(uid)
+                pending = []
+                for i in items:
+                    if i.status in {"IMPORTED", "UPGRADED"}:
+                        pending.append(i)
+                    if i.status not in ACTIVE:
+                        continue
+                    if self.stopping:
+                        return
+                    if not await self._renew(uid, ("RUNNING",)):
+                        return
+                    b.lease_expires_at = now_mysql_naive() + timedelta(
+                        seconds=self.s.rag_batch_lease_seconds
                     )
-                    i.data.update(error="文献处理失败，请核对文件或稍后重试", retryable=True)
-                    i.status = "FAILED"
-                self.counts(b, items)
-                await self.save(b, i)
-                pending.append(i)
-                if len(pending) >= self.s.rag_batch_bm25_flush_interval:
+                    i.status = "RUNNING"
+                    await self.save(b, i)
+                    try:
+                        i.status = await self.one(b, i.data)
+                    except Exception as exc:
+                        structlog.get_logger().warning(
+                            "batch_item_failed", item_id=i.item_id, kind=type(exc).__name__
+                        )
+                        i.data.update(error="文献处理失败，请核对文件或稍后重试", retryable=True)
+                        i.status = "FAILED"
+                    self.counts(b, items)
+                    await self.save(b, i)
+                    pending.append(i)
+                    if len(pending) >= self.s.rag_batch_bm25_flush_interval:
+                        await self.flush(pending)
+                        pending.clear()
+                if pending:
                     await self.flush(pending)
-                    pending.clear()
-            if pending:
-                await self.flush(pending)
-            b.status = "FAILED" if b.data["failed_count"] else "COMPLETED"
-            await self.save(b)
-            if b.status == "COMPLETED":
-                await self.clean(uid)
+                await self._renew(uid, ("RUNNING",))
+                b.lease_expires_at = now_mysql_naive() + timedelta(
+                    seconds=self.s.rag_batch_lease_seconds
+                )
+                b.status = "FAILED" if b.data["failed_count"] else "COMPLETED"
+                b.data["parse_progress"] = None
+                b.data["retry_target"] = "IMPORT" if b.status == "FAILED" else None
+                await self.save(b)
+                if b.status == "COMPLETED":
+                    await self.clean(uid)
+            finally:
+                await self._release_lease(uid)
 
     async def cancel(self, owner: int, uid: str) -> Row:
         async with self.lock:
             b = await self.get(uid, owner)
-            check(b.status in ACTIVE | {"PREVIEW", "UPLOADING", "FAILED"}, "当前任务不能取消", 409)
+            check(
+                b.status in ACTIVE | {"PARSING", "PREVIEW", "UPLOADING", "FAILED"},
+                "当前任务不能取消",
+                409,
+            )
             if task := self.tasks.get(uid):
                 task.cancel()
                 await asyncio.gather(task, return_exceptions=True)
                 b = await self.get(uid, owner)
             b.status = "CANCELLED"
+            b.lease_owner = None
+            b.lease_expires_at = None
+            b.data = {**b.data, "parse_progress": None, "retry_target": None}
             items = await self.items(uid)
             for i in items:
                 if i.status in ACTIVE:
@@ -983,32 +1292,140 @@ class BatchImportManager:
             await self.clean(uid)
             if any(i.status in {"IMPORTED", "UPGRADED"} for i in items):
                 await self.flush(items)
-            return self.view(b, items)
+            return await self.view(b, items)
+
+    async def cleanup_expired(self) -> list[str]:
+        """Expire only overdue sessions with no live lease, then remove safe temp dirs."""
+        now = now_mysql_naive()
+        expired: list[str] = []
+        async with self.db.sessionmaker() as db:
+            rows = list((await db.scalars(select(Batch).where(Batch.expires_at <= now))).all())
+            for b in rows:
+                if b.status in {"COMPLETED", "CANCELLED", "EXPIRED"}:
+                    continue
+                if (
+                    b.lease_owner is not None
+                    and b.lease_expires_at is not None
+                    and b.lease_expires_at > now
+                ):
+                    continue
+                result = await db.execute(
+                    update(Batch)
+                    .where(
+                        Batch.uid == b.uid,
+                        Batch.expires_at <= now,
+                        or_(
+                            Batch.lease_owner.is_(None),
+                            Batch.lease_expires_at.is_(None),
+                            Batch.lease_expires_at <= now,
+                        ),
+                    )
+                    .values(status="EXPIRED", lease_owner=None, lease_expires_at=None)
+                )
+                if getattr(result, "rowcount", 0):
+                    expired.append(b.uid)
+            await db.commit()
+            all_uids = set((await db.scalars(select(Batch.uid))).all())
+        for uid in set(expired):
+            try:
+                await self.clean(uid)
+            except Exception as exc:
+                structlog.get_logger().warning(
+                    "batch_cleanup_failed", scope="session", error_type=type(exc).__name__
+                )
+        root = self.s.rag_batch_tmp_dir
+        try:
+            entries = list(root.iterdir()) if root.is_dir() else []
+        except OSError as exc:
+            structlog.get_logger().warning(
+                "batch_cleanup_failed", scope="scan", error_type=type(exc).__name__
+            )
+            return expired
+        cutoff = time.time() - self.s.rag_batch_session_ttl_hours * 3600
+        root_resolved = root.resolve()
+        for candidate in entries:
+            if candidate.name in all_uids or candidate.is_symlink():
+                continue
+            try:
+                if not candidate.is_dir() or candidate.resolve().parent != root_resolved:
+                    continue
+                if candidate.stat().st_mtime >= cutoff:
+                    continue
+                await run_blocking(shutil.rmtree, candidate)
+            except OSError as exc:
+                structlog.get_logger().warning(
+                    "batch_cleanup_failed", scope="orphan", error_type=type(exc).__name__
+                )
+        return expired
+
+    async def cleanup_loop(self) -> None:
+        while not self._cleanup_stop.is_set():
+            try:
+                await self.cleanup_expired()
+            except Exception as exc:
+                structlog.get_logger().warning(
+                    "batch_cleanup_failed", error_type=type(exc).__name__
+                )
+            try:
+                await asyncio.wait_for(
+                    self._cleanup_stop.wait(), timeout=self.s.rag_batch_cleanup_interval_seconds
+                )
+            except TimeoutError:
+                continue
+            break
+
+    def start_cleanup(self) -> None:
+        if self._cleanup_task is None or self._cleanup_task.done():
+            self._cleanup_task = asyncio.create_task(self.cleanup_loop())
 
     async def recover(self) -> None:
+        await self.cleanup_expired()
+        now = now_mysql_naive()
         async with self.db.sessionmaker() as db:
-            batches = list(await db.scalars(select(Batch)))
+            batches = list(
+                await db.scalars(
+                    select(Batch).where(Batch.status.in_(("PARSING", "QUEUED", "RUNNING")))
+                )
+            )
+        to_parse: list[str] = []
+        to_run: list[str] = []
         for b in batches:
-            if b.expires_at <= now_mysql_naive():
-                if b.status not in {"COMPLETED", "CANCELLED"}:
-                    b.status = "EXPIRED"
-                    await self.save(b)
-                await self.clean(b.uid)
-            elif b.status in ACTIVE:
-                items = await self.items(b.uid)
-                for i in items:
-                    if i.status == "RUNNING":
-                        i.data["recovering"] = True
-                        i.status = "QUEUED"
-                b.status = "QUEUED"
-                await self.save(b, *items)
-                self.schedule(b.uid)
-            elif b.status == "PARSING":
-                b.status = "UPLOADING"
-                await self.save(b)
-            elif b.status in {"CANCELLED", "COMPLETED"}:
-                await self.clean(b.uid)
+            if (
+                b.lease_owner is not None
+                and b.lease_expires_at is not None
+                and b.lease_expires_at > now
+            ):
+                continue
+            if b.status == "PARSING":
+                if await self._claim(b.uid, ("PARSING",), None):
+                    await self._reset_for_parse(
+                        b.uid, sum(int(f["total_chunks"]) for f in b.data.get("files", []))
+                    )
+                    to_parse.append(b.uid)
+            elif await self._claim(b.uid, ("QUEUED", "RUNNING"), "QUEUED"):
+                async with self.db.sessionmaker() as db:
+                    current = await db.get(Batch, b.uid)
+                    if current is None or current.lease_owner != self.worker_id:
+                        continue
+                    for item in await db.scalars(
+                        select(Item).where(Item.session_uid == b.uid).order_by(Item.item_id)
+                    ):
+                        if item.status == "RUNNING":
+                            item.data = {**item.data, "recovering": True}
+                            item.status = "QUEUED"
+                            flag_modified(item, "data")
+                    current.data = {**current.data, "parse_progress": None}
+                    flag_modified(current, "data")
+                    await db.commit()
+                to_run.append(b.uid)
+        for uid in to_parse:
+            self.schedule_parse(uid)
+        for uid in to_run:
+            self.schedule(uid)
 
     async def close(self) -> None:
         self.stopping = True
+        self._cleanup_stop.set()
+        if self._cleanup_task is not None:
+            await asyncio.gather(self._cleanup_task, return_exceptions=True)
         await asyncio.gather(*self.tasks.values(), return_exceptions=True)

@@ -86,6 +86,8 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         monitor.start()
     try:
         await app.state.batch_imports.recover()
+        if settings.app_env != "test":
+            app.state.batch_imports.start_cleanup()
         yield
     finally:
         await monitor.close()

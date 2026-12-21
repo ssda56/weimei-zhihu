@@ -53,6 +53,10 @@ class Settings(BaseSettings):
     rag_batch_parse_concurrency: int = Field(default=2, gt=0)
     rag_batch_session_ttl_hours: int = Field(default=24, gt=0)
     rag_batch_bm25_flush_interval: int = Field(default=10, gt=0)
+    rag_batch_cleanup_interval_seconds: float = Field(default=600.0, gt=0)
+    rag_batch_lease_seconds: float = Field(default=120.0, gt=0)
+    rag_pdf_parse_timeout_seconds: float = Field(default=15.0, gt=0)
+    rag_pdf_max_chars: int = Field(default=1_000_000, gt=0)
     # NCBI literature search and import
     ncbi_api_key: str | None = Field(default=None, repr=False)
     ncbi_email: str | None = None

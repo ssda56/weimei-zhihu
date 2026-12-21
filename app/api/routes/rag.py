@@ -580,7 +580,7 @@ async def list_imports(
 @_batches.get("/{session_uid}")
 async def get_import(session_uid: str, doctor: Doctor, manager: Manager) -> Row:
     b = await manager.get(session_uid, doctor.user_id)
-    return manager.view(b, await manager.items(b.uid))
+    return await manager.view(b, await manager.items(b.uid))
 
 
 @_batches.put("/{session_uid}/chunks/{chunk_index}")
