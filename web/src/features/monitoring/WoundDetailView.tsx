@@ -11,6 +11,7 @@ import {
   FileText,
   History,
   Layers,
+  Loader2,
   Plus,
   RefreshCw,
   Ruler,
@@ -19,6 +20,7 @@ import {
 import {
   limitedScopeLabel,
   type WoundRecord,
+  type MonitoringSession,
   CARE_EVENT_LABELS,
   CHARGING_LABELS,
   EXUDATE_LEVEL_LABELS,
@@ -28,6 +30,7 @@ import {
 } from "@/api/types";
 import { MODEL_VERSION } from "@/api/mockData";
 import { DataProvenanceBadge } from "@/components/shared/DataProvenanceBadge";
+import type { ProvenanceKind } from "@/components/shared/DataProvenanceBadge";
 import {
   downsamplePreserveExtrema,
   EChartCard,
@@ -55,6 +58,11 @@ import {
   resolveQualityBadge,
   resolveSourceProvenance,
 } from "@/lib/formatters";
+import {
+  resolveSessionProvenance,
+  selectSessionTelemetry,
+  sessionReadingHint,
+} from "@/lib/telemetrySelectors";
 import { useTelemetryStore } from "@/stores/telemetryStore";
 import { cn } from "@/lib/utils";
 
@@ -81,6 +89,23 @@ const METRIC_FIELD_GETTER: Record<
   conductivity: (r) => r.conductivityMs,
 };
 
+// No source badge until the session has a reading: show an honest hint instead.
+function ProvenanceOrHint({
+  kind,
+  hint,
+  detail,
+}: {
+  kind: ProvenanceKind | null;
+  hint: string | null;
+  detail?: string;
+}) {
+  return kind ? (
+    <DataProvenanceBadge kind={kind} detail={detail} />
+  ) : hint ? (
+    <span className="text-[11px] text-ink-secondary whitespace-nowrap">{hint}</span>
+  ) : null;
+}
+
 export function WoundDetailView() {
   const { wound } = useRouteWoundContext();
   if (!wound) return <WoundSelectionPrompt />;
@@ -100,39 +125,88 @@ function WoundDetail({ wound }: { wound: WoundRecord }) {
   const aiReportsByWound = useTelemetryStore((s) => s.aiReportsByWound);
   const liveTick = useTelemetryStore((s) => s.liveTick);
 
+  const readingsBySession = useTelemetryStore((s) => s.readingsBySession);
+  const kineticsBySession = useTelemetryStore((s) => s.kineticsBySession);
+  const historyStatusBySession = useTelemetryStore((s) => s.historyStatusBySession);
+  const sessionHistoryAvailable = useTelemetryStore((s) => s.sessionHistoryAvailable);
+  const loadSessionHistory = useTelemetryStore((s) => s.loadSessionHistory);
+
   const patient = patients.find((p) => p.id === wound.patientId);
 
+  // ACTIVE first, then the newest closed sessions.
   const woundSessions = useMemo(
-    () => sessions.filter((s) => s.woundId === wound.id),
+    () =>
+      sessions
+        .filter((s) => s.woundId === wound.id)
+        .sort((a, b) =>
+          a.status === b.status ? b.id - a.id : a.status === "ACTIVE" ? -1 : 1,
+        ),
     [sessions, wound.id],
   );
   const activeSession = woundSessions.find((s) => s.status === "ACTIVE");
   const [selectedSessionId, setSelectedSessionId] = useState<number>(
-    activeSession?.id ?? 0,
+    activeSession?.id ?? woundSessions[0]?.id ?? 0,
   );
 
   useEffect(() => {
     if (activeSession) setSelectedSessionId(activeSession.id);
   }, [activeSession?.id]);
 
+  // Without an active session, fall back to the newest closed one for read-only viewing.
   const viewedSession =
-    woundSessions.find((s) => s.id === selectedSessionId) ?? activeSession;
+    woundSessions.find((s) => s.id === selectedSessionId) ?? activeSession ?? woundSessions[0];
   const isHistoricalSession = viewedSession?.status === "CLOSED";
 
   const device = devices.find((d) => d.id === activeSession?.deviceId);
   const patch = patches.find((p) => p.id === activeSession?.patchId);
+  const patchLabel = (s: MonitoringSession) =>
+    s.patchSn ?? patches.find((p) => p.id === s.patchId)?.patchSn ?? "贴片编号未登记";
 
-  const allReadings = readingsByWound[wound.id] ?? [];
-  const latestValid = useMemo(
-    () => [...allReadings].reverse().find((r) => r.qualityStatus !== "INVALID"),
-    [allReadings],
+  // The whole upper area is bound to the ACTIVE session and its authoritative readings only.
+  const liveTelemetry = useMemo(
+    () =>
+      selectSessionTelemetry(
+        readingsByWound[wound.id] ?? [],
+        kineticsByWound[wound.id] ?? [],
+        activeSession?.id,
+      ),
+    [readingsByWound, kineticsByWound, wound.id, activeSession?.id],
   );
-  const kineticsList = kineticsByWound[wound.id] ?? [];
-  const latestKinetics = kineticsList[kineticsList.length - 1];
+  const allReadings = liveTelemetry.readings;
+  const latestValid = liveTelemetry.latestReading;
+  const latestKinetics = liveTelemetry.latestKinetics;
   const measurements = measurementsByWound[wound.id] ?? [];
   const careEvents = careEventsByWound[wound.id] ?? [];
   const aiReports = aiReportsByWound[wound.id] ?? [];
   const latestAiReport = aiReports[0];
+
+  // A closed session is read-only and loaded on demand; it never feeds the live view above.
+  const viewedTelemetry = useMemo(
+    () =>
+      isHistoricalSession
+        ? selectSessionTelemetry(
+            readingsBySession[viewedSession?.id ?? 0] ?? [],
+            kineticsBySession[viewedSession?.id ?? 0] ?? [],
+            viewedSession?.id,
+          )
+        : liveTelemetry,
+    [
+      isHistoricalSession,
+      viewedSession?.id,
+      readingsBySession,
+      kineticsBySession,
+      liveTelemetry,
+    ],
+  );
+  const historyStatus = isHistoricalSession
+    ? historyStatusBySession[viewedSession?.id ?? 0] ?? "loading"
+    : undefined;
+
+  useEffect(() => {
+    if (viewedSession?.status === "CLOSED") {
+      void loadSessionHistory(wound.id, viewedSession.id);
+    }
+  }, [wound.id, viewedSession?.id, viewedSession?.status, loadSessionHistory]);
 
   // Primary chart states
   const [activeMetrics, setActiveMetrics] = useState<MetricKey[]>(["ros", "ph"]);
@@ -390,11 +464,8 @@ function WoundDetail({ wound }: { wound: WoundRecord }) {
     };
   }, [measurements, hasForecast, wound.initialAreaCm2]);
 
-  const provenance = resolveSourceProvenance(
-    latestValid?.dataSource,
-    device,
-    isHistoricalSession,
-  );
+  const provenance = resolveSessionProvenance(latestValid, device);
+  const readingHint = sessionReadingHint(activeSession, allReadings);
 
   return (
     <div className="space-y-4">
@@ -424,7 +495,7 @@ function WoundDetail({ wound }: { wound: WoundRecord }) {
               <span className="px-2 py-0.5 rounded-full text-[11px] font-medium bg-subtle text-ink-primary border border-hairline">
                 {WOUND_STAGE_LABELS[wound.currentStage]}
               </span>
-              <DataProvenanceBadge kind={provenance} />
+              <ProvenanceOrHint kind={provenance} hint={readingHint} />
             </div>
             <p className="text-xs text-ink-secondary mt-1">
               创面部位：{wound.woundSite} · {activeSession ? "监测中" : "暂无监测会话"} · 主控板{" "}
@@ -451,6 +522,16 @@ function WoundDetail({ wound }: { wound: WoundRecord }) {
         </div>
       </section>
 
+      {/* Honest empty state: a freshly replaced patch has no reading yet. */}
+      {readingHint ? (
+        <div
+          role="status"
+          className="rounded-xl border border-hairline bg-subtle px-3 py-2 text-xs text-ink-secondary"
+        >
+          {readingHint}，下方指标暂显示 --。
+        </div>
+      ) : null}
+
       {/* Row 1: 5 Equal-Width Microenvironment KPI Cards */}
       <section className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3">
         {(["ph", "ros", "glucose", "temp"] as const).map((key) => {
@@ -459,6 +540,7 @@ function WoundDetail({ wound }: { wound: WoundRecord }) {
           const qStatus = latestValid?.metricQuality[key];
           const qBadge = resolveQualityBadge(qStatus);
           const sev = getMetricSeverity(key, val);
+          const hasValue = val !== null && val !== undefined && !Number.isNaN(val);
 
           return (
             <div
@@ -489,6 +571,10 @@ function WoundDetail({ wound }: { wound: WoundRecord }) {
                 </div>
                 {qBadge ? (
                   <DataProvenanceBadge kind={qBadge} />
+                ) : !hasValue ? (
+                  <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded-full bg-slate-100 text-slate-500">
+                    暂无
+                  </span>
                 ) : (
                   <span
                     className={cn(
@@ -545,11 +631,12 @@ function WoundDetail({ wound }: { wound: WoundRecord }) {
                 />
                 {METRIC_REGISTRY.humidity.shortLabel}
               </span>
-              <DataProvenanceBadge
+              <ProvenanceOrHint
                 kind={
                   resolveQualityBadge(latestValid?.metricQuality.humidity) ??
                   provenance
                 }
+                hint={readingHint}
               />
             </div>
             <div className="mt-0.5 flex items-baseline gap-1">
@@ -588,11 +675,12 @@ function WoundDetail({ wound }: { wound: WoundRecord }) {
                 />
                 {METRIC_REGISTRY.conductivity.shortLabel}
               </span>
-              <DataProvenanceBadge
+              <ProvenanceOrHint
                 kind={
                   resolveQualityBadge(latestValid?.metricQuality.conductivity) ??
                   provenance
                 }
+                hint={readingHint}
                 detail={
                   latestValid?.metricQuality.conductivity === "SUSPECT"
                     ? latestValid.qualityFlags[0] ?? "IDE 接触阻抗偏高，电导率待核验"
@@ -621,6 +709,8 @@ function WoundDetail({ wound }: { wound: WoundRecord }) {
             option={primaryChartOption}
             height={340}
             provenance={provenance}
+            provenanceHint={readingHint}
+            sessionKey={activeSession?.id ?? 0}
             qualityBadge={resolveQualityBadge(latestValid?.qualityStatus)}
             qualityDetail={latestValid?.qualityFlags.join("；")}
             exportUnits={activeMetrics
@@ -630,7 +720,6 @@ function WoundDetail({ wound }: { wound: WoundRecord }) {
             smooth={smoothCurve}
             onSmoothChange={setSmoothCurve}
             liveTick={liveTick}
-            isHistoricalSession={isHistoricalSession}
             careEvents={careEvents}
             headerExtra={
               <div className="flex items-center gap-1 bg-subtle p-0.5 rounded-lg border border-hairline">
@@ -646,7 +735,7 @@ function WoundDetail({ wound }: { wound: WoundRecord }) {
                         : "text-ink-secondary hover:text-ink-primary",
                     )}
                   >
-                    {w === "all" ? "全部会话" : w}
+                    {w === "all" ? "本会话全部" : w}
                   </button>
                 ))}
               </div>
@@ -775,7 +864,7 @@ function WoundDetail({ wound }: { wound: WoundRecord }) {
                 <span className="font-semibold text-ink-primary">LACS / ZFMs 动力学推演</span>
                 <DataProvenanceBadge
                   kind="MODEL_INFERENCE"
-                  detail={latestKinetics?.modelVersion ?? MODEL_VERSION}
+                  detail={latestKinetics?.modelVersion}
                 />
               </div>
 
@@ -938,26 +1027,86 @@ function WoundDetail({ wound }: { wound: WoundRecord }) {
           />
 
           {bottomTab === "history" ? (
-            <div className="flex items-center gap-2 text-xs">
+            <div className="flex flex-wrap items-center gap-2 text-xs">
               <span className="text-ink-secondary">监测会话：</span>
               <select
-                value={selectedSessionId}
+                value={viewedSession?.id ?? 0}
                 onChange={(e) => setSelectedSessionId(Number(e.target.value))}
                 className="px-2.5 py-1 rounded-lg bg-subtle border border-hairline text-xs"
               >
                 {woundSessions.map((s) => (
                   <option key={s.id} value={s.id}>
-                    {patches.find((p) => p.id === s.patchId)?.patchSn ?? "贴片编号未登记"}（{s.status === "ACTIVE" ? "进行中" : "已结束"}）
+                    {patchLabel(s)} · {formatFullDateTime(s.startedAt)} →{" "}
+                    {s.status === "ACTIVE"
+                      ? "进行中"
+                      : `${formatFullDateTime(s.endedAt ?? "")}（已结束）`}
                   </option>
                 ))}
               </select>
+              {!sessionHistoryAvailable ? (
+                <span className="text-ink-secondary">
+                  当前服务端未提供历史会话列表，仅显示进行中的会话。
+                </span>
+              ) : null}
             </div>
           ) : null}
         </div>
 
         {/* Tab 1: Monitoring History */}
         {bottomTab === "history" ? (
-          <div className="overflow-x-auto">
+          <div className="space-y-3">
+            {isHistoricalSession && viewedSession ? (
+              <div
+                role="status"
+                className="rounded-xl border border-amber-300 bg-amber-50 px-3 py-2.5 text-xs text-amber-900 flex flex-wrap items-center justify-between gap-2"
+              >
+                <div className="space-y-0.5">
+                  <div className="font-semibold flex items-center gap-1.5">
+                    <History className="w-3.5 h-3.5" />
+                    历史已结束会话（只读）
+                  </div>
+                  <div className="tabular-nums">
+                    贴片 {patchLabel(viewedSession)} · {formatFullDateTime(viewedSession.startedAt)} →{" "}
+                    {formatFullDateTime(viewedSession.endedAt ?? "")} · 该会话累计释药估算{" "}
+                    {viewedSession.cumulativeLacsReleasePct.toFixed(1)}%
+                  </div>
+                  <div className="text-[11px] text-amber-800">
+                    下方为该会话的只读记录，上方实时指标仍属于当前贴片。
+                  </div>
+                </div>
+                {activeSession ? (
+                  <Button
+                    size="xs"
+                    variant="outline"
+                    onClick={() => setSelectedSessionId(activeSession.id)}
+                  >
+                    返回当前实时会话
+                  </Button>
+                ) : null}
+              </div>
+            ) : null}
+            {historyStatus === "loading" ? (
+              <p role="status" className="flex items-center gap-2 text-xs text-ink-secondary">
+                <Loader2 className="w-3.5 h-3.5 animate-spin text-brand" />
+                正在加载该历史会话的读数…
+              </p>
+            ) : historyStatus === "error" ? (
+              <div role="alert" className="flex items-center justify-between gap-2 text-xs text-red-700">
+                <span>该历史会话读数加载失败。</span>
+                <Button
+                  size="xs"
+                  variant="outline"
+                  onClick={() =>
+                    viewedSession && void loadSessionHistory(wound.id, viewedSession.id, true)
+                  }
+                >
+                  重试
+                </Button>
+              </div>
+            ) : viewedTelemetry.readings.length === 0 ? (
+              <p className="text-xs text-ink-secondary">该会话暂无权威读数记录。</p>
+            ) : null}
+            <div className="overflow-x-auto">
             <table className="w-full text-left border-collapse text-xs">
               <thead>
                 <tr className="bg-subtle/80 border-b border-hairline text-[11px] text-ink-secondary">
@@ -971,7 +1120,7 @@ function WoundDetail({ wound }: { wound: WoundRecord }) {
                 </tr>
               </thead>
               <tbody className="divide-y divide-hairline">
-                {allReadings.filter((r) => r.sessionId === viewedSession?.id)
+                {[...viewedTelemetry.readings]
                   .reverse()
                   .slice(0, 12)
                   .map((r) => (
@@ -1037,6 +1186,7 @@ function WoundDetail({ wound }: { wound: WoundRecord }) {
                   ))}
               </tbody>
             </table>
+          </div>
           </div>
         ) : null}
 

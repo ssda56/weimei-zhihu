@@ -68,8 +68,13 @@ export interface EChartCardProps {
   subtitle?: string;
   option: EChartsOption;
   height?: number | string;
-  provenance: ProvenanceKind;
+  /** Null while the bound session has no reading yet (see provenanceHint). */
+  provenance: ProvenanceKind | null;
   provenanceDetail?: string;
+  /** Honest hint shown instead of a source badge while the bound session has no reading yet. */
+  provenanceHint?: string | null;
+  /** Identity of the bound monitoring session; a change resets zoom pause and buffered frames. */
+  sessionKey?: string | number;
   qualityBadge?: ProvenanceKind | null;
   qualityDetail?: string;
   exportUnits?: string;
@@ -96,6 +101,8 @@ export function EChartCard({
   height = 300,
   provenance,
   provenanceDetail,
+  provenanceHint,
+  sessionKey,
   qualityBadge,
   qualityDetail,
   exportUnits,
@@ -203,6 +210,13 @@ export function EChartCard({
     lastLiveTickRef.current = liveTick;
   }, [liveTick, pausedByZoom, isHistoricalSession]);
 
+  // A new monitoring session must never keep the previous session's zoom pause or buffered frames.
+  useEffect(() => {
+    zoomWindowRef.current = null;
+    setPausedByZoom(false);
+    setBufferedCount(0);
+  }, [sessionKey]);
+
   // Incremental option update preserving dataZoom & pausing when hidden or paused
   useEffect(() => {
     const chart = chartRef.current;
@@ -227,7 +241,7 @@ export function EChartCard({
     }
 
     chart.setOption(mergedOption, { notMerge: true, lazyUpdate: true });
-  }, [option, isVisible, pausedByZoom]);
+  }, [option, isVisible, pausedByZoom, sessionKey]);
 
   const handleResumeLive = () => {
     zoomWindowRef.current = { start: 0, end: 100 };
@@ -274,7 +288,7 @@ export function EChartCard({
       ctx.font = "500 20px Inter, 'Microsoft YaHei', sans-serif";
       const footerText = [
         `微酶智护 · ${title}`,
-        `来源: ${getProvenanceLabel(provenance)}`,
+        `来源: ${provenance ? getProvenanceLabel(provenance) : provenanceHint ?? "暂无读数"}`,
         exportUnits ? `单位: ${exportUnits}` : null,
         modelVersion ? `模型: ${modelVersion}` : null,
         `导出: ${new Date().toLocaleString("zh-CN")}`,
@@ -332,11 +346,17 @@ export function EChartCard({
             <h3 className={cn("font-semibold text-ink-primary truncate", compact ? "text-xs" : "text-sm")}>
               {title}
             </h3>
-            <DataProvenanceBadge
-              kind={provenance}
-              detail={provenanceDetail ?? modelVersion}
-              theme={theme}
-            />
+            {provenance ? (
+              <DataProvenanceBadge
+                kind={provenance}
+                detail={provenanceDetail ?? modelVersion}
+                theme={theme}
+              />
+            ) : provenanceHint ? (
+              <span className="text-[11px] text-ink-secondary whitespace-nowrap">
+                {provenanceHint}
+              </span>
+            ) : null}
             {qualityBadge ? (
               <DataProvenanceBadge
                 kind={qualityBadge}

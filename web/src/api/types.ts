@@ -120,7 +120,8 @@ export interface PatchSnapshot {
   patchLifecycleStatus?: PatchLifecycleStatus;
   serverTime?: string | null;
   syncedAtMs?: number;
-  patchSn?: string;
+  /** Null when the server snapshot carries no patch serial (widened for MonitoringSession). */
+  patchSn?: string | null;
   startedAt: string;
 }
 
@@ -159,6 +160,9 @@ export interface MonitoringSession extends PatchSnapshot {
   endedAt: string | null;
   endReason: "PATCH_CHANGE" | "HEALED" | "DEVICE_SWAP" | null;
   cumulativeLacsReleasePct: number;
+  /** Optional identity from GET /wounds/{id}/sessions; null when the backend omits it. */
+  patchSn?: string | null;
+  deviceUid?: string | null;
 }
 
 export interface SensorReading {

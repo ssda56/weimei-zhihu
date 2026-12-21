@@ -21,7 +21,11 @@ import {
   type TwinOverlays,
 } from "@/features/digital-twin/PatchExplodedSvg";
 import { SignalChainView } from "@/features/digital-twin/SignalChainView";
-import { resolveSourceProvenance } from "@/lib/formatters";
+import {
+  resolveSessionProvenance,
+  selectSessionTelemetry,
+  sessionReadingHint,
+} from "@/lib/telemetrySelectors";
 import { useTelemetryStore } from "@/stores/telemetryStore";
 import { cn } from "@/lib/utils";
 
@@ -171,13 +175,18 @@ function WoundTwin({ selectedWoundId }: { selectedWoundId: number }) {
   );
   const patch = useTelemetryStore(s => s.patches.find(p => p.id === activeSession?.patchId));
   const device = devices.find((d) => d.id === activeSession?.deviceId);
-  const readings = readingsByWound[selectedWoundId] ?? [];
-  const latestValid = useMemo(
-    () => [...readings].reverse().find((r) => r.qualityStatus !== "INVALID"),
-    [readings],
+  const telemetry = useMemo(
+    () =>
+      selectSessionTelemetry(
+        readingsByWound[selectedWoundId] ?? [],
+        kineticsByWound[selectedWoundId] ?? [],
+        activeSession?.id,
+      ),
+    [readingsByWound, kineticsByWound, selectedWoundId, activeSession?.id],
   );
-  const kinetics = kineticsByWound[selectedWoundId] ?? [];
-  const latestKinetics = kinetics[kinetics.length - 1];
+  const readings = telemetry.readings;
+  const latestValid = telemetry.latestReading;
+  const latestKinetics = telemetry.latestKinetics;
 
   const applyTourStep = (idx: number) => {
     const clamped = Math.max(0, Math.min(GUIDED_STEPS.length - 1, idx));
@@ -216,7 +225,8 @@ function WoundTwin({ selectedWoundId }: { selectedWoundId: number }) {
 
   const activeLayerSpec = LAYER_SPECS[selectedLayer ?? 5];
   const currentTour = tourIndex !== null ? GUIDED_STEPS[tourIndex] : null;
-  const provenance = resolveSourceProvenance(latestValid?.dataSource, device);
+  const provenance = resolveSessionProvenance(latestValid, device);
+  const readingHint = sessionReadingHint(activeSession, readings);
 
   return (
     <div className="space-y-4">
@@ -261,7 +271,11 @@ function WoundTwin({ selectedWoundId }: { selectedWoundId: number }) {
                 </span>
               </div>
               <div className="flex items-center gap-1.5">
-                <DataProvenanceBadge kind={provenance} />
+                {provenance ? (
+                  <DataProvenanceBadge kind={provenance} />
+                ) : (
+                  <span className="text-[11px] text-ink-secondary whitespace-nowrap">{readingHint}</span>
+                )}
                 <DataProvenanceBadge kind="MODEL_INFERENCE" detail={MODEL_VERSION} />
               </div>
             </div>
@@ -462,7 +476,11 @@ function WoundTwin({ selectedWoundId }: { selectedWoundId: number }) {
                 <div className="rounded-xl bg-subtle/50 border border-hairline p-2.5 space-y-1">
                   <div className="flex items-center justify-between">
                     <span className="text-[10px] text-ink-secondary">实时微环境输入</span>
-                    <DataProvenanceBadge kind={provenance} />
+                    {provenance ? (
+                      <DataProvenanceBadge kind={provenance} />
+                    ) : (
+                      <span className="text-[10px] text-ink-secondary whitespace-nowrap">{readingHint}</span>
+                    )}
                   </div>
                   <div className="font-mono font-bold text-ink-primary tabular-nums">
                     pH {latestValid?.phValue?.toFixed(2) ?? "--"} · ROS{" "}
@@ -486,7 +504,12 @@ function WoundTwin({ selectedWoundId }: { selectedWoundId: number }) {
       ) : null}
 
       {subView === "signal" ? (
-        <SignalChainView readings={readings} device={device} />
+        <SignalChainView
+          readings={readings}
+          device={device}
+          hint={readingHint}
+          sessionKey={activeSession?.id}
+        />
       ) : null}
 
       {subView === "simulator" ? <HardwareSimulatorView selectedWoundId={selectedWoundId} /> : null}

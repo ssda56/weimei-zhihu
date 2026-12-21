@@ -49,8 +49,12 @@ import { PatchExplodedSvg } from "@/features/digital-twin/PatchExplodedSvg";
 import {
   formatShortTime,
   resolveQualityBadge,
-  resolveSourceProvenance,
 } from "@/lib/formatters";
+import {
+  resolveSessionProvenance,
+  selectSessionTelemetry,
+  sessionReadingHint,
+} from "@/lib/telemetrySelectors";
 import { useTelemetryStore } from "@/stores/telemetryStore";
 import { useUiStore } from "@/stores/uiStore";
 import { cn } from "@/lib/utils";
@@ -130,13 +134,18 @@ function WoundShowcase({
   const patch = useTelemetryStore(s => s.patches.find(p => p.id === session?.patchId));
   const serial = patch?.patchSn || session?.patchSn || "--";
   const device = devices.find((d) => d.id === session?.deviceId);
-  const readings = readingsByWound[wound.id] ?? [];
-  const latestValid = useMemo(
-    () => [...readings].reverse().find((r) => r.qualityStatus !== "INVALID"),
-    [readings],
+  const telemetry = useMemo(
+    () =>
+      selectSessionTelemetry(
+        readingsByWound[wound.id] ?? [],
+        kineticsByWound[wound.id] ?? [],
+        session?.id,
+      ),
+    [readingsByWound, kineticsByWound, wound.id, session?.id],
   );
-  const kinetics = kineticsByWound[wound.id] ?? [];
-  const latestKinetics = kinetics[kinetics.length - 1];
+  const readings = telemetry.readings;
+  const latestValid = telemetry.latestReading;
+  const latestKinetics = telemetry.latestKinetics;
 
   const [clock, setClock] = useState(() =>
     new Date().toLocaleTimeString("zh-CN", { hour12: false }),
@@ -236,7 +245,8 @@ function WoundShowcase({
   const isDark = showcaseTheme === "roadshow-dark";
   const axisColor = isDark ? "#9CC7B8" : "#4A655D";
   const gridColor = isDark ? "rgba(52,211,153,0.14)" : "#E8F0EC";
-  const provenance = resolveSourceProvenance(latestValid?.dataSource, device);
+  const provenance = resolveSessionProvenance(latestValid, device);
+  const readingHint = sessionReadingHint(session, readings);
 
   // Tab 1: Live multi-parameter trend chart
   const tab1Option: EChartsOption = useMemo(() => {
@@ -494,7 +504,11 @@ function WoundShowcase({
         <section className="col-span-3 rounded-2xl bg-surface border border-hairline p-3 flex flex-col justify-between gap-2 min-h-0 shadow-clinical">
           <div className="flex items-center justify-between gap-1">
             <h2 className="text-xs font-bold tracking-tight">微环境六项监测</h2>
-            <DataProvenanceBadge kind={provenance} theme={showcaseTheme} />
+            {provenance ? (
+              <DataProvenanceBadge kind={provenance} theme={showcaseTheme} />
+            ) : (
+              <span className="text-[11px] text-ink-secondary whitespace-nowrap">{readingHint}</span>
+            )}
           </div>
 
           <div className="grid grid-cols-2 gap-2 flex-1 min-h-0">
@@ -732,6 +746,8 @@ function WoundShowcase({
                   option={tab1Option}
                   height="100%"
                   provenance={provenance}
+                  provenanceHint={readingHint}
+                  sessionKey={session?.id ?? 0}
                   theme={showcaseTheme}
                   compact
                   className="h-full"
@@ -851,6 +867,8 @@ function WoundShowcase({
                   option={tab5Option}
                   height="100%"
                   provenance={provenance}
+                  provenanceHint={readingHint}
+                  sessionKey={session?.id ?? 0}
                   theme={showcaseTheme}
                   compact
                   className="h-full"

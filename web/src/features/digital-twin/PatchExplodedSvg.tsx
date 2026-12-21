@@ -52,10 +52,14 @@ export function PatchExplodedSvg({
     5: baseCenterY + spread * 2,
   };
 
-  const podDominant =
-    (latestKinetics?.zfmsPodActivity ?? 50) >= (latestKinetics?.zfmsSodActivity ?? 50);
-  const lacsRate = latestKinetics?.lacsReleaseRatePct ?? 48;
-  const lacsGlowOpacity = Math.min(0.85, Math.max(0.22, lacsRate / 100));
+  // Without a kinetics assessment (e.g. a freshly replaced patch) nothing is claimed:
+  // no enzyme dominance, a dim glow and "--" in the label.
+  const podDominant = latestKinetics
+    ? latestKinetics.zfmsPodActivity >= latestKinetics.zfmsSodActivity
+    : false;
+  const lacsRate = latestKinetics?.lacsReleaseRatePct;
+  const lacsGlowOpacity =
+    lacsRate === undefined ? 0.22 : Math.min(0.85, Math.max(0.22, lacsRate / 100));
 
   const labelInk = isDark ? "#ECFDF5" : "#0F2922";
   const subInk = isDark ? "#9CC7B8" : "#4A655D";
@@ -250,7 +254,11 @@ export function PatchExplodedSvg({
             fontWeight="600"
             fill={podDominant ? "#D97706" : "#059669"}
           >
-            {podDominant ? "POD ·OH 抗菌主导" : "SOD 清除 ROS 促愈"}
+            {latestKinetics
+              ? podDominant
+                ? "POD ·OH 抗菌主导"
+                : "SOD 清除 ROS 促愈"
+              : "暂无动力学评估"}
           </text>
         </g>
 
@@ -316,7 +324,7 @@ export function PatchExplodedSvg({
               L4 4% LACS 水凝胶层
             </text>
             <text x="470" y="12" fontSize="9.5" fill={subInk}>
-              三响应推演释药率 {lacsRate.toFixed(1)}%
+              三响应推演释药率 {lacsRate === undefined ? "--" : `${lacsRate.toFixed(1)}%`}
             </text>
           </g>
         ) : null}
