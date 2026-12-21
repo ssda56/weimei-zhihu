@@ -6,6 +6,7 @@ from dataclasses import dataclass
 
 from app.core.metrics import METRIC_REGISTRY
 from app.schemas.common import QualityStatus
+from app.services.data_provenance import telemetry_source_stream
 from app.services.telemetry.schemas import NormalizedReading, ParsedFrame, RawTelemetryEnvelope
 
 CALIBRATION_VERSION = "cal-mxene-v1.0"
@@ -34,14 +35,14 @@ KALMAN_PARAMS: dict[str, tuple[float, float]] = {
 
 @dataclass(slots=True)
 class ScalarKalmanState:
-    """1D Kalman filter state for a single (session_id, metric_key) stream."""
+    """1D Kalman filter state for one (session_id, source_stream, metric_key) stream."""
 
     x_hat: float
     p_cov: float
 
 
 class DeviceKalmanBank:
-    """Maintains strictly isolated 1D Kalman filter states keyed by `(session_id, metric_key)`.
+    """Maintains isolated 1D Kalman states keyed by `(session_id, source_stream, metric_key)`.
 
     Uses a bounded LRU cache (`max_entries`) so closed sessions cannot accumulate indefinitely
     in long-running processes, while preventing old-patch/old-patient states from skewing
@@ -52,7 +53,7 @@ class DeviceKalmanBank:
         if max_entries < 1:
             raise ValueError("max_entries must be >= 1")
         self._max_entries = max_entries
-        self._states: OrderedDict[tuple[int, str], ScalarKalmanState] = OrderedDict()
+        self._states: OrderedDict[tuple[int, str, str], ScalarKalmanState] = OrderedDict()
 
     @property
     def entry_count(self) -> int:
@@ -64,12 +65,13 @@ class DeviceKalmanBank:
         session_id: int,
         metric_key: str,
         measurement: float,
+        source_stream: str = "CLINICAL",
     ) -> tuple[float, ScalarKalmanState]:
-        """Compute a side-effect-free candidate 1D Kalman update for `(session_id, metric_key)`.
+        """Compute a side-effect-free candidate for `(session_id, source_stream, metric_key)`.
 
         Reads the current committed state without modifying `self._states` or LRU ordering.
         """
-        key = (session_id, metric_key)
+        key = (session_id, telemetry_source_stream(source_stream), metric_key)
         state = self._states.get(key)
         q_var, r_var = KALMAN_PARAMS.get(metric_key, (0.05, 0.1))
 
@@ -86,12 +88,14 @@ class DeviceKalmanBank:
         self,
         session_id: int,
         candidates: dict[str, ScalarKalmanState],
+        source_stream: str = "CLINICAL",
     ) -> None:
-        """Publish computed candidate states into formal LRU-bounded Kalman storage."""
+        """Publish candidates only into this frame's source-stream Kalman partition."""
         if not candidates:
             return
+        stream = telemetry_source_stream(source_stream)
         for metric_key, next_state in candidates.items():
-            key = (session_id, metric_key)
+            key = (session_id, stream, metric_key)
             self._states[key] = ScalarKalmanState(
                 x_hat=next_state.x_hat,
                 p_cov=next_state.p_cov,
@@ -100,14 +104,22 @@ class DeviceKalmanBank:
             while len(self._states) > self._max_entries:
                 self._states.popitem(last=False)
 
-    def filter_value(self, session_id: int, metric_key: str, measurement: float) -> float:
-        """Apply and immediately commit one 1D Kalman step for `(session_id, metric_key)`."""
-        x_new, candidate = self.compute_candidate(session_id, metric_key, measurement)
-        self.commit_candidate(session_id, {metric_key: candidate})
+    def filter_value(
+        self,
+        session_id: int,
+        metric_key: str,
+        measurement: float,
+        source_stream: str = "CLINICAL",
+    ) -> float:
+        """Apply and immediately commit one step inside the selected source stream."""
+        x_new, candidate = self.compute_candidate(
+            session_id, metric_key, measurement, source_stream
+        )
+        self.commit_candidate(session_id, {metric_key: candidate}, source_stream)
         return x_new
 
     def reset_session(self, session_id: int) -> None:
-        """Clear all metric filter states for a monitoring session."""
+        """Clear all metric filter states for a session across BOTH source streams."""
         stale_keys = [k for k in self._states if k[0] == session_id]
         for k in stale_keys:
             self._states.pop(k, None)
@@ -116,12 +128,15 @@ class DeviceKalmanBank:
         """Clear all session Kalman states."""
         self._states.clear()
 
-    def snapshot_session(self, session_id: int) -> dict[str, float]:
-        """Return current filtered estimates for a monitoring session (for diagnostics/tests)."""
+    def snapshot_session(
+        self, session_id: int, source_stream: str = "CLINICAL"
+    ) -> dict[str, float]:
+        """Return current estimates for one session stream (diagnostics/tests)."""
+        stream = telemetry_source_stream(source_stream)
         return {
             metric_key: state.x_hat
-            for (sid, metric_key), state in self._states.items()
-            if sid == session_id
+            for (sid, state_stream, metric_key), state in self._states.items()
+            if sid == session_id and state_stream == stream
         }
 
 
@@ -239,6 +254,7 @@ class TelemetryNormalizer:
         their calibrated raw values while preserving full 6-metric quality evaluation.
         """
         _ = device_id  # Retained as optional parameter for caller compatibility; keyed by session.
+        source_stream = telemetry_source_stream(envelope.data_source)
         calibrated = calibrate_frame(frame)
         overall_quality, metric_quality, flags = evaluate_quality(frame, calibrated)
 
@@ -254,7 +270,7 @@ class TelemetryNormalizer:
                     filtered[key] = round(raw_phys, spec.precision)
                 else:
                     smoothed, candidate = self.kalman_bank.compute_candidate(
-                        session_id, key, raw_phys
+                        session_id, key, raw_phys, source_stream
                     )
                     filtered[key] = round(smoothed, spec.precision)
                     candidates[key] = candidate
@@ -277,6 +293,7 @@ class TelemetryNormalizer:
             raw_ide_impedance_ohm=frame.raw_ide_impedance_ohm,
             raw_hex_frame=frame.raw_hex_frame,
             data_source=envelope.data_source,
+            source_stream=source_stream,
             calibration_version=CALIBRATION_VERSION,
             quality_status=overall_quality,
             metric_quality=metric_quality,
@@ -300,5 +317,7 @@ class TelemetryNormalizer:
             device_id=device_id,
         )
         if candidates:
-            self.kalman_bank.commit_candidate(session_id, candidates)
+            self.kalman_bank.commit_candidate(
+                session_id, candidates, telemetry_source_stream(envelope.data_source)
+            )
         return reading

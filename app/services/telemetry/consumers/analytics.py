@@ -18,7 +18,7 @@ from app.models.base import now_mysql_naive
 from app.services.data_provenance import (
     REAL_MEASUREMENT_SOURCE,
     REAL_TELEMETRY_SOURCES,
-    resolve_telemetry_context,
+    telemetry_source_stream,
 )
 
 KINETICS_MODEL_VERSION = "lacs-zfms-v1.0"
@@ -248,6 +248,189 @@ def compute_lacs_zfms_kinetics(
     }
 
 
+def _clamp_cumulative_release(value: float) -> float:
+    """Clamp a LACS cumulative-release total to the contractual 0..100% range."""
+    return min(100.0, max(0.0, value))
+
+
+def _set_lacs_cursor(
+    monitoring_session: MonitoringSession,
+    *,
+    source_stream: str,
+    assessed_at: datetime,
+    assessment_id: int,
+    release_rate_pct: float,
+) -> None:
+    monitoring_session.lacs_integral_source_mode = telemetry_source_stream(source_stream)
+    monitoring_session.lacs_last_assessed_at = assessed_at
+    monitoring_session.lacs_last_assessment_id = assessment_id
+    monitoring_session.lacs_last_release_rate_pct = release_rate_pct
+
+
+def _clear_lacs_cursor(monitoring_session: MonitoringSession) -> None:
+    monitoring_session.lacs_integral_source_mode = ""
+    monitoring_session.lacs_last_assessed_at = None
+    monitoring_session.lacs_last_assessment_id = None
+    monitoring_session.lacs_last_release_rate_pct = None
+
+
+async def _has_kinetics_point(
+    session: AsyncSession,
+    session_id: int,
+    source_stream: str,
+    *,
+    exclude_assessment_id: int | None = None,
+) -> bool:
+    """Return whether this session already has a kinetics point in the given stream (LIMIT 1)."""
+    stmt = (
+        select(KineticsAssessment.id)
+        .join(SensorReading, KineticsAssessment.reading_id == SensorReading.id)
+        .where(
+            KineticsAssessment.session_id == session_id,
+            KineticsAssessment.model_version == KINETICS_MODEL_VERSION,
+            SensorReading.source_stream == telemetry_source_stream(source_stream),
+        )
+        .limit(1)
+    )
+    if exclude_assessment_id is not None:
+        stmt = stmt.where(KineticsAssessment.id != exclude_assessment_id)
+    return await session.scalar(stmt) is not None
+
+
+async def _recalibrate_cumulative_lacs_release(
+    session: AsyncSession,
+    monitoring_session: MonitoringSession,
+) -> None:
+    """Deterministic audited fallback: aggregate the authoritative stream and sync the cursor."""
+    rows = (
+        await session.execute(
+            select(
+                KineticsAssessment.assessed_at,
+                KineticsAssessment.id,
+                KineticsAssessment.lacs_release_rate_pct,
+                SensorReading.data_source,
+            )
+            .join(SensorReading, KineticsAssessment.reading_id == SensorReading.id)
+            .where(
+                KineticsAssessment.session_id == monitoring_session.id,
+                KineticsAssessment.model_version == KINETICS_MODEL_VERSION,
+            )
+            .order_by(KineticsAssessment.assessed_at.asc(), KineticsAssessment.id.asc())
+        )
+    ).all()
+    authoritative_stream = (
+        "CLINICAL"
+        if any(telemetry_source_stream(str(row[3])) == "CLINICAL" for row in rows)
+        else "SIMULATOR"
+    )
+    points: list[tuple[datetime, int, float]] = [
+        (row[0], int(row[1]), float(row[2]))
+        for row in rows
+        if telemetry_source_stream(str(row[3])) == authoritative_stream
+    ]
+    monitoring_session.cumulative_lacs_release_pct = _clamp_cumulative_release(
+        integrate_cumulative_lacs_release(
+            points,
+            session_started_at=monitoring_session.started_at,
+        )
+    )
+    if not points:
+        _clear_lacs_cursor(monitoring_session)
+        return
+    last_at, last_id, last_rate = max(points, key=lambda point: (point[0], point[1]))
+    _set_lacs_cursor(
+        monitoring_session,
+        source_stream=authoritative_stream,
+        assessed_at=last_at,
+        assessment_id=last_id,
+        release_rate_pct=last_rate,
+    )
+
+
+async def _update_cumulative_lacs_release(
+    session: AsyncSession,
+    reading: SensorReading,
+    assessment: KineticsAssessment,
+    monitoring_session: MonitoringSession,
+) -> bool:
+    """Update the cumulative LACS integral O(1) using the persisted cursor.
+
+    Returns False when a SIMULATOR frame is isolated by an existing clinical context, so
+    callers must also leave the authoritative wound stage untouched.
+    """
+    stream = telemetry_source_stream(reading.data_source)
+    cursor_mode = (monitoring_session.lacs_integral_source_mode or "").upper()
+    cursor_valid = (
+        monitoring_session.lacs_last_assessed_at is not None
+        and monitoring_session.lacs_last_assessment_id is not None
+        and monitoring_session.lacs_last_release_rate_pct is not None
+    )
+
+    if stream == "SIMULATOR":
+        if cursor_mode == "CLINICAL":
+            return False
+        if await _has_kinetics_point(
+            session,
+            monitoring_session.id,
+            "CLINICAL",
+            exclude_assessment_id=int(assessment.id),
+        ):
+            return False
+
+    assessed_at = assessment.assessed_at
+    assessment_id = int(assessment.id)
+    rate = float(assessment.lacs_release_rate_pct)
+
+    if cursor_valid and cursor_mode == stream:
+        last_at = monitoring_session.lacs_last_assessed_at
+        last_id = int(monitoring_session.lacs_last_assessment_id or 0)
+        last_rate = float(monitoring_session.lacs_last_release_rate_pct or 0.0)
+        assert last_at is not None
+        if (assessed_at, assessment_id) > (last_at, last_id):
+            dt_hours = (assessed_at - last_at).total_seconds() / 3600.0
+            if 0.0 < dt_hours <= DEFAULT_MAX_INTEGRATION_GAP_HOURS:
+                increment = 0.5 * (last_rate + rate) * (dt_hours / 24.0)
+                monitoring_session.cumulative_lacs_release_pct = _clamp_cumulative_release(
+                    monitoring_session.cumulative_lacs_release_pct + increment
+                )
+            _set_lacs_cursor(
+                monitoring_session,
+                source_stream=stream,
+                assessed_at=assessed_at,
+                assessment_id=assessment_id,
+                release_rate_pct=rate,
+            )
+            return True
+        await _recalibrate_cumulative_lacs_release(session, monitoring_session)
+        return True
+
+    has_prior_same_stream = await _has_kinetics_point(
+        session,
+        monitoring_session.id,
+        stream,
+        exclude_assessment_id=assessment_id,
+    )
+    if not has_prior_same_stream:
+        dt0_hours = (assessed_at - monitoring_session.started_at).total_seconds() / 3600.0
+        initial = (
+            rate * (dt0_hours / 24.0)
+            if 0.0 < dt0_hours <= DEFAULT_MAX_INTEGRATION_GAP_HOURS
+            else 0.0
+        )
+        monitoring_session.cumulative_lacs_release_pct = _clamp_cumulative_release(initial)
+        _set_lacs_cursor(
+            monitoring_session,
+            source_stream=stream,
+            assessed_at=assessed_at,
+            assessment_id=assessment_id,
+            release_rate_pct=rate,
+        )
+        return True
+
+    await _recalibrate_cumulative_lacs_release(session, monitoring_session)
+    return True
+
+
 async def run_kinetics_assessment(
     session: AsyncSession,
     reading: SensorReading,
@@ -283,36 +466,11 @@ async def run_kinetics_assessment(
     session.add(assessment)
     await session.flush()
 
-    # Recompute cumulative LACS release deterministically from non-INVALID kinetics points
-    # in this session, isolating real clinical sources from simulator injections when mixed.
-    rows = (
-        await session.execute(
-            select(
-                KineticsAssessment.assessed_at,
-                KineticsAssessment.id,
-                KineticsAssessment.lacs_release_rate_pct,
-                SensorReading.data_source,
-            )
-            .join(SensorReading, KineticsAssessment.reading_id == SensorReading.id)
-            .where(
-                KineticsAssessment.session_id == monitoring_session.id,
-                KineticsAssessment.model_version == KINETICS_MODEL_VERSION,
-            )
-            .order_by(KineticsAssessment.assessed_at.asc(), KineticsAssessment.id.asc())
-        )
-    ).all()
-    _ctx_mode, allowed_sources = resolve_telemetry_context(str(row[3]) for row in rows)
-    points: list[tuple[datetime, int, float]] = [
-        (row[0], int(row[1]), float(row[2]))
-        for row in rows
-        if str(row[3]).upper() in allowed_sources
-    ]
-    monitoring_session.cumulative_lacs_release_pct = integrate_cumulative_lacs_release(
-        points,
-        session_started_at=monitoring_session.started_at,
+    may_update_clinical_state = await _update_cumulative_lacs_release(
+        session, reading, assessment, monitoring_session
     )
 
-    if update_wound_stage and monitoring_session.status == "ACTIVE":
+    if may_update_clinical_state and update_wound_stage and monitoring_session.status == "ACTIVE":
         await resolve_wound_current_stage(session, wound)
 
     await session.flush()

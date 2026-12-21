@@ -82,17 +82,19 @@ async def test_wrap_simulator_and_concurrent_replay(seeded: DatabaseManager) -> 
     assert not first.deduplicated and not last.deduplicated
     sid = last.session_id
     async with seeded.sessionmaker() as db:
-        assert await simulator._next_seq_no(db, sid) == 0
+        # Seeded SIMULATOR rows 1..24 own the simulator stream; hardware seq numbers do not
+        # participate in the simulator's next-sequence decision any more.
+        assert await simulator._next_seq_no(db, sid) == 25
     results = await asyncio.gather(send(0), send(0), send(0))
     assert sum(not r.deduplicated for r in results) == 1
     assert len({r.reading_id for r in results}) == 1
     async with seeded.sessionmaker() as db:
-        assert await simulator._next_seq_no(db, sid) == 1
+        assert await simulator._next_seq_no(db, sid) == 25
         one = await simulator.inject_once(
             db, SimulatorInjectRequest(device_uid=UID), add_jitter=False
         )
-        assert not one.deduplicated and one.seq_no == 1
-        assert await simulator._next_seq_no(db, sid) == 2
+        assert not one.deduplicated and one.seq_no == 25
+        assert await simulator._next_seq_no(db, sid) == 26
         rows = (
             await db.execute(
                 select(SensorReading.seq_no, SensorReading.seq_epoch)
@@ -100,7 +102,7 @@ async def test_wrap_simulator_and_concurrent_replay(seeded: DatabaseManager) -> 
                 .order_by(SensorReading.id)
             )
         ).all()
-        assert rows == [(65534, 0), (65535, 0), (0, 1), (1, 1)]
+        assert rows == [(65534, 0), (65535, 0), (0, 1), (25, 0)]
     other = await send(0, "ESP32-WM-103")
     assert other.session_id != sid
     async with seeded.sessionmaker() as db:

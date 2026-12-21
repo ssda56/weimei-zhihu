@@ -9,6 +9,20 @@ REAL_MEASUREMENT_SOURCE: str = "CLINICIAN_ENTRY"
 
 DataContextMode = Literal["CLINICAL", "DEMO_SIMULATION", "EMPTY"]
 SourcePolicy = Literal["auto", "real_only", "demo_sim_only"]
+TelemetrySourceStream = Literal["SIMULATOR", "CLINICAL"]
+
+CLINICAL_SOURCE_STREAM: str = "CLINICAL"
+SIMULATOR_SOURCE_STREAM: str = "SIMULATOR"
+
+
+def telemetry_source_stream(data_source: str) -> TelemetrySourceStream:
+    """Map any telemetry provenance to its isolated Kalman / sequence stream.
+
+    Every non-SIMULATOR source (HARDWARE_WIFI, HARDWARE_BLE, MANUAL and any future
+    clinical source) belongs to the CLINICAL stream.  Kalman state, sequence epochs,
+    deduplication and ordering are never shared between the two streams.
+    """
+    return "SIMULATOR" if str(data_source).upper() == SIMULATOR_SOURCE else "CLINICAL"
 
 
 def is_real_telemetry_source(source: str) -> bool:

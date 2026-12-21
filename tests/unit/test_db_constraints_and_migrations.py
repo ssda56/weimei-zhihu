@@ -23,7 +23,8 @@ from app.services.alert_service import ALERT_METRIC_VALUE_MAX_LEN, _build_sos_me
 
 V5 = "0005_schema_cleanup_rag_metadata"
 V6 = "0006_session_flag_check"
-HEAD = "0012_batch_import_and_title_zh"
+V12 = "0012_batch_import_and_title_zh"
+HEAD = "0013_telemetry_isolation_lacs"
 V11 = "0011_pubmed_fulltext_source"
 V10 = "0010_demo_patch_lifecycle"
 V9 = "0009_pubmed_academic_metadata"
@@ -35,6 +36,15 @@ for table in Base.metadata.tables.values():
     copy = table.to_metadata(_fixture_metadata)
     if "is_simulated" in copy.c:
         copy.c.is_simulated.default = None
+    for key in (
+        "source_stream",
+        "lacs_integral_source_mode",
+        "lacs_last_assessed_at",
+        "lacs_last_assessment_id",
+        "lacs_last_release_rate_pct",
+    ):
+        if key in copy.c:
+            copy.c[key].default = None
 TABLES = _fixture_metadata.tables
 sessions = TABLES["t_monitoring_session"]
 readings = TABLES["t_sensor_reading"]
@@ -121,16 +131,16 @@ def _compare_schema(engine: sa.Engine, orm: sa.Engine, revision: str) -> None:
         )
     actual, expected = sa.inspect(engine), sa.inspect(orm)
     tables = set(actual.get_table_names()) - {"alembic_version"}
-    legacy = set() if revision in (HEAD, V11, V10, V9, V8) else {"t_knowledge_audit_log"}
-    if revision not in (HEAD, V11, V10):
+    legacy = set() if revision in (HEAD, V12, V11, V10, V9, V8) else {"t_knowledge_audit_log"}
+    if revision not in (HEAD, V12, V11, V10):
         legacy.update({"t_demo_runtime_config", "t_demo_patch_policy"})
-    if revision != HEAD:
+    if revision not in (HEAD, V12):
         legacy.update({"t_rag_import_session", "t_rag_import_item"})
     assert len(tables) == (
         21
-        if revision == HEAD
+        if revision in (HEAD, V12)
         else 19
-        if revision in (HEAD, V11, V10)
+        if revision in (HEAD, V12, V11, V10)
         else 17
         if revision in (V9, V8)
         else 16
@@ -138,10 +148,22 @@ def _compare_schema(engine: sa.Engine, orm: sa.Engine, revision: str) -> None:
     assert tables | legacy == set(expected.get_table_names()) == set(TABLES)
     for name in tables:
         columns = {c["name"]: c["nullable"] for c in expected.get_columns(name)}
-        if name == "t_knowledge_doc" and revision != HEAD:
+        if revision != HEAD and name in {"t_sensor_reading", "t_monitoring_session"}:
+            new_columns = {
+                "t_sensor_reading": {"source_stream": False},
+                "t_monitoring_session": {
+                    "lacs_integral_source_mode": False,
+                    "lacs_last_assessed_at": True,
+                    "lacs_last_assessment_id": True,
+                    "lacs_last_release_rate_pct": True,
+                },
+            }[name]
+            for key, nullable in new_columns.items():
+                assert columns.pop(key) is nullable
+        if name == "t_knowledge_doc" and revision not in (HEAD, V12):
             assert columns.pop("title_zh") is False
             assert columns.pop("collection_name") is False
-        if revision not in (HEAD, V11, V10) and name in {
+        if revision not in (HEAD, V12, V11, V10) and name in {
             "t_patient",
             "t_patch",
             "t_device",
@@ -150,7 +172,7 @@ def _compare_schema(engine: sa.Engine, orm: sa.Engine, revision: str) -> None:
             assert columns.pop("is_simulated") is False
         if name == "t_knowledge_doc":
             for key, length in (("fulltext_source_channel", 32), ("fulltext_source_url", 512)):
-                if revision not in (HEAD, V11):
+                if revision not in (HEAD, V12, V11):
                     assert columns.pop(key) is False
                 else:
                     assert (
@@ -159,8 +181,8 @@ def _compare_schema(engine: sa.Engine, orm: sa.Engine, revision: str) -> None:
                     )
             assert next(
                 c["type"].length for c in actual.get_columns(name) if c["name"] == "title"
-            ) == (512 if revision in (HEAD, V11, V10, V9) else 200)
-            if revision not in (HEAD, V11, V10, V9):
+            ) == (512 if revision in (HEAD, V12, V11, V10, V9) else 200)
+            if revision not in (HEAD, V12, V11, V10, V9):
                 for key in (
                     "authors_json",
                     "journal",
@@ -169,7 +191,7 @@ def _compare_schema(engine: sa.Engine, orm: sa.Engine, revision: str) -> None:
                     "fulltext_license",
                 ):
                     columns.pop(key)
-        if revision not in (HEAD, V11, V10, V9, V8) and name == "t_knowledge_doc":
+        if revision not in (HEAD, V12, V11, V10, V9, V8) and name == "t_knowledge_doc":
             for key in [
                 "is_deleted",
                 "deleted_at",
@@ -189,7 +211,7 @@ def _compare_schema(engine: sa.Engine, orm: sa.Engine, revision: str) -> None:
         if revision in (V5, V6) and name in additions:
             assert columns.pop(additions[name]) is False
         assert {c["name"]: c["nullable"] for c in actual.get_columns(name)} == columns, name
-        if revision in (HEAD, V11, V10, V9, V8) and name in additions:
+        if revision in (HEAD, V12, V11, V10, V9, V8) and name in additions:
             for inspector in (actual, expected):
                 indexes = {
                     idx["name"]: idx["column_names"]
@@ -209,12 +231,24 @@ def _compare_schema(engine: sa.Engine, orm: sa.Engine, revision: str) -> None:
                         "updated_at",
                     ]
         fk, uq = _foreign_keys(expected, name), _unique(expected, name)
-        if name == "t_knowledge_doc" and revision not in (HEAD, V11, V10, V9, V8):
+        if revision != HEAD and name == "t_sensor_reading":
+            uq.discard(("session_id", "source_stream", "seq_epoch", "seq_no"))
+            uq.add(("session_id", "seq_epoch", "seq_no"))
+        if name == "t_knowledge_doc" and revision not in (HEAD, V12, V11, V10, V9, V8):
             fk.remove((("deleted_by_user_id",), "t_user", ("id",), "SET NULL"))
             uq.remove(("pmid",))
             uq.remove(("source_origin", "external_id"))
         assert _foreign_keys(actual, name) == fk, name
         assert _unique(actual, name) == uq, name
+    if revision == HEAD:
+        reading_indexes = {
+            i["name"]: i["column_names"] for i in actual.get_indexes("t_sensor_reading")
+        }
+        assert reading_indexes["idx_reading_session_stream_time"] == [
+            "session_id",
+            "source_stream",
+            "recorded_at",
+        ]
     for table, col in {
         "t_user": "username",
         "t_patient": "patient_code",
@@ -247,6 +281,7 @@ def test_full_chain_and_orm(migration: tuple[Config, sa.Engine], tmp_path: Path)
         V9,
         V10,
         V11,
+        V12,
         HEAD,
     ]
     assert Path(chain[4].path).name == "0005_schema_cleanup_and_rag_metadata.py"
@@ -263,6 +298,8 @@ def test_full_chain_and_orm(migration: tuple[Config, sa.Engine], tmp_path: Path)
                 conn.exec_driver_sql("PRAGMA foreign_keys=ON")
                 _seed(conn)
                 _check_flags(conn)
+        command.downgrade(cfg, V12)
+        _compare_schema(engine, orm, V12)
         command.downgrade(cfg, V11)
         _compare_schema(engine, orm, V11)
         command.downgrade(cfg, V10)
@@ -682,3 +719,178 @@ def test_demo_upgrade_after_manual_spare_patch(migration):
         assert conn.execute(
             sa.select(policy.c.patient_id, policy.c.wound_id, policy.c.demo_time_offset_seconds)
         ).one() == (1, 1, 0)
+
+
+def test_telemetry_isolation_lacs_0013_backfill_constraints_and_roundtrip(migration):
+    """Upgrade 0012 -> 0013 backfills the stream, swaps uniqueness and reverses cleanly."""
+    cfg, engine = migration
+    command.upgrade(cfg, V12)
+    with engine.begin() as conn:
+        conn.exec_driver_sql("PRAGMA foreign_keys=ON")
+        _seed(conn)
+        conn.execute(_session(1, 1))
+        conn.execute(_reading(0).values(data_source="SIMULATOR"))
+        conn.execute(_reading(0).values(data_source="HARDWARE_WIFI", seq_no=1))
+        reading_ids = list(conn.scalars(sa.select(readings.c.id).order_by(readings.c.id)))
+        assert len(reading_ids) == 2
+        conn.execute(
+            TABLES["t_kinetics_assessment"]
+            .insert()
+            .values(
+                reading_id=reading_ids[0],
+                session_id=1,
+                lacs_release_rate_pct=26.5,
+                zfms_pod_activity=20.0,
+                zfms_sod_activity=80.0,
+                wound_stage="PROLIFERATION",
+                risk_score=10,
+            )
+        )
+        conn.execute(
+            TABLES["t_alert"]
+            .insert()
+            .values(
+                session_id=1,
+                reading_id=reading_ids[0],
+                severity="WARNING",
+                metric_name="ph",
+                metric_value="8.0 pH",
+                threshold_desc="test",
+                title="test",
+                recommendation="test",
+            )
+        )
+
+    def enforce_fk(connection, record):
+        connection.execute("PRAGMA foreign_keys=ON")
+
+    sa.event.listen(sa.Engine, "connect", enforce_fk)
+    try:
+        command.upgrade(cfg, HEAD)
+    finally:
+        sa.event.remove(sa.Engine, "connect", enforce_fk)
+
+    with engine.connect() as conn:
+        assert conn.exec_driver_sql("SELECT version_num FROM alembic_version").scalar_one() == HEAD
+        inspector = sa.inspect(conn)
+        assert conn.exec_driver_sql("PRAGMA foreign_key_check").all() == []
+        assert conn.execute(
+            sa.select(readings.c.data_source, readings.c.source_stream).order_by(readings.c.id)
+        ).all() == [("SIMULATOR", "SIMULATOR"), ("HARDWARE_WIFI", "CLINICAL")]
+        assert conn.scalar(sa.select(sa.func.count()).select_from(TABLES["t_alert"])) == 1
+        assert (
+            conn.scalar(sa.select(sa.func.count()).select_from(TABLES["t_kinetics_assessment"]))
+            == 1
+        )
+        assert conn.execute(
+            sa.select(
+                sessions.c.lacs_integral_source_mode,
+                sessions.c.lacs_last_assessed_at,
+                sessions.c.lacs_last_assessment_id,
+                sessions.c.lacs_last_release_rate_pct,
+            )
+        ).one() == ("", None, None, None)
+        unique_keys = _unique(inspector, "t_sensor_reading")
+        assert ("session_id", "source_stream", "seq_epoch", "seq_no") in unique_keys
+        assert ("session_id", "seq_epoch", "seq_no") not in unique_keys
+        indexes = {
+            idx["name"]: idx["column_names"] for idx in inspector.get_indexes("t_sensor_reading")
+        }
+        assert indexes["idx_reading_session_stream_time"] == [
+            "session_id",
+            "source_stream",
+            "recorded_at",
+        ]
+
+    # The new key permits the same seq within two streams, but never within one stream.
+    with engine.begin() as conn:
+        conn.exec_driver_sql("PRAGMA foreign_keys=ON")
+        conn.execute(
+            _reading(0).values(
+                data_source="HARDWARE_WIFI",
+                source_stream="CLINICAL",
+            )
+        )
+    with pytest.raises(sa.exc.IntegrityError, match="source_stream"), engine.begin() as conn:
+        conn.execute(
+            _reading(0).values(
+                data_source="HARDWARE_WIFI",
+                source_stream="CLINICAL",
+            )
+        )
+
+    # Downgrade must refuse to collapse cross-stream duplicate sequence numbers.
+    with engine.connect() as conn:
+        assert (
+            conn.exec_driver_sql(
+                "SELECT COUNT(*) FROM (SELECT 1 FROM t_sensor_reading "
+                "GROUP BY session_id, seq_epoch, seq_no HAVING COUNT(*) > 1)"
+            ).scalar_one()
+            > 0
+        )
+    with pytest.raises(RuntimeError, match="Cannot downgrade 0013"):
+        command.downgrade(cfg, V12)
+    with engine.begin() as conn:
+        conn.execute(
+            sa.text(
+                "DELETE FROM t_sensor_reading WHERE session_id = 1 "
+                "AND source_stream = 'CLINICAL' AND seq_no = 0"
+            )
+        )
+
+    command.downgrade(cfg, V12)
+    with engine.connect() as conn:
+        inspector = sa.inspect(conn)
+        assert conn.exec_driver_sql("PRAGMA foreign_key_check").all() == []
+        assert "source_stream" not in {c["name"] for c in inspector.get_columns("t_sensor_reading")}
+        assert {
+            "lacs_integral_source_mode",
+            "lacs_last_assessed_at",
+            "lacs_last_assessment_id",
+            "lacs_last_release_rate_pct",
+        }.isdisjoint({c["name"] for c in inspector.get_columns("t_monitoring_session")})
+        assert ("session_id", "seq_epoch", "seq_no") in _unique(inspector, "t_sensor_reading")
+        assert conn.scalar(sa.select(sa.func.count()).select_from(readings)) == 2
+
+    command.upgrade(cfg, HEAD)
+    with engine.connect() as conn:
+        assert conn.execute(
+            sa.select(readings.c.data_source, readings.c.source_stream).order_by(readings.c.id)
+        ).all() == [("SIMULATOR", "SIMULATOR"), ("HARDWARE_WIFI", "CLINICAL")]
+
+
+def test_telemetry_isolation_lacs_0013_mysql_offline_sql():
+    from io import StringIO
+    from runpy import run_path
+
+    from alembic.migration import MigrationContext
+    from alembic.operations import Operations
+
+    output = StringIO()
+    ctx = MigrationContext.configure(
+        dialect_name="mysql", opts={"as_sql": True, "output_buffer": output}
+    )
+    script = run_path(
+        str(
+            Path(__file__).resolve().parents[2]
+            / "alembic/versions/0013_telemetry_isolation_lacs.py"
+        )
+    )
+    with Operations.context(ctx):
+        script["upgrade"]()
+        script["downgrade"]()
+    sql = output.getvalue()
+    assert "source_stream VARCHAR(16) NOT NULL DEFAULT 'CLINICAL'" in sql
+    assert "UPDATE t_sensor_reading SET source_stream = 'SIMULATOR'" in sql
+    assert sql.index("ADD CONSTRAINT uk_session_stream_epoch_seq") < sql.index(
+        "DROP INDEX uk_session_epoch_seq"
+    )
+    assert sql.index("ADD CONSTRAINT uk_session_epoch_seq") < sql.index(
+        "DROP INDEX uk_session_stream_epoch_seq"
+    )
+    assert "CREATE INDEX idx_reading_session_stream_time" in sql
+    assert "lacs_last_assessment_id BIGINT" in sql
+    assert "lacs_last_assessed_at DATETIME" in sql
+    assert "lacs_last_release_rate_pct FLOAT" in sql
+    assert "TEXT NOT NULL DEFAULT" not in sql
+    assert "CREATE TRIGGER" not in sql

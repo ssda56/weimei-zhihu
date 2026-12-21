@@ -24,18 +24,30 @@ async def persist_reading(
     """
     should_update_device = False
     if update_device_state:
-        latest_device_recorded_at = await session.scalar(
+        latest_stream_recorded_at = await session.scalar(
             select(func.max(SensorReading.recorded_at))
             .join(MonitoringSession, SensorReading.session_id == MonitoringSession.id)
-            .where(MonitoringSession.device_id == device.id)
+            .where(
+                MonitoringSession.device_id == device.id,
+                SensorReading.source_stream == normalized.source_stream,
+            )
         )
-        not_older_than_device = (
-            device.last_seen_at is None or normalized.recorded_at >= device.last_seen_at
-        )
-        not_older_than_readings = (
-            latest_device_recorded_at is None or normalized.recorded_at >= latest_device_recorded_at
-        )
-        should_update_device = not_older_than_device and not_older_than_readings
+        if normalized.source_stream == "CLINICAL":
+            # Clinical telemetry is authoritative even if a simulator frame previously
+            # touched the shared device snapshot with a later (non-clinical) timestamp.
+            should_update_device = (
+                latest_stream_recorded_at is None
+                or normalized.recorded_at >= latest_stream_recorded_at
+            )
+        else:
+            not_older_than_device = (
+                device.last_seen_at is None or normalized.recorded_at >= device.last_seen_at
+            )
+            not_older_than_readings = (
+                latest_stream_recorded_at is None
+                or normalized.recorded_at >= latest_stream_recorded_at
+            )
+            should_update_device = not_older_than_device and not_older_than_readings
 
     metric_quality_payload = {k: v.value for k, v in normalized.metric_quality.items()}
     reading = SensorReading(
@@ -55,6 +67,7 @@ async def persist_reading(
         raw_ide_impedance_ohm=normalized.raw_ide_impedance_ohm,
         raw_hex_frame=normalized.raw_hex_frame,
         data_source=normalized.data_source.value,
+        source_stream=normalized.source_stream,
         calibration_version=normalized.calibration_version,
         quality_status=normalized.quality_status.value,
         metric_quality_json=json.dumps(metric_quality_payload, ensure_ascii=False),
