@@ -1238,10 +1238,10 @@ export const fetchBatchSessionApi = (uid: string, signal?: AbortSignal) =>
   batchRequest(sessionPath(uid), "GET", undefined, signal);
 export const finalizeBatchSessionApi = (uid: string, signal?: AbortSignal) =>
   batchRequest(sessionPath(uid) + "/finalize", "POST", undefined, signal);
-export const cancelBatchSessionApi = (uid: string) =>
-  batchRequest(sessionPath(uid) + "/cancel", "POST");
-export const retryBatchSessionApi = (uid: string) =>
-  batchRequest(sessionPath(uid) + "/retry", "POST");
+export const cancelBatchSessionApi = (uid: string, signal?: AbortSignal) =>
+  batchRequest(sessionPath(uid) + "/cancel", "POST", undefined, signal);
+export const retryBatchSessionApi = (uid: string, signal?: AbortSignal) =>
+  batchRequest(sessionPath(uid) + "/retry", "POST", undefined, signal);
 /** Correct one preview item (identity / attachment) and get the re-verified session detail. */
 export function patchBatchItemApi(
   uid: string,
@@ -1372,6 +1372,8 @@ export async function uploadBatchFiles(
     }
   }
   signal.throwIfAborted();
+  // finalize answers as soon as the server has queued background parsing; the caller polls the
+  // session for real parse progress instead of waiting for the preview here.
   return finalizeBatchSessionApi(sessionUid, signal);
 }
 

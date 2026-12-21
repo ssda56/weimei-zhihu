@@ -26,17 +26,77 @@ const scopeName = (scope?: string | null) =>
         ? "全文"
         : "原有内容";
 
-export function documentError(err: unknown) {
+const GENERIC_ERROR = "操作未完成，请检查网络和输入内容后重试。";
+
+function generalFallback(status: number) {
+  return status >= 500 ? "服务暂时不可用，请稍后重试。" : GENERIC_ERROR;
+}
+
+/** Chinese fallback by status for an upload whose server response carries no usable message. */
+function uploadFallback(status: number) {
+  if (status === 413) return "文件体积超出上传上限，请压缩或拆分后重试。";
+  if (status === 422) return "文件无法解析，请确认文件未损坏、未加密且符合格式要求后重试。";
+  if (status === 415) return "不支持的文件格式，请选择 PDF、MD 或 DOCX 文件。";
+  return generalFallback(status);
+}
+
+/**
+ * A short Chinese sentence is shown verbatim (it may mention PDF, MB, pages or a timeout).
+ * Markup, stack traces, paths and raw payloads are never echoed.
+ */
+const UNSAFE_TEXT =
+  /[<>\\{}\n\r]|Traceback|File "|\.py\b|\/[A-Za-z0-9_.-]+\/|[\w.-]+\/[\w.-]+\.[A-Za-z0-9]{1,5}\b/;
+
+function safeText(raw: string): string | null {
+  const text = raw.trim();
+  if (!text || text.length > 200) return null;
+  if (!/[\u4e00-\u9fff]/.test(text)) return null;
+  if (UNSAFE_TEXT.test(text)) return null;
+  return text;
+}
+
+/** The backend-authored `detail` of an `API <status>: {json}` error body. */
+function backendDetail(body: string): string | null {
+  let detail: unknown;
+  try {
+    detail = (JSON.parse(body) as { detail?: unknown } | null)?.detail;
+  } catch {
+    // A plain-text body may itself be the backend sentence (still filtered by safeText).
+    return safeText(body);
+  }
+  if (typeof detail === "string") return safeText(detail);
+  if (!Array.isArray(detail)) return null;
+  // Validation errors: keep only their string `msg` entries.
+  return safeText(
+    detail
+      .map((entry) =>
+        entry &&
+        typeof entry === "object" &&
+        typeof (entry as { msg?: unknown }).msg === "string"
+          ? (entry as { msg: string }).msg
+          : "",
+      )
+      .filter(Boolean)
+      .join("；"),
+  );
+}
+
+export function documentError(err: unknown, context: "upload" | "general" = "general") {
   const message = err instanceof Error ? err.message : "";
-  const status = message.match(/^API (\d+): /)?.[1];
-  if (status === "403") return "当前账号无权执行此操作。";
-  if (status === "401") return "登录已过期，请重新登录。";
+  const api = /^API (\d+): /.exec(message);
+  const status = api ? Number(api[1]) : NaN;
+  if (status === 403) return "当前账号无权执行此操作。";
+  if (status === 401) return "登录已过期，请重新登录。";
   if (message.includes("Unsupported document format")) return "请选择 PDF、MD 或 DOCX 文件。";
   if (message.includes("Uploaded document is empty")) return "文件内容为空，请重新选择。";
-  const detail = message.match(/"detail"\s*:\s*"([^"]+)"/)?.[1] ?? message;
-  return /[\u4e00-\u9fff]/.test(detail) && !/[a-zA-Z_{}]/.test(detail)
-    ? detail
-    : "操作未完成，请检查网络和输入内容后重试。";
+  if (api) {
+    const detail = backendDetail(message.slice(api[0].length));
+    if (detail) return detail;
+    // File-specific wording only where a file was uploaded; other 422/413s stay generic.
+    return context === "upload" ? uploadFallback(status) : generalFallback(status);
+  }
+  // A plain server-side reason (e.g. per-document failure text) is shown when it is safe.
+  return safeText(message) ?? GENERIC_ERROR;
 }
 
 export function DocumentLibrary({
@@ -109,10 +169,9 @@ export function DocumentLibrary({
   async function run(
     label: string,
     task: () => Promise<Notice>,
-    restoreId?: number,
-    /** A confirmed upgrade must not be swallowed while the list happens to be reloading. */
-    force = false,
+    options: { restoreId?: number; force?: boolean; upload?: boolean } = {},
   ) {
+    const { restoreId, force = false, upload = false } = options;
     if (!doctor || busy || (!force && (loading || pending || loadError))) return;
     setBusy(label);
     setRestoring(restoreId);
@@ -124,7 +183,7 @@ export function DocumentLibrary({
       confirm(undefined);
       navigate({});
     } catch (err) {
-      setError(documentError(err));
+      setError(documentError(err, upload ? "upload" : "general"));
     } finally {
       setRestoring(undefined);
       setBusy("");
@@ -198,8 +257,7 @@ export function DocumentLibrary({
                 (DOC_STATUS_LABELS[r.status] ?? "请核对索引状态")),
         };
       },
-      undefined,
-      allowContentUpgrade,
+      { force: allowContentUpgrade, upload: true },
     );
   }
 
@@ -211,7 +269,7 @@ export function DocumentLibrary({
         onSourceChange([id], false);
         return { text: "文献已恢复。" + (result.vectorCleanupPending ? "索引待清理。" : "") };
       },
-      id,
+      { restoreId: id },
     );
   }
 
