@@ -59,6 +59,13 @@ class AiSessionResponse(BaseModel):
     messages: list[AiMessageResponse] = Field(default_factory=list)
 
 
+class AiSessionDeleteResponse(BaseModel):
+    """Acknowledgement for a permanently deleted AI conversation."""
+
+    id: int
+    deleted: bool = True
+
+
 class AiReportResponse(BaseModel):
     """Persisted 5-layer verified clinical wound assessment report."""
 

@@ -10,7 +10,8 @@ from datetime import datetime
 from typing import Any
 
 import httpx
-from sqlalchemy import desc, select
+from sqlalchemy import delete, desc, select
+from sqlalchemy.engine import CursorResult
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import Settings
@@ -1608,6 +1609,39 @@ async def list_wound_reports(
         )
     await _annotate_citation_availability(session, [row.citations for row in results])
     return results
+
+
+async def delete_user_ai_session(
+    session: AsyncSession,
+    *,
+    ai_session_id: int,
+    user_id: int,
+) -> None:
+    """Permanently delete one AI conversation owned by `user_id` and all of its turns."""
+    try:
+        owned_id = await session.scalar(
+            select(AiSession.id)
+            .where(AiSession.id == ai_session_id, AiSession.user_id == user_id)
+            .with_for_update()
+        )
+        if owned_id is None:
+            raise AiSessionNotFoundError("AI conversation session not found")
+        await session.execute(
+            delete(AiMessage)
+            .where(AiMessage.ai_session_id == ai_session_id)
+            .execution_options(synchronize_session=False)
+        )
+        result = await session.execute(
+            delete(AiSession)
+            .where(AiSession.id == ai_session_id, AiSession.user_id == user_id)
+            .execution_options(synchronize_session=False)
+        )
+        if not isinstance(result, CursorResult) or result.rowcount != 1:
+            raise AiSessionNotFoundError("AI conversation session not found")
+        await session.commit()
+    except Exception:
+        await session.rollback()
+        raise
 
 
 async def list_user_ai_sessions(
