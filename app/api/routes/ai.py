@@ -2,7 +2,7 @@
 
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, Request, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from fastapi.responses import StreamingResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -23,10 +23,13 @@ from app.schemas.ai import (
     AiStatusResponse,
 )
 from app.services.ai.orchestrator import (
+    AiSessionNotFoundError,
+    AiSessionWoundMismatchError,
     generate_and_persist_report,
     list_user_ai_sessions,
     list_wound_reports,
     stream_verified_chat_sse,
+    validate_ai_session_binding,
 )
 
 router = APIRouter(prefix="/ai", tags=["ai"])
@@ -53,8 +56,12 @@ async def get_ai_status(
 async def get_ai_sessions(
     current_user: Annotated[TokenPayload, Depends(get_current_user)],
     session: Annotated[AsyncSession, Depends(get_db_session)],
+    wound_id: int | None = Query(default=None, gt=0),
 ) -> list[AiSessionResponse]:
-    """List current authenticated user's AI conversation sessions."""
+    """List current user's AI conversation sessions, optionally scoped to one authorized wound."""
+    if wound_id is not None:
+        wound = await authorize_wound_access(wound_id, current_user, session)
+        return await list_user_ai_sessions(session, current_user.user_id, wound_id=wound.id)
     return await list_user_ai_sessions(session, current_user.user_id)
 
 
@@ -68,6 +75,24 @@ async def post_ai_chat_stream(
 ) -> StreamingResponse:
     """Verify-Before-Emit SSE chat (stage -> verification -> verified_chunk -> charts -> done)."""
     wound = await authorize_wound_access(payload.wound_id, current_user, session)
+    if payload.ai_session_id is not None:
+        try:
+            await validate_ai_session_binding(
+                session,
+                ai_session_id=payload.ai_session_id,
+                user_id=current_user.user_id,
+                wound_id=wound.id,
+            )
+        except AiSessionNotFoundError:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="AI conversation session not found",
+            ) from None
+        except AiSessionWoundMismatchError:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="AI session does not belong to the specified wound",
+            ) from None
     db: DatabaseManager = request.app.state.db
     stream = stream_verified_chat_sse(
         db,
