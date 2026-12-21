@@ -1,5 +1,6 @@
 """Typed contracts for StructuredClinicalDraft and 5-layer Verify-Before-Emit verification."""
 
+from datetime import datetime
 from typing import Literal
 
 from pydantic import BaseModel, Field
@@ -100,3 +101,23 @@ class VerificationResult(BaseModel):
     engine_used: str | None = None
     fallback_reason: str | None = None
     task_checks: list[TaskCheck] = Field(default_factory=list)
+
+
+class ReportRiskScoreMeta(BaseModel):
+    """Audit metadata for the infection-risk value captured in a report snapshot."""
+
+    model_version: str | None = None
+    assessed_at: datetime | None = None
+    session_id: int | None = None
+    unavailable_reason: str | None = None
+
+
+class ReportArchiveSnapshot(BaseModel):
+    """Same-run structured fields required to archive a verified answer as a formal report."""
+
+    version: Literal[1] = 1
+    wound_stage: str
+    infection_risk_score: int | None = None
+    predicted_healing_days: float | None = None
+    lacs_release_advice: str = ""
+    risk_score_meta: ReportRiskScoreMeta = Field(default_factory=ReportRiskScoreMeta)

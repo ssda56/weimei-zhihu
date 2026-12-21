@@ -66,6 +66,12 @@ class AiSessionDeleteResponse(BaseModel):
     deleted: bool = True
 
 
+class AiReportArchiveRequest(BaseModel):
+    """Archive one already verified assistant message owned by the current doctor."""
+
+    message_id: int = Field(gt=0)
+
+
 class AiReportResponse(BaseModel):
     """Persisted 5-layer verified clinical wound assessment report."""
 

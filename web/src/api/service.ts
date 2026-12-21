@@ -713,6 +713,22 @@ export async function generateAiReportApi(woundId: number): Promise<AiReport> {
   return mapAiReport(raw);
 }
 
+/** Persist a complete verified report message without rerunning AI/RAG when its snapshot exists. */
+export async function archiveAiReportFromMessageApi(
+  woundId: number,
+  messageId: number,
+): Promise<AiReport> {
+  if (!Number.isInteger(messageId) || messageId <= 0) {
+    throw new Error("无效的 AI 会话消息。");
+  }
+  const raw = await apiFetch<Record<string, unknown>>(`/ai/reports/${woundId}/archive`, {
+    method: "POST",
+    token: currentToken(),
+    body: JSON.stringify({ message_id: messageId }),
+  });
+  return mapAiReport(raw);
+}
+
 // Uploads and PubMed imports can change retrieval without a deletion/restoration callback.
 const ragIndexEvents = new EventTarget();
 
