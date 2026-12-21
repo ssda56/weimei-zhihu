@@ -8,7 +8,10 @@ import {
   PUBMED_CHANNEL_LABELS,
   SOURCE_TYPE_LABELS,
   EVIDENCE_LEVEL_LABELS,
+  BATCH_CONFLICT_KIND_LABELS,
   type BatchImportItem,
+  type BatchAttachmentOption,
+  type BatchItemPatch,
   type BatchReview,
   type BatchSubmission,
   type BatchImportSessionDetail as Detail,
@@ -24,19 +27,26 @@ import {
   submitBatchSessionApi,
   cancelBatchSessionApi,
   retryBatchSessionApi,
+  patchBatchItemApi,
 } from "@/api/service";
 
 const field = "rounded-lg bg-surface border border-hairline p-1.5 min-w-0 max-w-full";
 function allowed(item: BatchImportItem) {
   return (
-    !item.identityConflict &&
+    !hardConflict(item) &&
     !["DUPLICATE_IN_LIBRARY", "DUPLICATE_IN_BATCH", "PARSE_FAILED"].includes(item.previewStatus)
   );
+}
+// An explicit identity conflict can never be ticked directly: skip it or correct and re-verify.
+function hardConflict(item: BatchImportItem) {
+  return item.identityConflict || item.conflictKind === "IDENTITY_CONFLICT";
 }
 function initialReview(i: BatchImportItem): BatchReview {
   return {
     itemId: i.itemId,
-    selected: i.previewStatus === "READY_FULLTEXT" || i.previewStatus === "MISSING_ATTACHMENT",
+    selected:
+      !hardConflict(i) &&
+      (i.previewStatus === "READY_FULLTEXT" || i.previewStatus === "MISSING_ATTACHMENT"),
     allowUpgrade: false,
     confirmAttachment: false,
     title: i.title,
@@ -97,18 +107,20 @@ function ReviewFields({
           onChange={(e) => change({ tags: e.target.value })}
         />
       </label>
-      {i.previewStatus === "UPGRADABLE_ABSTRACT" && (
+      {(i.previewStatus === "UPGRADABLE_ABSTRACT" ||
+        i.previewStatus === "UPGRADABLE_METADATA") && (
         <label>
           <input
             type="checkbox"
             checked={v.allowUpgrade}
             onChange={(e) => change({ selected: e.target.checked, allowUpgrade: e.target.checked })}
           />{" "}
-          允许升级为全文
+          {i.previewStatus === "UPGRADABLE_ABSTRACT" ? "允许升级为全文" : "允许升级为摘要"}
         </label>
       )}
       {i.previewStatus === "NEEDS_CONFIRM" && (
         <div className="w-full grid gap-2 sm:grid-cols-[2fr_1fr_6rem]">
+          <p className="w-full font-medium">{BATCH_CONFLICT_KIND_LABELS[i.conflictKind]}</p>
           <label>
             原始标题
             <input
@@ -150,12 +162,155 @@ function ReviewFields({
   );
 }
 
-function Preview({ data, submit }: { data: Detail; submit: (s: BatchSubmission) => void }) {
+/** Read-only comparison plus lightweight corrections for an explicit identity conflict. */
+function ConflictPanel({
+  item: i,
+  attachments,
+  busy,
+  correct,
+}: {
+  item: BatchImportItem;
+  attachments: BatchAttachmentOption[];
+  busy: boolean;
+  correct: (patch: BatchItemPatch) => void;
+}) {
+  const [doi, setDoi] = useState(i.doi);
+  const [pmid, setPmid] = useState(i.pmid);
+  const [title, setTitle] = useState(i.title);
+  return (
+    <div className="space-y-2 rounded-lg border border-red-200 bg-red-50/60 p-2">
+      <p className="font-medium text-red-800">
+        身份冲突：清单题录与附件提取的身份不一致，已默认跳过，不能直接勾选入库。
+      </p>
+      <div className="grid gap-2 sm:grid-cols-2">
+        <div className="rounded-lg bg-surface p-2">
+          <span className="block text-ink-secondary">清单题录</span>
+          <span className="block">标题：{i.title || "未识别标题"}</span>
+          <span className="block">
+            DOI：{i.doi || "—"} · PMID：{i.pmid || "—"}
+          </span>
+        </div>
+        <div className="rounded-lg bg-surface p-2">
+          <span className="block text-ink-secondary">附件提取</span>
+          <span className="block">标题：{i.attachmentTitle || "未提取"}</span>
+          <span className="block">
+            DOI：{i.attachmentDoi || "—"} · 附件：{i.attachment || "—"}
+          </span>
+        </div>
+      </div>
+      <div className="flex flex-wrap items-center gap-2">
+        <Button
+          size="xs"
+          variant="outline"
+          disabled={busy}
+          onClick={() => correct({ useAttachmentIdentity: true })}
+        >
+          采用附件身份
+        </Button>
+        <Button
+          size="xs"
+          variant="outline"
+          disabled={busy}
+          onClick={() => correct({ detachAttachment: true })}
+        >
+          解除错误附件
+        </Button>
+        <select
+          aria-label="改绑附件"
+          className={field}
+          value=""
+          disabled={busy || !attachments.length}
+          onChange={(e) => e.target.value && correct({ attachmentKey: e.target.value })}
+        >
+          <option value="">改绑附件…</option>
+          {attachments.map((a) => (
+            <option
+              key={a.key}
+              value={a.key}
+              disabled={a.assignedItemId !== null && a.assignedItemId !== i.itemId}
+            >
+              {a.filename}
+              {a.doi ? " · " + a.doi : ""}
+              {a.assignedItemId !== null && a.assignedItemId !== i.itemId
+                ? "（已关联其他条目）"
+                : ""}
+            </option>
+          ))}
+        </select>
+        <Button
+          size="xs"
+          variant="ghost"
+          disabled={busy}
+          onClick={() => {
+            // Keep skipping and discard the edits made in this panel.
+            setDoi(i.doi);
+            setPmid(i.pmid);
+            setTitle(i.title);
+          }}
+        >
+          保持跳过（默认）
+        </Button>
+        <span className="text-ink-secondary">不勾选即跳过，不影响其他文献提交。</span>
+      </div>
+      <div className="grid gap-2 sm:grid-cols-[1fr_1fr_2fr_auto] items-end">
+        <label>
+          DOI
+          <input
+            className={field + " w-full"}
+            value={doi}
+            onChange={(e) => setDoi(e.target.value)}
+          />
+        </label>
+        <label>
+          PMID
+          <input
+            className={field + " w-full"}
+            value={pmid}
+            onChange={(e) => setPmid(e.target.value)}
+          />
+        </label>
+        <label>
+          标题
+          <input
+            className={field + " w-full"}
+            value={title}
+            onChange={(e) => setTitle(e.target.value)}
+          />
+        </label>
+        <Button
+          size="xs"
+          disabled={busy}
+          onClick={() =>
+            correct({
+              title: title.trim(),
+              doiNormalized: doi.trim(),
+              pmid: pmid.trim(),
+            })
+          }
+        >
+          重新核验
+        </Button>
+      </div>
+    </div>
+  );
+}
+
+function Preview({
+  data,
+  submit,
+  patchItem,
+}: {
+  data: Detail;
+  submit: (s: BatchSubmission) => void;
+  patchItem: (itemId: number, patch: BatchItemPatch) => Promise<Detail | null>;
+}) {
   const [rows, setRows] = useState(() => data.items.map(initialReview));
   const [filter, setFilter] = useState("");
   const [online, setOnline] = useState(false);
   const [mode, setMode] = useState<PubMedImportMode>("PREFER_FULLTEXT");
   const [keep, setKeep] = useState(true);
+  const [correcting, setCorrecting] = useState<number | null>(null);
+  const [correctError, setCorrectError] = useState("");
   const hasCollection = data.items.some((i) => i.collectionName);
   const s = data.summary;
   const visible = data.items
@@ -168,11 +323,46 @@ function Preview({ data, submit }: { data: Detail; submit: (s: BatchSubmission) 
     (v, n) =>
       v.selected &&
       ((data.items[n].previewStatus === "UPGRADABLE_ABSTRACT" && !v.allowUpgrade) ||
+        (data.items[n].previewStatus === "UPGRADABLE_METADATA" && !v.allowUpgrade) ||
         (data.items[n].previewStatus === "NEEDS_CONFIRM" &&
           (!v.confirmAttachment ||
             !v.title.trim() ||
-            (v.year !== "" && (!/^\d{4}$/.test(v.year) || Number(v.year) > 2100))))),
+          (v.year !== "" && (!/^\d{4}$/.test(v.year) || Number(v.year) > 2100))))),
   );
+  // One item is corrected at a time; other rows keep their edits and selections.
+  async function correct(item: BatchImportItem, patch: BatchItemPatch) {
+    if (correcting !== null) return;
+    setCorrecting(item.itemId);
+    setCorrectError("");
+    try {
+      const next = await patchItem(item.itemId, patch);
+      if (!next) return;
+      const byId = new Map(next.items.map((i) => [i.itemId, i]));
+      setRows((prev) =>
+        next.items.length === prev.length
+          ? prev.map((r) => {
+              const ni = byId.get(r.itemId);
+              if (!ni) return r;
+              if (ni.itemId === item.itemId) return initialReview(ni);
+              // Never keep a row selected once the server no longer allows it.
+              return allowed(ni)
+                ? r
+                : { ...r, selected: false, allowUpgrade: false, confirmAttachment: false };
+            })
+          : next.items.map(initialReview),
+      );
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : "";
+      const detail = msg.match(/"detail"\s*:\s*"([^"]+)"/)?.[1] ?? msg;
+      setCorrectError(
+        !detail.startsWith("API ") && /[\u4e00-\u9fff]/.test(detail)
+          ? detail
+          : "重新核验未完成，请检查网络后重试。",
+      );
+    } finally {
+      setCorrecting(null);
+    }
+  }
   return (
     <>
       <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
@@ -183,6 +373,7 @@ function Preview({ data, submit }: { data: Detail; submit: (s: BatchSubmission) 
           知识库已存在: s.duplicateInLibrary,
           包内重复: s.duplicateInBatch,
           可升级摘要: s.upgradableAbstract,
+          可升级题录: s.upgradableMetadata ?? 0,
           待人工确认: s.needsConfirm,
           解析失败: s.parseFailed,
         }).map(([k, v]) => (
@@ -264,6 +455,11 @@ function Preview({ data, submit }: { data: Detail; submit: (s: BatchSubmission) 
                 <span className="bg-brand-soft px-2 py-1 rounded-lg">
                   {previewLabels[i.previewStatus]}
                 </span>
+                {i.previewStatus === "NEEDS_CONFIRM" && (
+                  <span className="rounded-lg bg-amber-50 px-2 py-1 text-amber-900">
+                    {BATCH_CONFLICT_KIND_LABELS[i.conflictKind]}
+                  </span>
+                )}
               </div>
               <p className="text-ink-secondary">
                 {[
@@ -278,7 +474,15 @@ function Preview({ data, submit }: { data: Detail; submit: (s: BatchSubmission) 
                   .join(" · ")}
               </p>
               {i.reason && <p>{i.reason}</p>}
-              {allowed(i) ? (
+              {hardConflict(i) ? (
+                <ConflictPanel
+                  key={`${i.itemId}:${i.doi}:${i.pmid}:${i.title}`}
+                  item={i}
+                  attachments={data.attachments ?? []}
+                  busy={correcting !== null}
+                  correct={(patch) => void correct(i, patch)}
+                />
+              ) : allowed(i) ? (
                 <ReviewFields item={i} value={v} change={change} />
               ) : (
                 <p>
@@ -291,6 +495,7 @@ function Preview({ data, submit }: { data: Detail; submit: (s: BatchSubmission) 
         })}
       </div>
       {invalid >= 0 && <p role="alert">请复核第 {invalid + 1} 篇的标题、年份与关联或升级授权。</p>}
+      {correctError && <p role="alert">{correctError}</p>}
       <Button
         size="sm"
         disabled={!count || invalid >= 0}
@@ -299,7 +504,10 @@ function Preview({ data, submit }: { data: Detail; submit: (s: BatchSubmission) 
             importMode: online ? mode : "PREFER_FULLTEXT",
             enrichMissingFulltext: online,
             preserveCollection: hasCollection && keep,
-            items: rows,
+            // Defence in depth: a hard conflict is never submitted as selected.
+            items: rows.map((r, n) =>
+              hardConflict(data.items[n]) ? { ...r, selected: false } : r,
+            ),
           })
         }
       >
@@ -492,7 +700,10 @@ export function BatchImportModal({
     setData(s);
     observe(s);
   }
-  async function run(label: string, action: (signal: AbortSignal) => Promise<Detail>) {
+  async function run(
+    label: string,
+    action: (signal: AbortSignal) => Promise<Detail>,
+  ): Promise<Detail | null> {
     controller.current?.abort();
     const c = new AbortController();
     controller.current = c;
@@ -500,9 +711,11 @@ export function BatchImportModal({
     setError("");
     try {
       const next = await action(c.signal);
-      if (!c.signal.aborted) apply(next);
+      if (c.signal.aborted) return null;
+      apply(next);
+      return next;
     } catch (e) {
-      if (c.signal.aborted) return;
+      if (c.signal.aborted) return null;
       const msg = e instanceof Error ? e.message : "";
       if (msg.includes("原始文件")) files.current = undefined;
       const detail = msg.match(/"detail"\s*:\s*"([^"]+)"/)?.[1] ?? msg;
@@ -511,6 +724,7 @@ export function BatchImportModal({
           ? detail
           : "操作未完成，请检查网络或文件格式后重试。",
       );
+      return null;
     } finally {
       if (!c.signal.aborted) setBusy("");
     }
@@ -647,6 +861,15 @@ export function BatchImportModal({
             <Preview
               data={data}
               submit={(s) => void run("正在提交", () => submitBatchSessionApi(data.sessionUid, s))}
+              patchItem={(itemId, patch) =>
+                run("正在重新核验", (signal) =>
+                  patchBatchItemApi(data.sessionUid, itemId, patch, signal),
+                ).then((next) => {
+                  // Surface a failed re-verification next to the item as well.
+                  if (!next) throw new Error("重新核验未完成，条目保持原状，请稍后重试。");
+                  return next;
+                })
+              }
             />
           )}
           {data && !preview && !uploading && <Progress data={data} />}

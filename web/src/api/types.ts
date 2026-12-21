@@ -498,6 +498,9 @@ export interface UploadKnowledgeResult {
   duplicate: boolean;
   inTrash: boolean;
   upgraded: boolean;
+  /** The library copy holds less than this upload offers; a confirmed re-upload can upgrade it. */
+  upgradable?: boolean;
+  existingContentScope?: string | null;
   matchedBy: string;
   contentScope: string;
   message: string;
@@ -656,6 +659,7 @@ export const PUBMED_LOCAL_STATUS_LABELS = {
   IN_LIBRARY: "已入库",
   IN_TRASH: "在回收站",
   UPGRADABLE_ABSTRACT: "可升级为全文",
+  UPGRADABLE_METADATA: "可升级题录",
 };
 export const PUBMED_IMPORT_ITEM_STATUS_LABELS = {
   QUEUED: "排队中",
@@ -788,6 +792,7 @@ export const BATCH_PREVIEW_LABELS = {
   READY_FULLTEXT: "已匹配全文",
   MISSING_ATTACHMENT: "缺失附件",
   UPGRADABLE_ABSTRACT: "可升级摘要",
+  UPGRADABLE_METADATA: "可升级题录",
   DUPLICATE_IN_LIBRARY: "知识库已存在",
   DUPLICATE_IN_BATCH: "包内重复",
   NEEDS_CONFIRM: "待确认",
@@ -801,6 +806,7 @@ export interface BatchImportSummary {
   duplicateInLibrary: number;
   duplicateInBatch: number;
   upgradableAbstract: number;
+  upgradableMetadata: number;
   needsConfirm: number;
   parseFailed: number;
 }
@@ -818,6 +824,9 @@ export interface BatchImportItem {
   collectionName: string;
   attachment: string;
   identityConflict: boolean;
+  conflictKind: BatchConflictKind;
+  attachmentDoi: string | null;
+  attachmentTitle: string | null;
   downgraded: boolean;
   reason: string;
   sourceType: KnowledgeDocument["sourceType"];
@@ -826,6 +835,38 @@ export interface BatchImportItem {
   contentScope: string | null;
   fulltextSourceChannel: PubMedAcquisition["fulltextSourceChannel"] | "LOCAL_PDF";
   retryable: boolean;
+}
+export type BatchConflictKind =
+  | "NONE"
+  | "WEAK_MATCH"
+  | "MISSING_IDENTITY"
+  | "IDENTITY_CONFLICT"
+  | "CORRUPT_ATTACHMENT";
+export const BATCH_CONFLICT_KIND_LABELS: Record<BatchConflictKind, string> = {
+  NONE: "无冲突",
+  WEAK_MATCH: "题录与附件匹配待确认",
+  MISSING_IDENTITY: "缺少题录标识，需人工确认",
+  IDENTITY_CONFLICT: "身份冲突",
+  CORRUPT_ATTACHMENT: "附件损坏",
+};
+/** One uploaded attachment that can be bound to an item. */
+export interface BatchAttachmentOption {
+  key: string;
+  filename: string;
+  doi: string | null;
+  title: string;
+  assignedItemId: number | null;
+}
+/** Server-side correction of one batch item; the response is the refreshed session detail. */
+export interface BatchItemPatch {
+  title?: string;
+  authors?: string;
+  year?: number | null;
+  doiNormalized?: string;
+  pmid?: string;
+  useAttachmentIdentity?: boolean;
+  detachAttachment?: boolean;
+  attachmentKey?: string;
 }
 export interface BatchReview {
   itemId: number;
@@ -893,5 +934,6 @@ export interface BatchImportSessionSummary {
 export interface BatchImportSessionDetail extends BatchImportSessionSummary {
   chunkSize: number;
   items: BatchImportItem[];
+  attachments: BatchAttachmentOption[];
   summary: BatchImportSummary;
 }

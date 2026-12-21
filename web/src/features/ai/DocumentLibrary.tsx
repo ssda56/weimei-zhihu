@@ -17,6 +17,15 @@ import { DocumentTable, type Removal } from "./DocumentTable";
 export type SourceChange = (ids: number[], removed: boolean) => void;
 type Notice = { text: string; warning?: boolean; restoreId?: number };
 
+const scopeName = (scope?: string | null) =>
+  scope === "METADATA_ONLY"
+    ? "题录"
+    : scope === "ABSTRACT_ONLY"
+      ? "摘要"
+      : scope === "FULL_TEXT"
+        ? "全文"
+        : "原有内容";
+
 export function documentError(err: unknown) {
   const message = err instanceof Error ? err.message : "";
   const status = message.match(/^API (\d+): /)?.[1];
@@ -52,6 +61,11 @@ export function DocumentLibrary({
   const [notice, setNotice] = useState<Notice>();
   const [action, confirm] = useState<Removal>();
   const [drag, setDrag] = useState(false);
+  const [upgradePrompt, setUpgradePrompt] = useState<{
+    file: File | string;
+    title: string;
+    existingScope: string;
+  }>();
   const pending = keyword.trim() !== q;
   const pages = Math.max(1, Math.ceil((data?.total ?? 0) / pageSize));
 
@@ -92,8 +106,14 @@ export function DocumentLibrary({
     };
   }, [params]);
 
-  async function run(label: string, task: () => Promise<Notice>, restoreId?: number) {
-    if (!doctor || busy || loading || pending || loadError) return;
+  async function run(
+    label: string,
+    task: () => Promise<Notice>,
+    restoreId?: number,
+    /** A confirmed upgrade must not be swallowed while the list happens to be reloading. */
+    force = false,
+  ) {
+    if (!doctor || busy || (!force && (loading || pending || loadError))) return;
     setBusy(label);
     setRestoring(restoreId);
     if (notice?.restoreId !== restoreId || !restoreId) setNotice(undefined);
@@ -126,26 +146,61 @@ export function DocumentLibrary({
     }
   }
 
-  function upload(file: File | string) {
-    void run("正在解析文献…", async () => {
-      const r = await uploadKnowledgeDocApi(file, "SCI_PAPER", "LEVEL_2");
-      const title = "《" + r.title + "》";
-      if (r.inTrash)
-        return { text: title + "已存在于回收站，可直接恢复", warning: true, restoreId: r.docId };
-      if (r.status === "FAILED")
-        return { text: title + "索引失败，请检查文献内容。", warning: true };
-      if (r.upgraded) return { text: title + "已从摘要原地升级为全文并更新索引" };
-      return {
-        text:
-          title +
-          (r.duplicate
-            ? "已在知识库中，无需重复上传。"
-            : "已入库，共 " +
-              r.chunkCount +
-              " 个分块，" +
-              (DOC_STATUS_LABELS[r.status] ?? "请核对索引状态")),
-      };
-    });
+  function upload(file: File | string, allowContentUpgrade = false, fromScope?: string) {
+    void run(
+      allowContentUpgrade ? "正在升级文献…" : "正在解析文献…",
+      async () => {
+        const r = await uploadKnowledgeDocApi(file, "SCI_PAPER", "LEVEL_2", allowContentUpgrade);
+        const title = "《" + r.title + "》";
+        if (r.inTrash)
+          return {
+            text: title + "已存在于回收站，可直接恢复",
+            warning: true,
+            restoreId: r.docId,
+          };
+        if (r.status === "FAILED")
+          return { text: title + "索引失败，请检查文献内容。", warning: true };
+        if (r.upgraded)
+          return {
+            text: allowContentUpgrade
+              ? title +
+                "已从" +
+                scopeName(fromScope || r.existingContentScope) +
+                "升级为" +
+                scopeName(r.contentScope) +
+                "并更新索引"
+              : title + "已从摘要原地升级为全文并更新索引",
+          };
+        // The library copy holds only metadata or an abstract: ask before re-ingesting.
+        if (r.upgradable && !allowContentUpgrade) {
+          setUpgradePrompt({
+            file,
+            title: r.title,
+            existingScope: r.existingContentScope ?? "",
+          });
+          return {
+            text:
+              title +
+              "已在知识库中，当前仅为" +
+              scopeName(r.existingContentScope) +
+              "；确认后可用本次上传内容升级。",
+            warning: true,
+          };
+        }
+        return {
+          text:
+            title +
+            (r.duplicate
+              ? "已在知识库中，无需重复上传。"
+              : "已入库，共 " +
+                r.chunkCount +
+                " 个分块，" +
+                (DOC_STATUS_LABELS[r.status] ?? "请核对索引状态")),
+        };
+      },
+      undefined,
+      allowContentUpgrade,
+    );
   }
 
   function restore(id: number) {
@@ -219,7 +274,10 @@ export function DocumentLibrary({
           disabled={!!action || !!busy || pubMedOpen}
         />
       )}
-      <fieldset disabled={!!busy || !!action || pubMedOpen || !!batch} className="min-w-0 space-y-3 text-xs tabular-nums">
+      <fieldset
+        disabled={!!busy || !!action || pubMedOpen || !!batch || !!upgradePrompt}
+        className="min-w-0 space-y-3 text-xs tabular-nums"
+      >
         {doctor && !trash && (
           <div
             className={
@@ -499,6 +557,45 @@ export function DocumentLibrary({
               >
                 <Trash2 size={15} />
                 {busy || (permanent ? "确认永久删除" : "确认移入回收站")}
+              </Button>
+            </div>
+          </div>
+        </Dialog>
+      )}
+      {upgradePrompt && doctor && (
+        <Dialog
+          open
+          title="确认升级文献内容"
+          closeDisabled={!!busy}
+          onClose={() => setUpgradePrompt(undefined)}
+        >
+          <div className="space-y-3 text-sm leading-relaxed">
+            <p>
+              《{upgradePrompt.title}》已在知识库中，但当前仅保存了
+              <strong>{scopeName(upgradePrompt.existingScope)}</strong>。
+            </p>
+            <p>
+              确认后将用本次上传的文件重新入库并更新检索索引：题录可升级为摘要或全文，摘要可升级为全文。历史
+              AI 报告中的引用不受影响。
+            </p>
+            {alert}
+            <div className="flex justify-end gap-2">
+              <Button
+                variant="secondary"
+                disabled={!!busy}
+                onClick={() => setUpgradePrompt(undefined)}
+              >
+                暂不升级
+              </Button>
+              <Button
+                disabled={!!busy}
+                onClick={() => {
+                  const p = upgradePrompt;
+                  setUpgradePrompt(undefined);
+                  upload(p.file, true, p.existingScope);
+                }}
+              >
+                确认升级
               </Button>
             </div>
           </div>
