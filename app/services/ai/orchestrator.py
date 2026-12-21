@@ -18,7 +18,17 @@ from app.core.database import DatabaseManager
 from app.core.logging import get_logger
 from app.core.metrics import METRIC_REGISTRY
 from app.core.security import TokenPayload, UserRole
-from app.models import AiMessage, AiReport, AiSession, KnowledgeDoc, Wound, WoundMeasurement
+from app.models import (
+    AiMessage,
+    AiReport,
+    AiSession,
+    KnowledgeDoc,
+    Patient,
+    SensorReading,
+    Wound,
+    WoundMeasurement,
+)
+from app.models import MonitoringSession as MS
 from app.models.base import now_mysql_naive
 from app.schemas.ai import AiMessageResponse, AiReportResponse, AiSessionResponse
 from app.schemas.common import VerificationStatus
@@ -31,7 +41,7 @@ from app.services.ai.schemas import (
     StructuredClinicalDraft,
     VerificationResult,
 )
-from app.services.ai.sufficiency import legacy_requested_tasks
+from app.services.ai.sufficiency import DEMO_INIT_NOTES_PREFIX, legacy_requested_tasks
 from app.services.ai.trend_service import TrendAnalysisResult, analyze_wound_trends
 from app.services.ai.verifier import (
     ClinicalGroundTruth,
@@ -39,7 +49,7 @@ from app.services.ai.verifier import (
     topics_align,
     verify_clinical_draft,
 )
-from app.services.data_provenance import SourcePolicy
+from app.services.data_provenance import REAL_TELEMETRY_SOURCES, SourcePolicy
 from app.services.rag import retrieve_evidence
 from app.services.rag.schemas import LiteratureEvidence
 
@@ -578,8 +588,8 @@ async def _synthesize_draft_via_llm(
 ) -> tuple[StructuredClinicalDraft, str]:
     """Buffer a `StructuredClinicalDraft` from LLM, falling back seamlessly to local engine."""
     if not settings.ai_llm_enabled:
-        if diagnostics is not None:
-            diagnostics["fallback_reason"] = "ai_disabled"
+        # A deliberately configured local engine is not a failure fallback: leave
+        # fallback_reason unset and report only engine_used="local-deterministic-v1".
         return _build_local_clinical_draft(question, gt), "local-deterministic-v1"
 
     pred_lo = (
@@ -745,11 +755,17 @@ async def _synthesize_draft_via_llm(
     except Exception as exc:
         if diagnostics is not None:
             if isinstance(exc, (httpx.TimeoutException, TimeoutError)):
-                diagnostics["fallback_reason"] = "ai_timeout"
+                diagnostics["fallback_reason"] = (
+                    "在线模型请求超时，已切换本地确定性引擎并重新通过五层校验"
+                )
             elif isinstance(exc, httpx.HTTPError):
-                diagnostics["fallback_reason"] = "ai_service_error"
+                diagnostics["fallback_reason"] = (
+                    "在线模型服务异常，已切换本地确定性引擎并重新通过五层校验"
+                )
             else:
-                diagnostics["fallback_reason"] = "ai_invalid_response"
+                diagnostics["fallback_reason"] = (
+                    "在线模型输出格式异常，已切换本地确定性引擎并重新通过五层校验"
+                )
         logger.warning(
             "ai_draft_llm_fallback_local",
             exc_type=type(exc).__name__,
@@ -770,20 +786,37 @@ async def _gather_three_way_evidence(
     """Collect all three evidence branches and drain siblings on failure or cancellation."""
     effective_source_policy = source_policy
     if source_policy == "auto":
-        # Once a simulated patient has an initialized SIMULATOR follow-up series,
-        # the isolated demo context is the authoritative AI context. Legacy seed
-        # data (CLINICIAN_ENTRY only) keeps its original auto behavior.
+        # A demo-only source policy override is permitted only for a fully isolated
+        # simulated wound: simulated patient, zero real telemetry, and explicitly
+        # marked one-click initialized SIMULATOR follow-up measurements. Everything
+        # else keeps the original auto policy and data_provenance isolation.
         async with db.sessionmaker() as probe_session:
-            has_sim_measurement = await probe_session.scalar(
-                select(WoundMeasurement.id)
-                .where(
-                    WoundMeasurement.wound_id == wound.id,
-                    WoundMeasurement.data_source == "SIMULATOR",
-                )
-                .limit(1)
+            patient_is_simulated = await probe_session.scalar(
+                select(Patient.is_simulated)
+                .join(Wound, Wound.patient_id == Patient.id)
+                .where(Wound.id == wound.id)
             )
-        if has_sim_measurement is not None:
-            effective_source_policy = "demo_sim_only"
+            if patient_is_simulated:
+                has_real_telemetry = await probe_session.scalar(
+                    select(SensorReading.id)
+                    .join(MS, MS.id == SensorReading.session_id)
+                    .where(
+                        MS.wound_id == wound.id,
+                        SensorReading.data_source.in_(REAL_TELEMETRY_SOURCES),
+                    )
+                    .limit(1)
+                )
+                has_initialized_followup = await probe_session.scalar(
+                    select(WoundMeasurement.id)
+                    .where(
+                        WoundMeasurement.wound_id == wound.id,
+                        WoundMeasurement.data_source == "SIMULATOR",
+                        WoundMeasurement.notes.like(f"{DEMO_INIT_NOTES_PREFIX}%"),
+                    )
+                    .limit(1)
+                )
+                if has_real_telemetry is None and has_initialized_followup is not None:
+                    effective_source_policy = "demo_sim_only"
 
     async def _branch_trend() -> TrendAnalysisResult:
         async with db.sessionmaker() as s:
@@ -890,10 +923,15 @@ def _try_local_deterministic_fallback(
     ):
         local_draft = _build_local_clinical_draft(question, gt)
         local_verification = verify_clinical_draft(local_draft, gt)
+        category_reason = (
+            "在线模型输出格式异常，已切换本地确定性引擎并重新通过五层校验"
+            if verification.failure_category == "FORMAT_ERROR"
+            else "在线模型结构化绑定未通过，已切换本地确定性引擎并重新通过五层校验"
+        )
         return (
             local_verification,
             LOCAL_ENGINE,
-            fallback_reason or "llm_verification_failed",
+            fallback_reason or category_reason,
         )
     return verification, model_used, fallback_reason
 

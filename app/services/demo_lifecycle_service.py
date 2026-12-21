@@ -33,6 +33,7 @@ from app.schemas.demo import DemoAIReadiness, DemoItem, DemoLifecycleOverviewRes
 from app.schemas.telemetry import SimulatorInjectRequest
 from app.services.ai.healing_service import analyze_wound_healing
 from app.services.ai.sufficiency import (
+    DEMO_INIT_NOTES_PREFIX,
     evaluate_wound_readiness,
     reconcile_forecast_eligibility,
 )
@@ -43,7 +44,7 @@ from app.services.clinical_service import (
     compute_patch_lifecycle,
     create_monitoring_session,
 )
-from app.services.data_provenance import SourcePolicy
+from app.services.data_provenance import REAL_TELEMETRY_SOURCES, SourcePolicy
 from app.services.rag import retrieve_evidence
 from app.services.rag.schemas import LiteratureEvidence
 from app.services.telemetry.adapters.sim_adapter import SimulatorAdapter
@@ -52,7 +53,7 @@ from app.services.telemetry.pipeline import TelemetryPipeline
 logger = get_logger(__name__)
 AUTO_TELEMETRY_SWITCH = "demo_auto_telemetry_enabled"
 TELEMETRY_INTERVAL_KEY = "demo_telemetry_interval_minutes"
-INIT_NOTES_PREFIX = "[模拟测试初始化]"
+INIT_NOTES_PREFIX = DEMO_INIT_NOTES_PREFIX
 _monitors: WeakValueDictionary[int, "DemoLifecycleMonitor"] = WeakValueDictionary()
 
 PRESETS = {
@@ -167,18 +168,37 @@ async def _readiness_for_wound(
     db: DatabaseManager, wound_id: int, wound_type: str, settings: Settings
 ) -> DemoAIReadiness:
     """Compute demo readiness through the exact shared L4 sufficiency engine."""
+    policy: SourcePolicy = "auto"
     async with db.sessionmaker() as session:
-        has_sim_measurement = await session.scalar(
-            select(WoundMeasurement.id)
-            .where(
-                WoundMeasurement.wound_id == wound_id,
-                WoundMeasurement.data_source == "SIMULATOR",
-            )
-            .limit(1)
+        patient_is_simulated = await session.scalar(
+            select(Patient.is_simulated)
+            .join(Wound, Wound.patient_id == Patient.id)
+            .where(Wound.id == wound_id)
         )
-    # Demo patients after one-click initialization use the isolated simulated series;
-    # before initialization the legacy seed provenance policy (auto) remains unchanged.
-    policy: SourcePolicy = "demo_sim_only" if has_sim_measurement else "auto"
+        if patient_is_simulated:
+            has_real_telemetry = await session.scalar(
+                select(SensorReading.id)
+                .join(MS, MS.id == SensorReading.session_id)
+                .where(
+                    MS.wound_id == wound_id,
+                    SensorReading.data_source.in_(REAL_TELEMETRY_SOURCES),
+                )
+                .limit(1)
+            )
+            has_initialized_followup = await session.scalar(
+                select(WoundMeasurement.id)
+                .where(
+                    WoundMeasurement.wound_id == wound_id,
+                    WoundMeasurement.data_source == "SIMULATOR",
+                    WoundMeasurement.notes.like(f"{DEMO_INIT_NOTES_PREFIX}%"),
+                )
+                .limit(1)
+            )
+            # Only the full three-condition demo provenance conjunction may switch
+            # the default policy. Real patients and real hardware telemetry always
+            # stay on data_provenance.py's CLINICAL auto-isolation path.
+            if has_real_telemetry is None and has_initialized_followup is not None:
+                policy = "demo_sim_only"
     async with db.sessionmaker() as session:
         trend = await analyze_wound_trends(
             session,

@@ -127,14 +127,14 @@ async def test_phase21_standard_initialize_ready_idempotent_and_simulator_marked
             readiness = item["ai_readiness"]
             assert readiness["status"] == "READY"
             assert readiness["label"] == "已就绪"
-            assert set(readiness["supported_tasks"]) == set(sufficiency.TASK_KEYS)
+            assert set(readiness["supported_tasks"]) == set(sufficiency.TASK_LABELS.values())
             assert readiness["limited_tasks"] == []
             assert readiness["recent_24h_valid_count"] >= 6
             assert readiness["required_24h_valid_count"] == 3
             assert readiness["measurement_count"] >= 4
-            assert readiness["required_measurement_count"] == 3
-            assert readiness["measurement_span_hours"] >= 72
-            assert readiness["required_measurement_span_hours"] == 72
+            assert readiness["required_measurement_count"] == 2
+            assert readiness["measurement_span_hours"] >= 24
+            assert readiness["required_measurement_span_hours"] == 24.0
             assert readiness["kinetics_available"] is True
             assert readiness["forecast_eligible"] is True
             assert readiness["forecast_status"] == "ELIGIBLE"
@@ -763,7 +763,9 @@ async def test_phase21_online_ai_fallback_local_rechecks_and_records_engine(p21)
     )
     assert bundle.verification.status in {VerificationStatus.PASSED, VerificationStatus.CORRECTED}
     assert bundle.verification.engine_used == "local-deterministic-v1"
-    assert bundle.verification.fallback_reason == "ai_invalid_response"
+    assert bundle.verification.fallback_reason == (
+        "在线模型输出格式异常，已切换本地确定性引擎并重新通过五层校验"
+    )
     assert bundle.model_used == "local-deterministic-v1"
     assert state["draft_calls"] == 1
     assert bundle.verification.task_checks
@@ -782,7 +784,9 @@ async def test_phase21_online_ai_fallback_local_rechecks_and_records_engine(p21)
     assert state["draft_calls"] == 2
     assert fallback.verification.status in {VerificationStatus.PASSED, VerificationStatus.CORRECTED}
     assert fallback.verification.engine_used == "local-deterministic-v1"
-    assert fallback.verification.fallback_reason == "llm_verification_failed"
+    assert fallback.verification.fallback_reason == (
+        "在线模型结构化绑定未通过，已切换本地确定性引擎并重新通过五层校验"
+    )
     assert fallback.verification.layers and all(
         layer.passed for layer in fallback.verification.layers
     )
@@ -829,6 +833,8 @@ async def test_phase21_16_question_matrix_and_49h_96h_downtime_gating(p21):
                 settings=p21.settings,
             )
             statuses.append((item["wound_code"], question, bundle.verification.status.value))
+            assert bundle.verification.engine_used == "local-deterministic-v1"
+            assert bundle.verification.fallback_reason is None
     passed = sum(status == "passed" for _, _, status in statuses)
     usable = sum(status in {"passed", "partial", "corrected"} for _, _, status in statuses)
     assert passed >= 13, statuses
@@ -895,3 +901,145 @@ async def test_phase21_downtime_sampling_does_not_backfill_missing_history(p21):
         assert all(p.last_sampled_at == now for p in policies)
     # One fresh point per wound — no 49h/30min synthetic catch-up samples.
     assert await _count(p21.db, SensorReading) == before + 4
+
+
+async def test_phase21_demo_sim_only_requires_all_three_conditions(p21, monkeypatch):
+    seen: list[str] = []
+    original_trend = orch.analyze_wound_trends
+
+    async def trend_spy(*args, **kwargs):
+        seen.append(kwargs.get("source_policy"))
+        return await original_trend(*args, **kwargs)
+
+    monkeypatch.setattr(orch, "analyze_wound_trends", trend_spy)
+    async with p21.db.sessionmaker() as session:
+        wound = await session.scalar(select(Wound).where(Wound.wound_code == "WD-PU-103"))
+    assert wound is not None
+
+    # Seeded SIMULATOR measurements without the init prefix must NOT switch policy.
+    await _ground_truth(p21, wound.id, ["microenv_interpretation"])
+    assert seen[-1] == "auto"
+
+    body = await _initialize(p21)
+    await _ground_truth(p21, wound.id, ["microenv_interpretation"])
+    assert seen[-1] == "demo_sim_only"
+
+    # Adding real hardware telemetry to an initialized simulated wound must keep policy auto.
+    async with p21.db.sessionmaker() as session:
+        active = await session.scalar(
+            select(MS).where(MS.wound_id == wound.id, MS.status == "ACTIVE")
+        )
+        assert active is not None
+        latest_reading = await session.scalar(
+            select(SensorReading)
+            .where(SensorReading.session_id == active.id)
+            .order_by(SensorReading.id.desc())
+            .limit(1)
+        )
+        latest_kin = await session.scalar(
+            select(KineticsAssessment)
+            .where(KineticsAssessment.session_id == active.id)
+            .order_by(KineticsAssessment.id.desc())
+            .limit(1)
+        )
+        assert latest_reading is not None and latest_kin is not None
+        real_fields = (
+            "ph_value",
+            "ros_umol",
+            "glucose_mmol",
+            "temp_c",
+            "humidity_pct",
+            "conductivity_ms",
+            "raw_ph_ocp_mv",
+            "raw_glucose_na",
+            "raw_ros_dpv_na",
+            "raw_ide_impedance_ohm",
+            "raw_hex_frame",
+            "calibration_version",
+            "metric_quality_json",
+            "quality_flags_json",
+        )
+        real = SensorReading(
+            session_id=active.id,
+            seq_no=64000,
+            source_stream="CLINICAL",
+            recorded_at=now_mysql_naive(),
+            data_source="HARDWARE_WIFI",
+            quality_status="VALID",
+            **{key: getattr(latest_reading, key) for key in real_fields},
+        )
+        session.add(real)
+        await session.flush()
+        session.add(
+            KineticsAssessment(
+                reading_id=real.id,
+                session_id=active.id,
+                model_version=latest_kin.model_version,
+                lacs_release_rate_pct=latest_kin.lacs_release_rate_pct,
+                zfms_pod_activity=latest_kin.zfms_pod_activity,
+                zfms_sod_activity=latest_kin.zfms_sod_activity,
+                wound_stage=latest_kin.wound_stage,
+                risk_score=latest_kin.risk_score,
+                assessed_at=now_mysql_naive(),
+            )
+        )
+        await session.commit()
+    mixed = await _ground_truth(p21, wound.id, ["microenv_interpretation"])
+    assert seen[-1] == "auto"
+    assert mixed.trend.context_mode == "CLINICAL"
+    assert mixed.trend.real_valid_count >= 1
+    assert mixed.trend.simulated_excluded_count > 0
+    assert mixed.healing.context_mode == "CLINICAL"
+
+    # A non-simulated patient cannot get the demo-only override even with init-prefix rows.
+    other = next(i for i in body["items"] if i["wound_id"] != wound.id)
+    async with p21.db.sessionmaker() as session:
+        patient = await session.get(Patient, other["patient_id"])
+        assert patient is not None
+        patient.is_simulated = False
+        await session.commit()
+    await _ground_truth(p21, other["wound_id"], ["microenv_interpretation"])
+    assert seen[-1] == "auto"
+
+    readiness_seen: list[str] = []
+    original_demo_trend = demo.analyze_wound_trends
+
+    async def readiness_spy(*args, **kwargs):
+        readiness_seen.append(kwargs.get("source_policy"))
+        return await original_demo_trend(*args, **kwargs)
+
+    monkeypatch.setattr(demo, "analyze_wound_trends", readiness_spy)
+    await demo._readiness_for_wound(p21.db, wound.id, wound.wound_type, p21.settings)
+    assert readiness_seen[-1] == "auto"
+    await demo._readiness_for_wound(p21.db, other["wound_id"], other["wound_type"], p21.settings)
+    assert readiness_seen[-1] == "auto"
+
+
+async def test_phase21_measurement_threshold_and_chinese_task_labels_match_healing(p21):
+    assert sufficiency.REQUIRED_MEASUREMENT_COUNT == 2
+    assert sufficiency.REQUIRED_MEASUREMENT_SPAN_HOURS == 24.0
+    body = await _initialize(p21)
+    gt = await _ground_truth(
+        p21,
+        body["items"][0]["wound_id"],
+        ["healing_forecast", "area_change"],
+        requires_forecast=True,
+    )
+    # Exact healing_service boundary: 2 visits over 24h must be READY, not LIMITED.
+    gt.healing.measurement_count = 2
+    gt.healing.measurement_span_hours = 24.0
+    gt.healing.forecast_eligible = True
+    gt.healing.forecast_status = "ELIGIBLE"
+    readiness = sufficiency.evaluate_wound_readiness(gt.trend, gt.healing, gt.evidences)
+    statuses = {c.task_key: c.status for c in readiness.task_checks}
+    assert statuses["healing_forecast"] == "READY"
+    assert statuses["area_change"] == "READY"
+    assert readiness.required_measurement_count == 2
+    assert readiness.required_measurement_span_hours == 24.0
+    assert "个体愈合周期预测" in readiness.supported_tasks
+    assert "微环境综合解读" in readiness.supported_tasks
+    assert "healing_forecast" not in readiness.supported_tasks
+    assert all("_" not in label for label in readiness.supported_tasks + readiness.limited_tasks)
+    # Internal task_checks retain stable English keys and Chinese labels.
+    assert readiness.task_checks[0].task_key in sufficiency.TASK_KEYS
+    assert readiness.task_checks[0].label in sufficiency.TASK_LABELS.values()

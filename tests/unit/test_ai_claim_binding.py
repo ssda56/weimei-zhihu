@@ -685,7 +685,9 @@ async def test_p0_08_online_repair_retry_failure_fallback_unverified_and_sse_par
     assert bundle_fail.verification.status == VerificationStatus.PASSED
     assert bundle_fail.model_used == "local-deterministic-v1"
     assert bundle_fail.verification.engine_used == "local-deterministic-v1"
-    assert bundle_fail.verification.fallback_reason == "llm_verification_failed"
+    assert bundle_fail.verification.fallback_reason == (
+        "在线模型输出格式异常，已切换本地确定性引擎并重新通过五层校验"
+    )
     assert "受限事实摘要" not in bundle_fail.verification.verified_markdown
 
     # 7b. Verifier internal exception -> UNVERIFIED (never masked as PASSED)

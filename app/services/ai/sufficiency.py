@@ -24,10 +24,11 @@ TASK_LABELS: dict[str, str] = {
     "literature_assist": "文献循证支持",
 }
 TASK_KEYS: tuple[str, ...] = tuple(TASK_LABELS)
+DEMO_INIT_NOTES_PREFIX = "[模拟测试初始化]"
 
 REQUIRED_24H_VALID_COUNT = 3
-REQUIRED_MEASUREMENT_COUNT = 3
-REQUIRED_MEASUREMENT_SPAN_HOURS = 72.0
+REQUIRED_MEASUREMENT_COUNT = 2
+REQUIRED_MEASUREMENT_SPAN_HOURS = 24.0
 
 _READINESS_LABELS: dict[str, str] = {
     "READY": "已就绪",
@@ -314,8 +315,10 @@ def evaluate_wound_readiness(
     else:
         checks.append(_task("literature_assist", "INSUFFICIENT", "当前知识库未检索到可用文献证据"))
 
-    ready_keys = [c.task_key for c in checks if c.status == "READY"]
-    limited_keys = [c.task_key for c in checks if c.status != "READY"]
+    # Public readiness task lists use reader-facing Chinese labels; the structured
+    # task_checks retain stable English task_key values for internal verification.
+    ready_keys = [c.label for c in checks if c.status == "READY"]
+    limited_keys = [c.label for c in checks if c.status != "READY"]
     missing = [f"{c.label}：{c.detail}" for c in checks if c.status != "READY"]
 
     if not telemetry_ok:
