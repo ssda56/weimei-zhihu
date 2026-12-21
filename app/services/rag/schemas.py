@@ -63,6 +63,8 @@ class IngestResult(BaseModel):
     deduplicated: bool
     in_trash: bool = False
     upgraded: bool = False
+    upgradable: bool = False
+    existing_content_scope: str | None = None
     matched_by: str = ""
     content_scope: str = "FULL_TEXT"
     message: str = ""

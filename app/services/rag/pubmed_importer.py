@@ -1,6 +1,7 @@
 """Search enrichment and bounded, independently committed PubMed imports."""
 
 import asyncio
+from collections.abc import Sequence
 from typing import Any, cast
 from uuid import uuid4
 
@@ -39,26 +40,55 @@ from app.services.rag.schemas import (
 )
 
 
+async def _enrich_pmcid(
+    client: PubMedClient,
+    records: Sequence[PubMedArticle | PubMedVerifyItem],
+    *,
+    convert: bool = True,
+) -> None:
+    """Best-effort PMCID completion shared by search, verification and import.
+
+    Every path first asks PubMed LinkOut for missing PMCID and may fall back to the
+    NCBI ID Converter. Failure never turns a PMCID-less paper into a hard error:
+    acquisition can still use the Europe PMC and publisher channels.
+    """
+    missing = [record for record in records if not record.pmcid]
+    if not missing:
+        return
+    pmids = list(dict.fromkeys(record.pmid for record in missing))
+    found: dict[str, str] = {}
+    try:
+        found = await client.elink_pmc(pmids)
+    except Exception:
+        found = {}
+    for record in missing:
+        if pmcid := found.get(record.pmid):
+            record.pmcid = pmcid
+    remaining = [record for record in missing if not record.pmcid]
+    if not convert or not remaining:
+        return
+    try:
+        rows = await client.convert_ids([record.pmid for record in remaining])
+    except Exception:
+        return
+    by_pmid: dict[str, str] = {}
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        pmid = str(row.get("pmid") or "")
+        pmcid = str(row.get("pmcid") or "")
+        if pmid and pmcid.startswith("PMC"):
+            by_pmid[pmid] = pmcid
+    for record in remaining:
+        if pmcid := by_pmid.get(record.pmid):
+            record.pmcid = pmcid
+
+
 async def _supplement(
     client: PubMedClient, articles: list[PubMedArticle], convert: bool = False
 ) -> None:
-    missing = [a.pmid for a in articles if not a.pmcid]
-    if not missing:
-        return
-    try:
-        found = await client.elink_pmc(missing)
-    except PubMedError:
-        found = {}
-    for a in articles:
-        if not a.pmcid:
-            a.pmcid = found.get(a.pmid)
-            if not a.pmcid and convert:
-                try:
-                    for row in await client.convert_ids([a.pmid]):
-                        if str(row.get("pmid")) == a.pmid:
-                            a.pmcid = row.get("pmcid")
-                except (PubMedError, KeyError, TypeError, AttributeError):
-                    pass
+    """Backward-compatible wrapper for the shared PMCID enrichment helper."""
+    await _enrich_pmcid(client, articles, convert=convert)
 
 
 def _candidate(a: PubMedArticle) -> PubMedVerifyItem:
@@ -106,12 +136,14 @@ async def verify_fulltext_availability(
     client: PubMedClient, items: list[PubMedVerifyItem], strategy: VerifyStrategy = "PMC_ONLY"
 ) -> list[PubMedFulltextCheck]:
     limit = asyncio.Semaphore(2)
+    enriched = [item.model_copy() for item in items]
+    await _enrich_pmcid(client, enriched)
 
     async def verify(item: PubMedVerifyItem) -> PubMedFulltextCheck:
         async with limit:
             return _check(item, await acquire(client, item, strategy), strategy == "ALL_CHANNELS")
 
-    return list(await asyncio.gather(*(verify(item) for item in items)))
+    return list(await asyncio.gather(*(verify(item) for item in enriched)))
 
 
 async def search(session: AsyncSession, client: PubMedClient, req: PubMedSearch) -> PubMedResults:
@@ -150,7 +182,7 @@ async def search(session: AsyncSession, client: PubMedClient, req: PubMedSearch)
     missing = [uid for uid in ids if not any(uid == a.pmid for a in articles)]
     if missing:
         articles.extend(await client.esummary(missing))
-    await _supplement(client, articles)
+    await _enrich_pmcid(client, articles)
     d = KnowledgeDoc
     keys = ("pmid", "doi_normalized", "pmcid")
     rows = await session.execute(
@@ -184,15 +216,16 @@ async def search(session: AsyncSession, client: PubMedClient, req: PubMedSearch)
             if doc := local.get((key, getattr(a, key))):
                 hit.local_doc_id = doc.id
                 hit.local_content_scope = doc.content_scope
-                hit.local_status = (
-                    "IN_TRASH"
-                    if doc.is_deleted
-                    else (
-                        "UPGRADABLE_ABSTRACT"
-                        if doc.content_scope == "ABSTRACT_ONLY" and hit.fulltext_available
-                        else "IN_LIBRARY"
-                    )
-                )
+                if doc.is_deleted:
+                    hit.local_status = "IN_TRASH"
+                elif doc.content_scope == "ABSTRACT_ONLY" and hit.fulltext_available:
+                    hit.local_status = "UPGRADABLE_ABSTRACT"
+                elif doc.content_scope == "METADATA_ONLY" and (
+                    hit.fulltext_available or bool(hit.abstract.strip())
+                ):
+                    hit.local_status = "UPGRADABLE_METADATA"
+                else:
+                    hit.local_status = "IN_LIBRARY"
                 break
         result.items.append(hit)
     result.items.sort(key=lambda hit: hit.fulltext_status != "VERIFIED")
@@ -212,6 +245,7 @@ async def _one(
     if not articles or not articles[0].title:
         raise PubMedError()
     a = articles[0]
+    await _enrich_pmcid(client, [a])
     abstract_only = item.import_mode == "ABSTRACT_ONLY"
     full = _result("INCOMPLETE_CONTENT") if abstract_only else await acquire(client, _candidate(a))
     scope = (

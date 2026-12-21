@@ -2,6 +2,7 @@
 
 import hashlib
 import io
+import json
 import stat
 from xml.sax.saxutils import escape
 from zipfile import ZipFile, ZipInfo
@@ -18,7 +19,7 @@ from app.models import KnowledgeDoc, RagImportItem, RagImportSession, User
 from app.services.rag import retrieve_evidence
 from app.services.rag.batch_importer import BatchImportManager
 from app.services.rag.ingestion import DocumentMetadata, ingest_document
-from app.services.rag.medcite_parser import unpack
+from app.services.rag.medcite_parser import probe_pdf, unpack
 from app.services.rag.pubmed_client import clear_fulltext_cache
 
 ROOT = "batch-imports/sessions"
@@ -387,3 +388,335 @@ async def test_interval_flush_and_encrypted_file(api, monkeypatch):
     monkeypatch.setattr(manager, "flush", observe)
     await submit(api, url, [1, 2])
     assert flushed == [2]
+
+
+async def test_p1_12_preview_exposes_conflict_kinds_and_safe_attachments(api):
+    c, _, _ = api
+    weak = list(row(1, "one.pdf"))
+    weak[1] = ""
+    rows = (
+        tuple(weak),
+        row(2, "three.pdf"),
+        row(3, "broken.pdf"),
+    )
+    entries = [
+        ("records.xlsx", book(*rows)),
+        ("one.pdf", pdf(1)),
+        ("three.pdf", pdf(3)),
+        ("broken.pdf", b"%PDF-bad"),
+        ("unknown.pdf", sample_pdf()),
+    ]
+    url, b = await upload(c, [("docs.zip", archive(entries))], "MEDCITE_ZIP")
+    items = b["items"]
+    assert [i["conflict_kind"] for i in items] == [
+        "WEAK_MATCH",
+        "IDENTITY_CONFLICT",
+        "CORRUPT_ATTACHMENT",
+        "MISSING_IDENTITY",
+    ]
+    assert [i["preview_status"] for i in items] == [
+        "NEEDS_CONFIRM",
+        "NEEDS_CONFIRM",
+        "PARSE_FAILED",
+        "NEEDS_CONFIRM",
+    ]
+    assert items[1]["identity_conflict"] is True and items[0]["identity_conflict"] is False
+    assert items[1]["attachment_doi"] == "10.1234/abc3"
+    assert items[1]["attachment_title"] == "Paper 3"
+    assert items[0]["attachment_doi"] == "10.1234/abc1"
+
+    assert set(b["attachments"][0]) == {
+        "key",
+        "filename",
+        "doi",
+        "title",
+        "assigned_item_id",
+    }
+    by_name = {a["filename"]: a for a in b["attachments"]}
+    assert set(by_name) == {"one.pdf", "three.pdf", "broken.pdf", "unknown.pdf"}
+    assert by_name["one.pdf"]["assigned_item_id"] == 1
+    assert by_name["unknown.pdf"]["assigned_item_id"] == 4
+    safe = str(b["attachments"]) + str(items[0]["available_attachments"])
+    for leaked in ("local_file", "entry0", "tmp", "uploads"):
+        assert leaked not in safe
+    assert all(item["available_attachments"] for item in items)
+    assert all(
+        a["key"] and "filename" in a for item in items for a in item["available_attachments"]
+    )
+
+
+async def test_p1_12_identity_conflict_is_skipped_even_with_confirm_and_others_continue(
+    api, db_manager
+):
+    c, app, _ = api
+    entries = [
+        ("records.xlsx", book(row(1, "one.pdf"), row(2, "three.pdf"))),
+        ("one.pdf", pdf(1)),
+        ("three.pdf", pdf(3)),
+    ]
+    url, b = await upload(c, [("docs.zip", archive(entries))], "MEDCITE_ZIP")
+    assert b["items"][1]["conflict_kind"] == "IDENTITY_CONFLICT"
+    response = await c.post(
+        url + "/submit",
+        json={
+            "items": [
+                {"item_id": 1, "selected": True, "allow_upgrade": True},
+                {"item_id": 2, "selected": True, "confirm_attachment": True, "allow_upgrade": True},
+            ]
+        },
+    )
+    assert response.status_code == 200, response.text
+    task = app.state.batch_imports.tasks.get(b["session_uid"])
+    if task is not None:
+        await task
+    result = (await c.get(url)).json()
+    assert result["imported_count"] == 1 and result["skipped_count"] == 1
+    assert result["items"][0]["status"] == "IMPORTED"
+    assert result["items"][1]["status"] == "SKIPPED"
+    assert "身份冲突" in result["items"][1]["error"]
+    async with db_manager.sessionmaker() as db:
+        docs = list(await db.scalars(select(KnowledgeDoc)))
+        assert len(docs) == 1 and docs[0].doi_normalized == "10.1234/abc1"
+
+
+async def test_p1_12_patch_use_attachment_identity_detach_and_rebind(api):
+    c, _, _ = api
+    conflict_row = list(row(2, "three.pdf"))
+    conflict_row[5] = ""
+    conflict_row = tuple(conflict_row)
+    url, b = await upload(
+        c,
+        [
+            (
+                "docs.zip",
+                archive(
+                    [
+                        ("records.xlsx", book(conflict_row)),
+                        ("three.pdf", pdf(3)),
+                    ]
+                ),
+            )
+        ],
+        "MEDCITE_ZIP",
+    )
+    item = b["items"][0]
+    assert item["conflict_kind"] == "IDENTITY_CONFLICT" and item["identity_conflict"]
+    attachment_key = b["attachments"][0]["key"]
+    path = url + "/items/" + str(item["item_id"])
+
+    adopted = await c.patch(path, json={"use_attachment_identity": True})
+    assert adopted.status_code == 200, adopted.text
+    detail = adopted.json()
+    view = detail["items"][0]
+    assert view["doi_normalized"] == "10.1234/abc3"
+    assert view["title"] == "Paper 3"
+    assert view["conflict_kind"] == "NONE" and not view["identity_conflict"]
+    assert view["preview_status"] == "READY_FULLTEXT" and view["selected"] is True
+    assert detail["summary"]["needs_confirm"] == 0
+    assert detail["summary"]["ready_fulltext"] == 1
+    assert view["attachment_doi"] == "10.1234/abc3"
+    assert view["attachment_title"] == "Paper 3"
+
+    detached = await c.patch(path, json={"detach_attachment": True})
+    assert detached.status_code == 200, detached.text
+    detail = detached.json()
+    view = detail["items"][0]
+    assert view.get("attachment_key") is None and "local_file" not in view
+    assert view["conflict_kind"] == "NONE" and not view["identity_conflict"]
+    assert view["preview_status"] == "MISSING_ATTACHMENT"
+    assert detail["summary"]["missing_attachment"] == 1
+    assert detail["attachments"][0]["assigned_item_id"] is None
+    assert detail["items"][0]["available_attachments"][0]["key"] == attachment_key
+
+    rebound = await c.patch(path, json={"attachment_key": attachment_key})
+    assert rebound.status_code == 200, rebound.text
+    detail = rebound.json()
+    view = detail["items"][0]
+    assert view["attachment_key"] == attachment_key
+    assert view["conflict_kind"] == "NONE" and view["preview_status"] == "READY_FULLTEXT"
+    assert detail["attachments"][0]["assigned_item_id"] == 1
+
+
+async def test_p1_12_patch_manual_identity_edit_rechecks_library_dedupe(api, db_manager):
+    from app.services.rag.ingestion import DocumentMetadata, ingest_document
+
+    c, _, s = api
+    async with db_manager.sessionmaker() as db:
+        existing = await ingest_document(
+            db,
+            filename="library.md",
+            content_bytes=b"Existing library content",
+            settings=s,
+            metadata=DocumentMetadata(
+                title="Library target",
+                doi_or_ref="10.1234/librarytarget18",
+                pmid="99182736",
+            ),
+        )
+    conflict_row = list(row(2, "three.pdf"))
+    conflict_row[5] = ""
+    conflict_row = tuple(conflict_row)
+    url, b = await upload(
+        c,
+        [
+            (
+                "docs.zip",
+                archive(
+                    [
+                        ("records.xlsx", book(conflict_row)),
+                        ("three.pdf", pdf(3)),
+                    ]
+                ),
+            )
+        ],
+        "MEDCITE_ZIP",
+    )
+    path = url + "/items/" + str(b["items"][0]["item_id"])
+    edited = await c.patch(
+        path,
+        json={
+            "detach_attachment": True,
+            "title": "Library target",
+            "doi_normalized": "10.1234/librarytarget18",
+        },
+    )
+    assert edited.status_code == 200, edited.text
+    detail = edited.json()
+    assert detail["items"][0]["preview_status"] == "DUPLICATE_IN_LIBRARY"
+    assert detail["items"][0]["doc_id"] == existing.doc_id
+    assert detail["summary"]["duplicate_in_library"] == 1
+
+
+async def test_p1_12_patch_requires_preview_state_doctor_and_valid_attachment(api):
+    c, app, _ = api
+    conflict_row = list(row(2, "three.pdf"))
+    conflict_row[5] = ""
+    conflict_row = tuple(conflict_row)
+    url, b = await upload(
+        c,
+        [
+            (
+                "docs.zip",
+                archive(
+                    [
+                        ("records.xlsx", book(conflict_row)),
+                        ("three.pdf", pdf(3)),
+                    ]
+                ),
+            )
+        ],
+        "MEDCITE_ZIP",
+    )
+    path = url + "/items/" + str(b["items"][0]["item_id"])
+    assert (await c.patch(path, json={"attachment_key": "missing-key"})).status_code == 422
+    original = app.dependency_overrides[get_current_user]
+    app.dependency_overrides[get_current_user] = lambda: TokenPayload(
+        1, "test", "Patient", UserRole.PATIENT, 1
+    )
+    try:
+        denied = await c.patch(path, json={"title": "should not edit"})
+        assert denied.status_code == 403
+    finally:
+        app.dependency_overrides[get_current_user] = original
+    cancelled = await c.post(url + "/cancel")
+    assert cancelled.status_code == 200
+    assert (await c.patch(path, json={"title": "after cancel"})).status_code == 409
+
+
+@pytest.mark.parametrize(
+    ("meta_doi", "text", "expected"),
+    [
+        (
+            "https://doi.org/10.1234/Meta.ABC",
+            "Article body DOI: 10.9999/bodyhead\nReferences\n1. Ref DOI: 10.8888/refonly.",
+            "10.1234/meta.abc",
+        ),
+        (
+            "",
+            "Abstract text DOI: 10.9999/BODYHEAD.\nBibliography\n1. Ref 10.8888/refonly",
+            "10.9999/bodyhead",
+        ),
+        ("", "Body no DOI\n参考文献\n1. 文献 DOI: 10.8888/refonly", None),
+    ],
+)
+def test_p1_12_probe_pdf_prefers_metadata_and_ignores_reference_doi(
+    tmp_path, test_settings, monkeypatch, meta_doi, text, expected
+):
+    path = tmp_path / "probe.pdf"
+    path.write_bytes(b"%PDF-1.4 probe")
+    payload = {"meta": {"DOI": meta_doi, "Title": "PDF Title"}, "text": text, "pages": 2}
+    monkeypatch.setattr(
+        "app.services.rag.medcite_parser.pdf_text",
+        lambda _path, _settings, _probe=False: json.dumps(payload),
+    )
+    result = probe_pdf(path, "probe.pdf", test_settings)
+    assert result["doi_normalized"] == expected
+
+
+async def test_p1_12_patch_recomputes_batch_duplicate_and_attachment_ownership(api):
+    c, _, _ = api
+    entries = [
+        ("records.xlsx", book(row(1, "one.pdf"), row(2, "two.pdf"))),
+        ("one.pdf", pdf(1)),
+        ("two.pdf", pdf(2)),
+    ]
+    url, b = await upload(c, [("docs.zip", archive(entries))], "MEDCITE_ZIP")
+    assert [i["preview_status"] for i in b["items"]] == ["READY_FULLTEXT", "READY_FULLTEXT"]
+    keys = {a["filename"]: a["key"] for a in b["attachments"]}
+
+    duplicate = await c.patch(
+        url + "/items/2",
+        json={"detach_attachment": True, "doi_normalized": "10.1234/abc1"},
+    )
+    assert duplicate.status_code == 200, duplicate.text
+    detail = duplicate.json()
+    assert detail["items"][1]["preview_status"] == "DUPLICATE_IN_BATCH"
+    assert detail["summary"]["duplicate_in_batch"] == 1
+    assert detail["summary"]["ready_fulltext"] == 1
+
+    # Start from a fresh preview, then move item 1 onto the attachment of item 2.
+    url, b = await upload(c, [("docs.zip", archive(entries))], "MEDCITE_ZIP")
+    keys = {a["filename"]: a["key"] for a in b["attachments"]}
+    moved = await c.patch(url + "/items/1", json={"attachment_key": keys["two.pdf"]})
+    assert moved.status_code == 200, moved.text
+    detail = moved.json()
+    assert detail["items"][0]["conflict_kind"] == "IDENTITY_CONFLICT"
+    assert detail["items"][1]["preview_status"] == "MISSING_ATTACHMENT"
+    assignments = {a["key"]: a["assigned_item_id"] for a in detail["attachments"]}
+    assert assignments[keys["two.pdf"]] == 1
+    assert assignments[keys["one.pdf"]] is None
+
+
+async def test_p1_11_batch_metadata_only_to_abstract_upgrade_is_allowed(api, db_manager):
+    c, _, s = api
+    async with db_manager.sessionmaker() as db:
+        old = await ingest_document(
+            db,
+            filename="metadata.txt",
+            content_bytes=b"unused",
+            settings=s,
+            metadata=DocumentMetadata(
+                title="Original Metadata",
+                pmid="2",
+                title_zh="人工维护元数据",
+                source_type="GUIDELINE",
+                evidence_level="LEVEL_1A",
+                wound_tags=["LACS"],
+                content_scope="METADATA_ONLY",
+            ),
+        )
+    url, b = await upload(c, [("list.xlsx", book(row(2)))], "EXCEL_LIST")
+    assert b["summary"]["upgradable_metadata"] == 1
+    assert b["items"][0]["preview_status"] == "UPGRADABLE_METADATA"
+    result = await submit(
+        api, url, [1], import_mode="PREFER_FULLTEXT", enrich_missing_fulltext=True
+    )
+    assert result["upgraded_count"] == 1
+    assert result["items"][0]["status"] == "UPGRADED"
+    assert result["items"][0]["content_scope"] == "ABSTRACT_ONLY"
+    assert result["items"][0]["doc_id"] == old.doc_id
+    async with db_manager.sessionmaker() as db:
+        doc = await db.get(KnowledgeDoc, old.doc_id, populate_existing=True)
+        assert doc.content_scope == "ABSTRACT_ONLY"
+        assert doc.title_zh == "人工维护元数据"
+        assert doc.source_type == "GUIDELINE" and doc.evidence_level == "LEVEL_1A"

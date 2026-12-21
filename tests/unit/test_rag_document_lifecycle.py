@@ -477,3 +477,203 @@ async def test_failed_delete_sanitizes_errors(db, hybrid, transport):
         assert "secret-token" not in store.last_error and "RuntimeError" in store.last_error
     assert (await cleanup_pending_vectors(db, hybrid)).cleaned == 1
     assert (await cleanup_pending_vectors(db, hybrid)).total == 0
+
+
+async def test_p1_11_metadata_abstract_full_text_monotonic_upgrade_preserves_manual_data(
+    db, test_settings
+):
+    import hashlib
+
+    first = await ingest_document(
+        db,
+        filename="metadata.txt",
+        content_bytes=b"unused card bytes",
+        settings=test_settings,
+        metadata=DocumentMetadata(
+            title="Manual seed title",
+            source_type="SOP",
+            evidence_level="LEVEL_2",
+            wound_tags=["LACS"],
+            title_zh="人工维护标题",
+            collection_name="人工合集",
+            year=2019,
+            pmid="918273645",
+            doi_or_ref="10.5555/manual-one",
+            content_scope="METADATA_ONLY",
+        ),
+    )
+    key = first.doc_id
+    old_chunks = await child_ids(db, key)
+    assert first.content_scope == "METADATA_ONLY" and first.existing_content_scope is None
+    upgrade_meta = DocumentMetadata(
+        title="Replacement title",
+        source_type="GUIDELINE",
+        evidence_level="LEVEL_1A",
+        wound_tags=["DIABETIC_FOOT"],
+        title_zh="替换标题",
+        collection_name="替换合集",
+        year=2026,
+        pmid="918273645",
+        doi_or_ref="10.5555/manual-one",
+        content_scope="ABSTRACT_ONLY",
+        fulltext_license="CC BY",
+        fulltext_source_channel="LOCAL_PDF",
+        fulltext_source_url="https://example.invalid/manual-one",
+    )
+    abstract_bytes = "升级摘要 独有摘要升级标记alpha".encode()
+    blocked = await ingest_document(
+        db,
+        filename="abstract.txt",
+        content_bytes=abstract_bytes,
+        settings=test_settings,
+        metadata=upgrade_meta,
+        allow_content_upgrade=False,
+    )
+    assert blocked.deduplicated and blocked.upgradable and not blocked.upgraded
+    assert blocked.existing_content_scope == blocked.content_scope == "METADATA_ONLY"
+    assert await child_ids(db, key) == old_chunks
+    doc = await db.get(KnowledgeDoc, key, populate_existing=True)
+    assert doc.content_scope == "METADATA_ONLY" and doc.title_zh == "人工维护标题"
+
+    upgraded = await ingest_document(
+        db,
+        filename="abstract.txt",
+        content_bytes=abstract_bytes,
+        settings=test_settings,
+        metadata=upgrade_meta,
+        allow_content_upgrade=True,
+    )
+    assert upgraded.upgraded and not upgraded.deduplicated and upgraded.doc_id == key
+    assert upgraded.existing_content_scope == "METADATA_ONLY"
+    new_chunks = await child_ids(db, key)
+    assert new_chunks and set(old_chunks).isdisjoint(new_chunks)
+    doc = await db.get(KnowledgeDoc, key, populate_existing=True)
+    assert doc.source_type == "SOP" and doc.evidence_level == "LEVEL_2"
+    assert json.loads(doc.wound_tags_json) == ["LACS"]
+    assert doc.title_zh == "人工维护标题" and doc.collection_name == "人工合集"
+    assert doc.title == "Manual seed title" and doc.content_scope == "ABSTRACT_ONLY"
+    assert doc.fulltext_license == "CC BY" and doc.fulltext_source_channel == "LOCAL_PDF"
+    assert doc.fulltext_source_url == "https://example.invalid/manual-one"
+    assert doc.file_sha256 == hashlib.sha256(abstract_bytes).hexdigest()
+    hits = await retrieve_evidence(db, query="独有摘要升级标记", settings=test_settings)
+    assert any(hit.doc_id == key for hit in hits)
+
+    same = await ingest_document(
+        db,
+        filename="abstract.txt",
+        content_bytes="同等级新摘要 unique-same".encode(),
+        settings=test_settings,
+        metadata=upgrade_meta,
+        allow_content_upgrade=True,
+    )
+    assert same.deduplicated and not same.upgraded and not same.upgradable
+    assert same.existing_content_scope == same.content_scope == "ABSTRACT_ONLY"
+    lower = await ingest_document(
+        db,
+        filename="metadata.txt",
+        content_bytes=b"lower",
+        settings=test_settings,
+        metadata=DocumentMetadata(title="lower", pmid="918273645", content_scope="METADATA_ONLY"),
+        allow_content_upgrade=True,
+    )
+    assert lower.deduplicated and not lower.upgraded and not lower.upgradable
+    assert lower.existing_content_scope == "ABSTRACT_ONLY"
+    assert await child_ids(db, key) == new_chunks
+
+    second = await ingest_document(
+        db,
+        filename="metadata.txt",
+        content_bytes=b"unused",
+        settings=test_settings,
+        metadata=DocumentMetadata(
+            title="Metadata only second", pmid="918273646", content_scope="METADATA_ONLY"
+        ),
+    )
+    direct = await ingest_document(
+        db,
+        filename="full.md",
+        content_bytes=b"Full text direct target body",
+        settings=test_settings,
+        metadata=DocumentMetadata(title="Full direct", pmid="918273646"),
+        allow_content_upgrade=True,
+    )
+    assert direct.upgraded and direct.doc_id == second.doc_id
+    assert direct.existing_content_scope == "METADATA_ONLY" and direct.content_scope == "FULL_TEXT"
+
+
+async def test_p1_11_metadata_upgrade_failure_rolls_back_data_and_index(db, test_settings):
+    initial = await ingest_document(
+        db,
+        filename="metadata.txt",
+        content_bytes=b"unused",
+        settings=test_settings,
+        metadata=DocumentMetadata(
+            title="Rollback metadata card 回滚索引标记",
+            pmid="918273647",
+            content_scope="METADATA_ONLY",
+        ),
+    )
+    key = initial.doc_id
+    old_chunks = await child_ids(db, key)
+    with (
+        patch("app.services.rag.ingestion._insert_chunks", side_effect=RuntimeError("failed")),
+        pytest.raises(RuntimeError),
+    ):
+        await ingest_document(
+            db,
+            filename="abstract.txt",
+            content_bytes=b"Should not persist abstract",
+            settings=test_settings,
+            metadata=DocumentMetadata(
+                title="Abstract target", pmid="918273647", content_scope="ABSTRACT_ONLY"
+            ),
+            allow_content_upgrade=True,
+        )
+    doc = await db.get(KnowledgeDoc, key, populate_existing=True)
+    assert doc.content_scope == "METADATA_ONLY" and await child_ids(db, key) == old_chunks
+    assert doc.title.startswith("Rollback metadata card")
+    hits = await retrieve_evidence(db, query="回滚索引标记", settings=test_settings)
+    assert any(hit.doc_id == key for hit in hits)
+    assert not await db.scalar(
+        select(KnowledgeAuditLog.id).where(
+            KnowledgeAuditLog.doc_id == key, KnowledgeAuditLog.action == "CONTENT_UPGRADE"
+        )
+    )
+
+
+async def test_p1_11_metadata_upgrade_refreshes_bm25_and_vector_index(db, hybrid, transport):
+    from app.services.rag.vector_store import get_vector_store
+
+    first = await ingest_document(
+        db,
+        filename="metadata.txt",
+        content_bytes=b"unused",
+        settings=hybrid,
+        transport=transport,
+        metadata=DocumentMetadata(
+            title="Vector metadata", pmid="918273648", content_scope="METADATA_ONLY"
+        ),
+    )
+    key = first.doc_id
+    old = await child_ids(db, key)
+    store = get_vector_store(hybrid)
+    assert await store.get_existing_chunk_ids(old) == set(old)
+    upgraded = await ingest_document(
+        db,
+        filename="abstract.txt",
+        content_bytes="新摘要 唯一索引升级标记".encode(),
+        settings=hybrid,
+        transport=transport,
+        metadata=DocumentMetadata(
+            title="Vector abstract", pmid="918273648", content_scope="ABSTRACT_ONLY"
+        ),
+        allow_content_upgrade=True,
+    )
+    assert upgraded.upgraded and upgraded.doc_id == key
+    new = await child_ids(db, key)
+    assert set(old).isdisjoint(new)
+    assert await store.get_existing_chunk_ids(new) == set(new)
+    hits = await retrieve_evidence(
+        db, query="唯一索引升级标记", settings=hybrid, transport=transport
+    )
+    assert any(hit.doc_id == key and hit.chunk_id in new for hit in hits)

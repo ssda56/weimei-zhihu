@@ -2,6 +2,7 @@
 
 import asyncio
 import hashlib
+import re
 import shutil
 from datetime import timedelta
 from difflib import SequenceMatcher
@@ -25,9 +26,15 @@ from app.models import RagImportSession as Batch
 from app.models.base import now_mysql_naive
 from app.services.rag.bm25_index import get_bm25_index
 from app.services.rag.fulltext_fetcher import acquire
-from app.services.rag.ingestion import DocumentMetadata, ingest_document, reindex_document_vectors
+from app.services.rag.ingestion import (
+    DocumentMetadata,
+    ingest_document,
+    normalize_doi,
+    reindex_document_vectors,
+)
 from app.services.rag.medcite_parser import (
     Row,
+    attachment_conflict_kind,
     canonical,
     digest,
     match,
@@ -74,12 +81,24 @@ class SubmitBatch(BaseModel):
     items: list[Selection] = Field(min_length=1)
 
 
+class ItemPatch(BaseModel):
+    title: str | None = Field(None, max_length=512)
+    authors: list[str] | str | None = None
+    year: int | None = Field(None, ge=0, le=2100)
+    doi_normalized: str | None = Field(None, max_length=256)
+    pmid: str | None = Field(None, max_length=16)
+    use_attachment_identity: bool = False
+    detach_attachment: bool = False
+    attachment_key: str | None = Field(None, min_length=1, max_length=64)
+
+
 PREVIEWS = (
     "READY_FULLTEXT",
     "MISSING_ATTACHMENT",
     "DUPLICATE_IN_LIBRARY",
     "DUPLICATE_IN_BATCH",
     "UPGRADABLE_ABSTRACT",
+    "UPGRADABLE_METADATA",
     "NEEDS_CONFIRM",
     "PARSE_FAILED",
 )
@@ -111,18 +130,36 @@ def assemble(
     return unpack(paths, folder, s)
 
 
+_CONFLICT_PREVIEW_STATUS = {
+    "NONE": "READY_FULLTEXT",
+    "WEAK_MATCH": "NEEDS_CONFIRM",
+    "MISSING_IDENTITY": "NEEDS_CONFIRM",
+    "IDENTITY_CONFLICT": "NEEDS_CONFIRM",
+    "CORRUPT_ATTACHMENT": "PARSE_FAILED",
+}
+
+
+def base_preview_status(row: Row) -> str:
+    """Reconstruct the attachment-only preview state before library/batch dedupe."""
+    if not (row.get("attachment_key") or row.get("local_file")):
+        return "MISSING_ATTACHMENT"
+    return _CONFLICT_PREVIEW_STATUS.get(str(row.get("conflict_kind") or "NONE"), "NEEDS_CONFIRM")
+
+
 def preview(rows: list[Row], docs: list[Any]) -> None:
-    known = {}
-    titles = {}
+    known: dict[str, Any] = {}
+    titles: dict[str, int] = {}
     for d in docs:
-        for k in (d.file_sha256, d.pmid, d.doi_normalized):
+        for k in (d.file_sha256, d.pmid, d.doi_normalized, getattr(d, "pmcid", None)):
             if k:
-                known[k] = d
+                known[str(k)] = d
         titles[canonical(d.title)] = d.id
     seen: set[str] = set()
     for row in rows:
-        status = row["preview_status"]
-        keys = {str(row[k]) for k in ("sha256", "pmid", "doi_normalized") if row.get(k)}
+        status = base_preview_status(row)
+        row.pop("doc_id", None)
+        row["identity_conflict"] = row.get("conflict_kind") == "IDENTITY_CONFLICT"
+        keys = {str(row[k]) for k in ("sha256", "pmid", "doi_normalized", "pmcid") if row.get(k)}
         hits = {known[k].id: known[k] for k in keys if k in known}
         title = canonical(row.get("title") or "")
         if status not in {"NEEDS_CONFIRM", "PARSE_FAILED"}:
@@ -130,18 +167,24 @@ def preview(rows: list[Row], docs: list[Any]) -> None:
                 status = "DUPLICATE_IN_BATCH"
             elif len(hits) > 1:
                 status = "NEEDS_CONFIRM"
-                row["error"] = "多个标识指向不同文献"
+                row["conflict_kind"] = "IDENTITY_CONFLICT"
                 row["identity_conflict"] = True
+                row["error"] = "多个标识指向不同文献"
             elif hits:
                 doc = next(iter(hits.values()))
                 row["doc_id"] = doc.id
-                status = (
-                    "UPGRADABLE_ABSTRACT"
-                    if not doc.is_deleted
-                    and doc.content_scope == "ABSTRACT_ONLY"
+                if (
+                    not doc.is_deleted
+                    and doc.content_scope in {"METADATA_ONLY", "ABSTRACT_ONLY"}
                     and (row.get("local_file") or row.get("pmid") or row.get("doi_normalized"))
-                    else "DUPLICATE_IN_LIBRARY"
-                )
+                ):
+                    status = (
+                        "UPGRADABLE_METADATA"
+                        if doc.content_scope == "METADATA_ONLY"
+                        else "UPGRADABLE_ABSTRACT"
+                    )
+                else:
+                    status = "DUPLICATE_IN_LIBRARY"
             elif title and (
                 title in titles
                 or any(
@@ -152,9 +195,11 @@ def preview(rows: list[Row], docs: list[Any]) -> None:
                 )
             ):
                 status = "NEEDS_CONFIRM"
+                row["conflict_kind"] = "WEAK_MATCH"
                 row["error"] = "存在相似标题，请核对"
             elif not title:
                 status = "NEEDS_CONFIRM"
+                row["conflict_kind"] = "MISSING_IDENTITY"
             seen.update(keys)
         article = PubMedArticle.model_construct(
             title=row.get("title") or "", journal=row.get("journal", "")
@@ -168,6 +213,49 @@ def preview(rows: list[Row], docs: list[Any]) -> None:
             wound_tags=info.suggested_wound_tags,
             **info.model_dump(),
         )
+
+
+def public_attachments(states: list[Row], rows: list[Row]) -> list[Row]:
+    """Expose only a logical key and bibliographic identity, never a server path."""
+    assigned = {row.get("attachment_key"): i for i, row in enumerate(rows, 1)}
+    return [
+        {
+            "key": state["attachment_key"],
+            "filename": state.get("filename", ""),
+            "doi": state.get("doi_normalized"),
+            "title": state.get("title") or "",
+            "assigned_item_id": assigned.get(state["attachment_key"]),
+        }
+        for state in states
+    ]
+
+
+_CONFLICT_ERRORS = {
+    "IDENTITY_CONFLICT": "附件 DOI/标题与条目身份冲突，请人工核对",
+    "WEAK_MATCH": "附件仅标题或文件名匹配，请核对附件身份",
+    "MISSING_IDENTITY": "附件缺少可用于核验的 DOI 或标题",
+}
+
+
+def refresh_identity(row: Row, states: dict[str, Row]) -> None:
+    """Recompute attachment identity verdict from the current row fields."""
+    key = row.get("attachment_key")
+    state = states.get(str(key)) if key else None
+    if state is None:
+        row["conflict_kind"] = "NONE"
+        row["attachment_doi"] = None
+        row["attachment_title"] = None
+        row["identity_conflict"] = False
+        return
+    row["attachment_doi"] = state.get("doi_normalized")
+    row["attachment_title"] = state.get("title") or None
+    kind = attachment_conflict_kind(row, state)
+    row["conflict_kind"] = kind
+    row["identity_conflict"] = kind == "IDENTITY_CONFLICT"
+    if kind == "CORRUPT_ATTACHMENT":
+        row["error"] = state.get("error") or "PDF 损坏、加密、超限或无可读正文"
+    elif kind != "NONE":
+        row["error"] = _CONFLICT_ERRORS[kind]
 
 
 class BatchImportManager:
@@ -220,7 +308,11 @@ class BatchImportManager:
             expires_at=b.expires_at,
             items=[
                 dict(
-                    **{k: v for k, v in i.data.items() if k not in {"local_file", "recovering"}},
+                    **{
+                        k: v
+                        for k, v in i.data.items()
+                        if not k.startswith("_") and k not in {"local_file", "recovering"}
+                    },
                     item_id=i.item_id,
                     status=i.status,
                 )
@@ -376,7 +468,8 @@ class BatchImportManager:
                     return await run_blocking(probe_pdf, path, name, self.s)
 
             parsed = await asyncio.gather(*(probe(*p) for p in pdfs))
-            rows = await run_blocking(match, rows, list(parsed))
+            attachment_states = list(parsed)
+            rows = await run_blocking(match, rows, attachment_states)
             check(len(rows) <= self.s.rag_batch_max_files, "文献数量超限")
             async with self.db.sessionmaker() as db:
                 docs = (
@@ -389,10 +482,14 @@ class BatchImportManager:
                             Doc.doi_normalized,
                             Doc.content_scope,
                             Doc.is_deleted,
+                            Doc.pmcid,
                         )
                     )
                 ).all()
             await run_blocking(preview, rows, list(docs))
+            attachments = public_attachments(attachment_states, rows)
+            for row in rows:
+                row["available_attachments"] = attachments
             items = [
                 Item(session_uid=uid, item_id=i, status="PREVIEW", data=r)
                 for i, r in enumerate(rows, 1)
@@ -401,7 +498,12 @@ class BatchImportManager:
                 status.lower(): sum(r["preview_status"] == status for r in rows)
                 for status in PREVIEWS
             }
-            b.data.update(summary=dict(total=len(rows), **summary), source_kind=kind)
+            b.data.update(
+                summary=dict(total=len(rows), **summary),
+                source_kind=kind,
+                attachments=attachments,
+                _attachments=attachment_states,
+            )
             b.status = "PREVIEW"
             await self.save(b, *items)
             return self.view(b, items)
@@ -411,6 +513,157 @@ class BatchImportManager:
             if isinstance(exc, Exception):
                 raise HTTPException(422, "文献包校验失败，请检查格式、大小及文件完整性") from exc
             raise
+
+    async def patch_item(self, owner: int, uid: str, item_id: int, patch: ItemPatch) -> Row:
+        async with self.lock:
+            b = await self.get(uid, owner)
+            check(b.status == "PREVIEW", "仅预览状态可修改条目", 409)
+            items = await self.items(uid)
+            item = next((i for i in items if i.item_id == item_id), None)
+            if item is None:
+                raise HTTPException(404, "未找到条目")
+            d = item.data
+            fields = patch.model_dump(exclude_unset=True)
+            if "title" in fields:
+                d["title"] = (fields["title"] or "").strip()
+            if "authors" in fields:
+                raw_authors = fields["authors"] or []
+                if isinstance(raw_authors, str):
+                    d["authors"] = [
+                        author.strip()
+                        for author in re.split(r"[;；]", raw_authors)
+                        if author.strip()
+                    ]
+                else:
+                    d["authors"] = [
+                        str(author).strip() for author in raw_authors if str(author).strip()
+                    ]
+            if "year" in fields:
+                d["year"] = int(fields["year"] or 0)
+            if "doi_normalized" in fields:
+                raw_doi = (fields["doi_normalized"] or "").strip()
+                if raw_doi:
+                    normalized_doi = normalize_doi(raw_doi)
+                    check(normalized_doi is not None, "DOI 格式无效")
+                    d["doi_normalized"] = normalized_doi
+                else:
+                    d["doi_normalized"] = None
+            if "pmid" in fields:
+                raw_pmid = (fields["pmid"] or "").strip()
+                if raw_pmid:
+                    pmid_match = re.fullmatch(
+                        r"(?:https?://pubmed\.ncbi\.nlm\.nih\.gov/)?([1-9]\d{0,8})/?",
+                        raw_pmid,
+                        re.I,
+                    )
+                    if pmid_match is None:
+                        raise HTTPException(422, "PMID 格式无效")
+                    d["pmid"] = pmid_match.group(1)
+                else:
+                    d["pmid"] = None
+            check(
+                not (
+                    patch.detach_attachment
+                    and (patch.attachment_key is not None or patch.use_attachment_identity)
+                ),
+                "解除附件时不能同时绑定或采用附件身份",
+            )
+            state_list = list(b.data.get("_attachments", []))
+            states = {str(state["attachment_key"]): state for state in state_list}
+            if patch.attachment_key is not None:
+                check(patch.attachment_key in states, "附件编号无效")
+            if patch.detach_attachment:
+                for key in (
+                    "attachment_key",
+                    "attachment_doi",
+                    "attachment_title",
+                    "filename",
+                    "local_file",
+                    "sha256",
+                    "pages",
+                ):
+                    d.pop(key, None)
+            elif patch.attachment_key is not None:
+                state = states[patch.attachment_key]
+                d["attachment_key"] = patch.attachment_key
+                d["attachment_doi"] = state.get("doi_normalized")
+                d["attachment_title"] = state.get("title") or None
+                for key in ("filename", "local_file", "sha256", "pages", "error"):
+                    if state.get(key) is not None:
+                        d[key] = state[key]
+                    else:
+                        d.pop(key, None)
+                if not d.get("title"):
+                    d["title"] = state.get("title") or ""
+                if not d.get("doi_normalized"):
+                    d["doi_normalized"] = state.get("doi_normalized")
+                if not d.get("authors"):
+                    d["authors"] = state.get("authors") or []
+                if not d.get("year"):
+                    d["year"] = state.get("year") or 0
+            if patch.attachment_key is not None:
+                # An attachment key is a logical single-owner binding. Moving it to this
+                # item detaches the previous holder so batch dedupe never sees a duplicate.
+                for other in items:
+                    if (
+                        other.item_id != item_id
+                        and other.data.get("attachment_key") == patch.attachment_key
+                    ):
+                        for key in (
+                            "attachment_key",
+                            "attachment_doi",
+                            "attachment_title",
+                            "filename",
+                            "local_file",
+                            "sha256",
+                            "pages",
+                        ):
+                            other.data.pop(key, None)
+            if patch.use_attachment_identity:
+                identity_state = states.get(str(d.get("attachment_key") or ""))
+                if identity_state is None:
+                    raise HTTPException(422, "请先绑定附件")
+                if identity_state.get("title"):
+                    d["title"] = identity_state["title"]
+                if identity_state.get("doi_normalized"):
+                    d["doi_normalized"] = identity_state["doi_normalized"]
+                if identity_state.get("authors"):
+                    d["authors"] = identity_state["authors"]
+                if identity_state.get("year"):
+                    d["year"] = identity_state["year"]
+
+            # Recompute every item because batch-level duplicates can change with one edit.
+            for row in items:
+                row.data.pop("error", None)
+                row.data.pop("retryable", None)
+                refresh_identity(row.data, states)
+            async with self.db.sessionmaker() as db:
+                docs = (
+                    await db.execute(
+                        select(
+                            Doc.id,
+                            Doc.title,
+                            Doc.file_sha256,
+                            Doc.pmid,
+                            Doc.doi_normalized,
+                            Doc.content_scope,
+                            Doc.is_deleted,
+                            Doc.pmcid,
+                        )
+                    )
+                ).all()
+            await run_blocking(preview, [i.data for i in items], list(docs))
+            attachments = public_attachments(state_list, [i.data for i in items])
+            b.data["attachments"] = attachments
+            for row in items:
+                row.data["available_attachments"] = attachments
+            summary = {
+                status.lower(): sum(r.data["preview_status"] == status for r in items)
+                for status in PREVIEWS
+            }
+            b.data["summary"] = dict(total=len(items), **summary)
+            await self.save(b, *items)
+            return self.view(b, items)
 
     async def submit(self, owner: int, uid: str, req: SubmitBatch | None) -> Row:
         async with self.lock:
@@ -429,6 +682,7 @@ class BatchImportManager:
                     "条目编号错误",
                 )
                 b.data.update(req.model_dump(exclude={"items"}))
+            blocked_identity = False
             for item in items:
                 d = item.data
                 if req:
@@ -438,12 +692,22 @@ class BatchImportManager:
                         item.status = "UNSELECTED"
                         continue
                     status = d["preview_status"]
+                    if d.get("identity_conflict"):
+                        # Hard stop for this item even with confirm_attachment=True.
+                        # Other selected items continue; a batch is not aborted wholesale.
+                        item.status = "SKIPPED"
+                        d["error"] = "附件身份冲突，未导入"
+                        blocked_identity = True
+                        continue
                     check(
-                        not d.get("identity_conflict")
-                        and (status != "NEEDS_CONFIRM" or sel.confirm_attachment),
+                        status != "NEEDS_CONFIRM" or sel.confirm_attachment,
                         "请先核对附件身份",
                     )
-                    check(status != "UPGRADABLE_ABSTRACT" or sel.allow_upgrade, "请确认摘要升级")
+                    check(
+                        status not in {"UPGRADABLE_ABSTRACT", "UPGRADABLE_METADATA"}
+                        or sel.allow_upgrade,
+                        "请确认内容升级",
+                    )
                     if status in REJECT:
                         item.status = "SKIPPED"
                         d.setdefault("error", "重复或无效文献")
@@ -457,6 +721,8 @@ class BatchImportManager:
                     continue
                 d.update(error="", retryable=False)
                 item.status = "QUEUED"
+            if not any(i.status == "QUEUED" for i in items) and blocked_identity:
+                raise HTTPException(422, "所选条目存在身份冲突，未导入")
             check(any(i.status == "QUEUED" for i in items), "没有可导入的条目", 409)
             b.status = "QUEUED"
             self.counts(b, items)

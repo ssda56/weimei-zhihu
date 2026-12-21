@@ -186,6 +186,26 @@ def pdf_text(path: Path, s: Settings, probe: bool = False) -> str:
     return text
 
 
+_DOI_IN_TEXT_RE = re.compile(r"10\.\d{4,9}/[-._;()/:a-z0-9]+", re.I)
+_REFERENCE_HEADING_RE = re.compile(
+    r"(?im)^\s*(?:\d+\s*[\.、]?\s*)?(?:references?|bibliography|参考文献)\b"
+)
+
+
+def _probe_doi(meta_doi: str, text: str) -> str | None:
+    """Prefer PDF metadata; otherwise inspect only text before the reference list."""
+    for source in (meta_doi[:2048], None):
+        if source is None:
+            heading = _REFERENCE_HEADING_RE.search(text)
+            source = text[: heading.start()] if heading else text
+        match = _DOI_IN_TEXT_RE.search(source)
+        if match:
+            normalized = normalize_doi(match.group(0).rstrip(".,;:)]}"))
+            if normalized:
+                return normalized
+    return None
+
+
 def probe_pdf(path: Path, name: str, s: Settings) -> Row:
     row: Row = {"filename": name, "local_file": path.name, "sha256": digest(path)}
     try:
@@ -197,7 +217,7 @@ def probe_pdf(path: Path, name: str, s: Settings) -> Row:
         title = meta.get("Title", "").strip()
         if title.casefold() in {"untitled", "unknown", "document"}:
             title = ""
-        doi = re.search(r"10\.\d{4,9}/[-._;()/:a-z0-9]+", meta.get("DOI", "") + " " + text, re.I)
+        doi = _probe_doi(meta.get("DOI", ""), text)
         row.update(
             title=title
             or next(
@@ -210,7 +230,7 @@ def probe_pdf(path: Path, name: str, s: Settings) -> Row:
             )[:512],
             authors=[meta["Author"]] if meta.get("Author") else [],
             year=year(text[:800]) or year(meta.get("CreationDate", "")),
-            doi_normalized=normalize_doi(doi[0].rstrip(".,;:") if doi else None),
+            doi_normalized=doi,
             pages=data["pages"],
             _title=title,
             _text=canonical(text[:20000]),
@@ -220,10 +240,48 @@ def probe_pdf(path: Path, name: str, s: Settings) -> Row:
     return row
 
 
+_ATTACHMENT_CONFLICT_STATUS = {
+    "NONE": "READY_FULLTEXT",
+    "WEAK_MATCH": "NEEDS_CONFIRM",
+    "MISSING_IDENTITY": "NEEDS_CONFIRM",
+    "IDENTITY_CONFLICT": "NEEDS_CONFIRM",
+    "CORRUPT_ATTACHMENT": "PARSE_FAILED",
+}
+
+
+def attachment_conflict_kind(row: Row, pdf: Row | None) -> str:
+    """Return the explicit attachment identity verdict for a sheet row and its PDF."""
+    if pdf is None:
+        return "NONE"
+    if pdf.get("error") or pdf.get("preview_status") == "PARSE_FAILED":
+        return "CORRUPT_ATTACHMENT"
+    row_doi = normalize_doi(str(row.get("doi_normalized") or "")) or ""
+    pdf_doi = normalize_doi(str(pdf.get("doi_normalized") or "")) or ""
+    if row_doi and pdf_doi and row_doi != pdf_doi:
+        return "IDENTITY_CONFLICT"
+    row_title = canonical(str(row.get("title") or ""))
+    pdf_title = canonical(str(pdf.get("_title") or ""))
+    text = str(pdf.get("_text") or "")
+    title_ok = bool(row_title and (row_title == pdf_title or row_title in text))
+    if row_title and pdf_title and not title_ok:
+        return "IDENTITY_CONFLICT"
+    if row_doi and pdf_doi:
+        return "NONE"
+    if title_ok:
+        return "WEAK_MATCH"
+    return "MISSING_IDENTITY"
+
+
 def match(rows: list[Row], pdfs: list[Row]) -> list[Row]:
+    for i, pdf in enumerate(pdfs, 1):
+        pdf.setdefault("attachment_key", f"att-{i}")
     has_sheet = bool(rows)
     used = set()
     for row in rows:
+        row.setdefault("conflict_kind", "NONE")
+        row.setdefault("attachment_doi", None)
+        row.setdefault("attachment_title", None)
+        row["identity_conflict"] = False
         filename = PureWindowsPath(row.get("attachment_name", "")).stem
         prefix = canonical(re.split(r"\.{3,}|…", filename)[0])
         doi = row.get("doi_normalized")
@@ -235,44 +293,79 @@ def match(rows: list[Row], pdfs: list[Row]) -> list[Row]:
             candidates = by_doi
         elif len(candidates) > 1:
             candidates = [p for p in candidates if p in by_doi] or candidates
-        if len(candidates) != 1:
-            row["preview_status"] = "NEEDS_CONFIRM" if candidates else "MISSING_ATTACHMENT"
+        if not candidates:
+            row["preview_status"] = "MISSING_ATTACHMENT"
+            continue
+        if len(candidates) > 1:
+            row.update(
+                preview_status="NEEDS_CONFIRM",
+                conflict_kind="WEAK_MATCH",
+                error="存在多个候选附件，请人工绑定",
+            )
             continue
         pdf = candidates[0]
         used.add(pdf["local_file"])
-        for key in ("filename", "local_file", "sha256", "pages", "error", "preview_status"):
+        for key in (
+            "filename",
+            "local_file",
+            "sha256",
+            "pages",
+            "error",
+            "preview_status",
+            "attachment_key",
+        ):
             if key in pdf:
                 row[key] = pdf[key]
+        row["attachment_doi"] = pdf.get("doi_normalized")
+        row["attachment_title"] = pdf.get("title") or None
         if pdf.get("error"):
+            row["preview_status"] = "PARSE_FAILED"
+            row["conflict_kind"] = "CORRUPT_ATTACHMENT"
             continue
-        title = canonical(row.get("title", ""))
-        title_ok = bool(title and (title == canonical(pdf["_title"]) or title in pdf["_text"]))
-        conflict = bool(doi and pdf.get("doi_normalized") and pdf["doi_normalized"] != doi)
-        if (
-            conflict
-            or (title and pdf["_title"] and not title_ok)
-            or not (title_ok or pdf in by_doi)
-        ):
-            row.update(
-                preview_status="NEEDS_CONFIRM",
-                error="附件身份存在冲突或缺少核验依据",
-                attachment_doi=pdf.get("doi_normalized"),
-                attachment_title=pdf.get("title"),
-            )
+        kind = attachment_conflict_kind(row, pdf)
+        row["conflict_kind"] = kind
+        row["identity_conflict"] = kind == "IDENTITY_CONFLICT"
+        row["preview_status"] = _ATTACHMENT_CONFLICT_STATUS[kind]
+        if kind != "NONE":
+            row["error"] = {
+                "IDENTITY_CONFLICT": "附件 DOI/标题与条目身份冲突，请人工核对",
+                "WEAK_MATCH": "附件仅标题或文件名匹配，请核对附件身份",
+                "MISSING_IDENTITY": "附件缺少可用于核验的 DOI 或标题",
+            }[kind]
         for key in ("doi_normalized", "title", "authors", "year"):
             if not row.get(key):
                 row[key] = pdf.get(key)
     for pdf in pdfs:
         if pdf["local_file"] not in used:
-            if not pdf.get("error") and (
+            row = {k: v for k, v in pdf.items() if not k.startswith("_")}
+            row.setdefault("conflict_kind", "NONE")
+            row["attachment_doi"] = pdf.get("doi_normalized")
+            row["attachment_title"] = pdf.get("title") or None
+            row["identity_conflict"] = False
+            if pdf.get("error"):
+                row["conflict_kind"] = "CORRUPT_ATTACHMENT"
+                row["preview_status"] = "PARSE_FAILED"
+            elif (
                 has_sheet
                 or not pdf.get("title")
-                or not (pdf.get("doi_normalized") or pdf["_title"])
+                or not (pdf.get("doi_normalized") or pdf.get("_title"))
             ):
-                pdf["preview_status"] = "NEEDS_CONFIRM"
-            rows.append({k: v for k, v in pdf.items() if not k.startswith("_")})
+                row["conflict_kind"] = (
+                    "WEAK_MATCH"
+                    if pdf.get("doi_normalized") or pdf.get("_title")
+                    else "MISSING_IDENTITY"
+                )
+                row["preview_status"] = "NEEDS_CONFIRM"
+            else:
+                row["conflict_kind"] = "NONE"
+                row["preview_status"] = "READY_FULLTEXT"
+            rows.append(row)
     for row in rows:
         row.setdefault("preview_status", "READY_FULLTEXT")
+        row.setdefault("conflict_kind", "NONE")
+        row.setdefault("attachment_doi", None)
+        row.setdefault("attachment_title", None)
+        row.setdefault("identity_conflict", row["conflict_kind"] == "IDENTITY_CONFLICT")
     return rows
 
 
