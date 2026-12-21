@@ -41,6 +41,7 @@ import type {
   KnowledgeDocument,
   KnowledgeDocumentPage,
   BatchSubmission,
+  BatchItemPatch,
   BatchImportSessionDetail,
   PubMedImportJob,
   PubMedImportRequestItem,
@@ -658,6 +659,8 @@ export async function uploadKnowledgeDocApi(
   fileOrName: File | string,
   sourceType: KnowledgeDocument["sourceType"],
   evidenceLevel: KnowledgeDocument["evidenceLevel"],
+  /** Re-submit only after the user confirmed upgrading an existing metadata/abstract record. */
+  allowContentUpgrade = false,
 ): Promise<UploadKnowledgeResult> {
   const form = new FormData();
   const file =
@@ -676,6 +679,7 @@ export async function uploadKnowledgeDocApi(
   form.append("source_type", sourceType);
   form.append("evidence_level", evidenceLevel);
   form.append("year", "2026");
+  if (allowContentUpgrade) form.append("allow_content_upgrade", "true");
 
   const raw = await apiFetch<Record<string, unknown>>("/rag/documents", {
     method: "POST",
@@ -694,6 +698,8 @@ export async function uploadKnowledgeDocApi(
     duplicate: raw.deduplicated === true,
     inTrash: raw.in_trash === true,
     upgraded: raw.upgraded === true,
+    upgradable: raw.upgradable === true,
+    existingContentScope: String(raw.existing_content_scope ?? "").trim() || null,
     matchedBy: String(raw.matched_by ?? ""),
     contentScope: String(raw.content_scope ?? ""),
     message: String(raw.message ?? ""),
@@ -1236,6 +1242,27 @@ export const cancelBatchSessionApi = (uid: string) =>
   batchRequest(sessionPath(uid) + "/cancel", "POST");
 export const retryBatchSessionApi = (uid: string) =>
   batchRequest(sessionPath(uid) + "/retry", "POST");
+/** Correct one preview item (identity / attachment) and get the re-verified session detail. */
+export function patchBatchItemApi(
+  uid: string,
+  itemId: number,
+  patch: BatchItemPatch,
+  signal?: AbortSignal,
+) {
+  const body: Record<string, unknown> = {};
+  if (patch.title !== undefined) body.title = patch.title;
+  if (patch.authors !== undefined) body.authors = patch.authors;
+  if (patch.year !== undefined) body.year = patch.year;
+  if (patch.doiNormalized !== undefined) body.doi_normalized = patch.doiNormalized;
+  if (patch.pmid !== undefined) body.pmid = patch.pmid;
+  if (patch.useAttachmentIdentity !== undefined) {
+    body.use_attachment_identity = patch.useAttachmentIdentity;
+  }
+  if (patch.detachAttachment !== undefined) body.detach_attachment = patch.detachAttachment;
+  if (patch.attachmentKey !== undefined) body.attachment_key = patch.attachmentKey;
+  return batchRequest(sessionPath(uid) + "/items/" + itemId, "PATCH", body, signal);
+}
+
 export function submitBatchSessionApi(uid: string, v: BatchSubmission) {
   return batchRequest(sessionPath(uid) + "/submit", "POST", {
     import_mode: v.importMode,

@@ -113,15 +113,27 @@ export function PubMedArticleCard({
   restore: (id: number) => void;
 }) {
   const selectable = canImport(a, mode);
-  const upgrade =
-    mode !== "ABSTRACT_ONLY" &&
-    !unavailable(a) &&
-    (a.localStatus === "UPGRADABLE_ABSTRACT" ||
-      (a.localStatus === "IN_LIBRARY" &&
-        a.localContentScope === "ABSTRACT_ONLY" &&
-        a.fulltextStatus === "VERIFIED"));
+  const abstractRecord =
+    a.localStatus === "UPGRADABLE_ABSTRACT" ||
+    (a.localStatus === "IN_LIBRARY" &&
+      a.localContentScope === "ABSTRACT_ONLY" &&
+      a.fulltextStatus === "VERIFIED");
+  const metadataRecord =
+    a.localStatus === "UPGRADABLE_METADATA" ||
+    (a.localStatus === "IN_LIBRARY" && a.localContentScope === "METADATA_ONLY");
+  // Existing behaviour: an abstract record gains full text. A metadata-only record gains
+  // full text too when this article has one, otherwise it can still gain the abstract.
+  const fulltextUpgrade =
+    mode !== "ABSTRACT_ONLY" && !unavailable(a) && (abstractRecord || metadataRecord);
+  // "Full text only" must never be answered with an abstract-only upgrade.
+  const abstractUpgrade =
+    metadataRecord &&
+    !fulltextUpgrade &&
+    mode !== "FULLTEXT_ONLY" &&
+    !!a.abstract.trim();
+  const upgrade = fulltextUpgrade || abstractUpgrade;
   const eligible = selectable || upgrade;
-  const localStatus = upgrade
+  const localStatus = fulltextUpgrade
     ? "UPGRADABLE_ABSTRACT"
     : a.localStatus === "UPGRADABLE_ABSTRACT"
       ? "IN_LIBRARY"
@@ -156,6 +168,13 @@ export function PubMedArticleCard({
           {!eligible && a.localStatus === "NOT_IMPORTED" && (
             <span className="text-ink-secondary">
               {mode === "FULLTEXT_ONLY" ? "不符合仅全文入库条件" : "缺少摘要，无法按此模式导入"}
+            </span>
+          )}
+          {!eligible && metadataRecord && (
+            <span className="text-ink-secondary">
+              {mode === "FULLTEXT_ONLY" && a.abstract.trim()
+                ? "仅全文模式下不可升级为摘要"
+                : "当前没有可升级的摘要或全文"}
             </span>
           )}
         </div>
@@ -235,7 +254,7 @@ export function PubMedArticleCard({
           <div className="ml-auto">
             {eligible && (
               <Button size="xs" variant="secondary" onClick={submit}>
-                {upgrade ? "升级全文" : "导入"}
+                {upgrade ? (fulltextUpgrade ? "升级全文" : "升级摘要") : "导入"}
               </Button>
             )}
             {a.localStatus === "IN_TRASH" &&

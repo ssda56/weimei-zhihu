@@ -24,6 +24,7 @@ import type {
   PubMedFulltextCheck,
   KnowledgeDocument,
   BatchImportItem,
+  BatchConflictKind,
   BatchImportSessionDetail,
   LiteratureCitation,
   MetricQualityMap,
@@ -811,6 +812,13 @@ export function mapPatientsPayload(rawPatients: RawObj[]): {
 
 function batchItem(r: RawObj): BatchImportItem {
   const attachment = [r.attachment_title, r.attachment_doi].filter(Boolean).join(" · ");
+  const conflictKind = asStr(r.conflict_kind);
+  const knownConflict = [
+    "WEAK_MATCH",
+    "MISSING_IDENTITY",
+    "IDENTITY_CONFLICT",
+    "CORRUPT_ATTACHMENT",
+  ].includes(conflictKind);
   return {
     itemId: asNum(r.item_id),
     previewStatus: r.preview_status as BatchImportItem["previewStatus"],
@@ -825,6 +833,15 @@ function batchItem(r: RawObj): BatchImportItem {
     authors: Array.isArray(r.authors) ? strings(r.authors).join("；") : asStr(r.authors),
     attachment: asStr(r.filename || r.attachment_name),
     identityConflict: r.identity_conflict === true,
+    // An unknown or missing kind on an item that needs confirmation is never shown as "no
+    // conflict": it falls back to the manual-confirmation tier instead of failing open.
+    conflictKind: (knownConflict
+      ? conflictKind
+      : conflictKind === "NONE" || r.preview_status !== "NEEDS_CONFIRM"
+        ? "NONE"
+        : "WEAK_MATCH") as BatchConflictKind,
+    attachmentDoi: asStr(r.attachment_doi).trim() || null,
+    attachmentTitle: asStr(r.attachment_title).trim() || null,
     downgraded: r.downgraded === true,
     reason: [
       ...new Set(
@@ -874,6 +891,15 @@ export function mapBatchSession(r: RawObj): BatchImportSessionDetail {
     chunkSize: asNum(r.chunk_size),
     files,
     items,
+    attachments: Array.isArray(r.attachments)
+      ? (r.attachments as RawObj[]).map((a) => ({
+          key: asStr(a.key),
+          filename: asStr(a.filename),
+          doi: asStr(a.doi).trim() || null,
+          title: asStr(a.title),
+          assignedItemId: asOptNum(a.assigned_item_id),
+        }))
+      : [],
     error: asStr(r.error),
     total:
       asNum(r.total_items ?? r.total ?? s.total, items.length) -
@@ -890,6 +916,7 @@ export function mapBatchSession(r: RawObj): BatchImportSessionDetail {
       duplicateInLibrary: asNum(s.duplicate_in_library),
       duplicateInBatch: asNum(s.duplicate_in_batch),
       upgradableAbstract: asNum(s.upgradable_abstract),
+      upgradableMetadata: asNum(s.upgradable_metadata),
       needsConfirm: asNum(s.needs_confirm),
       parseFailed: asNum(s.parse_failed),
     },
