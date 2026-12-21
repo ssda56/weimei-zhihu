@@ -38,6 +38,8 @@ import type {
   SensorReading,
   VerificationLayerCheck,
   VerificationResult,
+  VerificationFailureCategory,
+  VerificationTaskCheck,
   VerificationStatus,
   WoundMeasurement,
   WoundRecord,
@@ -49,6 +51,7 @@ import {
   EVIDENCE_LEVEL_LABELS,
   SOURCE_TYPE_LABELS,
   VERIFICATION_META,
+  VERIFICATION_FAILURE_CATEGORY_LABELS,
   WOUND_STAGE_LABELS,
   WOUND_TYPE_LABELS,
 } from "@/api/types";
@@ -524,6 +527,7 @@ export function mapVerification(raw: RawObj): VerificationResult {
   const meta = VERIFICATION_META[status];
   const rawLayers = Array.isArray(raw.layers) ? (raw.layers as RawObj[]) : [];
   const corrections: string[] = [];
+  let sufficiencyDetail = "";
   const layers: VerificationLayerCheck[] = rawLayers.map((item, i) => {
     const key = asStr(item.layer);
     const lm = LAYER_META[key] ?? { idx: ((i % 5) + 1) as 1 | 2 | 3 | 4 | 5, name: "一致性检查" };
@@ -531,20 +535,56 @@ export function mapVerification(raw: RawObj): VerificationResult {
     if (Array.isArray(item.corrections)) {
       corrections.push(...item.corrections.map((item) => mapAiText(String(item))));
     }
+    const detail = mapAiText(asStr(item.message));
+    if (key === "data_sufficiency" && detail) sufficiencyDetail = detail;
     return {
       layer: lm.idx,
       name: lm.name,
       passed,
       statusLabel: passed ? "通过" : "未通过",
-      detail: mapAiText(asStr(item.message)),
+      detail,
     };
   });
+  const taskChecks: VerificationTaskCheck[] = (
+    Array.isArray(raw.task_checks) ? (raw.task_checks as RawObj[]) : []
+  ).flatMap((t) => {
+    const status = asStr(t.status);
+    if (status !== "READY" && status !== "LIMITED" && status !== "INSUFFICIENT") return [];
+    return [
+      {
+        taskKey: asStr(t.task_key),
+        label: asStr(t.label),
+        status: status as VerificationTaskCheck["status"],
+        detail: mapAiText(asStr(t.detail)),
+      },
+    ];
+  });
+  const category = asStr(raw.failure_category);
+  const failureCategory = (
+    Object.hasOwn(VERIFICATION_FAILURE_CATEGORY_LABELS, category)
+      ? category
+      : raw.failure_category === null
+        ? null
+        : undefined
+  ) as VerificationFailureCategory | null | undefined;
+  const summaryReason = asStr(raw.summary_reason).trim();
+  const failed = layers.filter((l) => !l.passed);
+  const failedDetails = failed.map((l) => l.detail.trim()).filter(Boolean);
+  const limitedDetails = taskChecks
+    .filter((t) => t.status !== "READY" && t.detail.trim())
+    .map((t) => t.detail.trim());
 
   return {
     status,
-    headline: asStr(raw.label, meta.label),
+    headline: asStr(raw.label).trim() || meta.label,
     summaryNote:
-      layers.find((l) => !l.passed)?.detail ??
+      summaryReason ||
+      failedDetails.join("；") ||
+      // Partial with every layer passed: the data-sufficiency note explains what is limited.
+      (status === "partial" && !failed.length
+        ? sufficiencyDetail || limitedDetails.join("；")
+        : "") ||
+      failed.map((l) => `第 ${l.layer} 层「${l.name}」未通过`).join("；") ||
       meta.description,
     repairRetryCount: asNum(raw.repair_retry_count, 0),
     layers,
@@ -553,6 +593,11 @@ export function mapVerification(raw: RawObj): VerificationResult {
       Array.isArray(raw.missing_data) && raw.missing_data.length > 0
         ? raw.missing_data.map((item) => mapAiText(String(item)))
         : undefined,
+    failureCategory,
+    summaryReason: summaryReason || undefined,
+    engineUsed: asStr(raw.engine_used).trim() || undefined,
+    fallbackReason: asStr(raw.fallback_reason).trim() || undefined,
+    taskChecks: taskChecks.length > 0 ? taskChecks : undefined,
   };
 }
 

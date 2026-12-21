@@ -8,8 +8,20 @@ import {
   ShieldAlert,
   ShieldOff,
 } from "lucide-react";
-import { VERIFICATION_META, type VerificationResult } from "@/api/types";
+import {
+  VERIFICATION_FAILURE_CATEGORY_LABELS,
+  VERIFICATION_META,
+  VERIFICATION_TASK_STATUS_LABELS,
+  type VerificationResult,
+  type VerificationTaskCheck,
+} from "@/api/types";
 import { cn } from "@/lib/utils";
+
+const TASK_STATUS_STYLES: Record<VerificationTaskCheck["status"], string> = {
+  READY: "bg-emerald-50 text-emerald-700",
+  LIMITED: "bg-amber-50 text-amber-700",
+  INSUFFICIENT: "bg-red-50 text-red-700",
+};
 
 export function VerificationBanner({
   verification,
@@ -20,6 +32,20 @@ export function VerificationBanner({
 }) {
   const [expanded, setExpanded] = useState(defaultExpanded);
   const meta = VERIFICATION_META[verification.status];
+  // Title and reason come from the same verification payload, so they cannot disagree.
+  const headline = verification.headline?.trim() || meta.label;
+  // A passed result never carries a failure category chip.
+  const category = verification.status === "passed" ? null : verification.failureCategory;
+  const categoryLabel = category ? VERIFICATION_FAILURE_CATEGORY_LABELS[category] : null;
+  const engine = verification.engineUsed?.trim();
+  const fallback = verification.fallbackReason?.trim();
+  const layer4Blocked = verification.layers.some((l) => l.layer === 4 && !l.passed);
+  const missingTitle =
+    verification.status === "partial"
+      ? "缺失数据清单（部分分析受限项）"
+      : layer4Blocked
+        ? "缺失数据清单（第 4 层门禁拦截）"
+        : "缺失数据清单";
 
   const toneStyles: Record<typeof meta.tone, string> = {
     emerald: "bg-emerald-50/80 border-emerald-200 text-emerald-900",
@@ -50,7 +76,12 @@ export function VerificationBanner({
           )}
           <div className="min-w-0">
             <div className="text-xs font-bold flex items-center gap-2 flex-wrap">
-              <span>{meta.label}</span>
+              <span>{headline}</span>
+              {categoryLabel ? (
+                <span className="px-1.5 py-0.2 rounded bg-white/70 text-[10px] font-medium">
+                  原因类别：{categoryLabel}
+                </span>
+              ) : null}
               {verification.repairRetryCount > 0 ? (
                 <span className="px-1.5 py-0.2 rounded bg-white/70 text-[10px] font-medium">
                   已静默重试 {verification.repairRetryCount} 次
@@ -60,6 +91,13 @@ export function VerificationBanner({
             <p className="text-[11px] opacity-85 mt-0.5 leading-relaxed">
               {verification.summaryNote}
             </p>
+            {engine || fallback ? (
+              <p className="text-[11px] opacity-85 mt-0.5 leading-relaxed">
+                {engine ? `校验引擎：${engine}` : ""}
+                {engine && fallback ? " · " : ""}
+                {fallback ? `降级说明：${fallback}` : ""}
+              </p>
+            ) : null}
           </div>
         </div>
         <span className="inline-flex items-center gap-1 text-[11px] font-medium shrink-0">
@@ -87,10 +125,37 @@ export function VerificationBanner({
 
           {verification.missingDataItems && verification.missingDataItems.length > 0 ? (
             <div className="rounded-lg bg-red-50/70 border border-red-200 p-2.5 text-xs space-y-1">
-              <div className="font-semibold text-red-900">缺失数据清单（第 4 层门禁拦截）</div>
+              <div className="font-semibold text-red-900">{missingTitle}</div>
               <ul className="list-disc pl-4 space-y-0.5 text-[11px] text-red-800">
                 {verification.missingDataItems.map((m, idx) => (
                   <li key={idx}>{m}</li>
+                ))}
+              </ul>
+            </div>
+          ) : null}
+
+          {verification.taskChecks && verification.taskChecks.length > 0 ? (
+            <div className="rounded-lg bg-subtle/70 border border-hairline p-2.5 text-xs space-y-1">
+              <div className="font-semibold text-ink-primary">分项数据充分性</div>
+              <ul className="space-y-1 text-[11px]">
+                {verification.taskChecks.map((t, idx) => (
+                  <li
+                    key={t.taskKey || idx}
+                    className="flex flex-wrap items-baseline gap-1.5"
+                  >
+                    <span
+                      className={cn(
+                        "px-1.5 py-0.5 rounded font-semibold text-[10px]",
+                        TASK_STATUS_STYLES[t.status],
+                      )}
+                    >
+                      {VERIFICATION_TASK_STATUS_LABELS[t.status]}
+                    </span>
+                    <span className="font-medium">{t.label}</span>
+                    {t.detail ? (
+                      <span className="text-ink-secondary">{t.detail}</span>
+                    ) : null}
+                  </li>
                 ))}
               </ul>
             </div>
