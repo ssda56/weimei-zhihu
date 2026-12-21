@@ -143,12 +143,46 @@ export interface DemoPatchLifecycleItem extends PatchSnapshot {
   defaultUsedHours: number;
   defaultScenario: string;
   rotationCount: number;
+  /** Per-patient simulated telemetry maintenance (Phase 21; absent on an older backend). */
+  autoTelemetryEnabled?: boolean;
+  highFreqStreaming?: boolean;
+  lastSampledAt?: string | null;
+  nextSampleAt?: string | null;
+  lastSampleError?: string | null;
+  demoScenarioMode?: DemoScenarioMode;
+  aiReadiness?: DemoAiReadiness;
+}
+
+export type DemoScenarioMode = "STANDARD" | "INSUFFICIENT_DEMO";
+
+/** Backend-computed readiness of one simulated patient's demo data for AI analysis. */
+export interface DemoAiReadiness {
+  status: "READY" | "PARTIAL" | "INSUFFICIENT";
+  label: string;
+  recent24hValidCount: number;
+  required24hValidCount: number;
+  latestValidReadingAt?: string | null;
+  measurementCount: number;
+  requiredMeasurementCount: number;
+  measurementSpanHours: number;
+  requiredMeasurementSpanHours: number;
+  kineticsAvailable: boolean;
+  forecastEligible: boolean;
+  forecastStatus: string;
+  missingItems: string[];
+  supportedTasks: string[];
+  limitedTasks: string[];
 }
 
 export interface DemoLifecycleOverview {
   globalAutoRotateEnabled: boolean;
   serverTime: string;
   items: DemoPatchLifecycleItem[];
+  /** Global simulated telemetry maintenance (Phase 21; absent on an older backend). */
+  globalAutoTelemetryEnabled?: boolean;
+  telemetryIntervalMinutes?: number;
+  monitorRunning?: boolean;
+  monitorLastError?: string | null;
 }
 
 export interface MonitoringSession extends PatchSnapshot {
@@ -301,7 +335,40 @@ export interface VerificationResult {
   layers: VerificationLayerCheck[];
   corrections?: string[];
   missingDataItems?: string[];
+  /** Phase 21 optional fields; absent on historical AI messages. */
+  failureCategory?: VerificationFailureCategory | null;
+  summaryReason?: string | null;
+  engineUsed?: string | null;
+  fallbackReason?: string | null;
+  taskChecks?: VerificationTaskCheck[];
 }
+
+export type VerificationFailureCategory =
+  | "INSUFFICIENT_DATA"
+  | "FORMAT_ERROR"
+  | "NUMERIC_BINDING"
+  | "CITATION_ERROR"
+  | "CLINICAL_SCOPE"
+  | "VERIFIER_ERROR";
+export const VERIFICATION_FAILURE_CATEGORY_LABELS: Record<VerificationFailureCategory, string> = {
+  INSUFFICIENT_DATA: "真实数据不足",
+  FORMAT_ERROR: "格式输出异常",
+  NUMERIC_BINDING: "数值绑定失败",
+  CITATION_ERROR: "引用错误",
+  CLINICAL_SCOPE: "临床红线",
+  VERIFIER_ERROR: "校验异常",
+};
+export interface VerificationTaskCheck {
+  taskKey: string;
+  label: string;
+  status: "READY" | "LIMITED" | "INSUFFICIENT";
+  detail: string;
+}
+export const VERIFICATION_TASK_STATUS_LABELS: Record<VerificationTaskCheck["status"], string> = {
+  READY: "就绪",
+  LIMITED: "部分受限",
+  INSUFFICIENT: "数据不足",
+};
 
 export interface AcademicMetadata {
   authors?: string[];

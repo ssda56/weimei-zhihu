@@ -36,6 +36,8 @@ import type {
   CareEventType,
   DemoLifecycleOverview,
   DemoPatchLifecycleItem,
+  DemoAiReadiness,
+  DemoScenarioMode,
   DeviceRecord,
   KineticsAssessment,
   KnowledgeDocument,
@@ -176,6 +178,66 @@ export interface BootstrapBundle {
 
 const demoPath = "/demo/patch-lifecycle";
 
+/** Present-only keys: a field the caller leaves out is never sent. */
+const defined = (o: Record<string, unknown>) =>
+  Object.fromEntries(Object.entries(o).filter(([, v]) => v !== undefined));
+const optBool = (v: unknown) => (typeof v === "boolean" ? v : undefined);
+const optNum = (v: unknown) => (typeof v === "number" && Number.isFinite(v) ? v : undefined);
+/** Absent -> undefined, explicit null -> null, string -> string. */
+const optText = (v: unknown) => (typeof v === "string" ? v : v === null ? null : undefined);
+
+function mapDemoAiReadiness(v: unknown): DemoAiReadiness | undefined {
+  if (!v || typeof v !== "object") return undefined;
+  const r = v as Record<string, unknown>;
+  const status = r.status;
+  // An unknown status is never shown as a readiness state.
+  if (status !== "READY" && status !== "PARTIAL" && status !== "INSUFFICIENT") return undefined;
+  // Every displayed number, flag and list must come from the backend: an incomplete payload is
+  // omitted instead of being shown as real zeros, "none" or "unavailable".
+  const num = (x: unknown) => (typeof x === "number" && Number.isFinite(x) ? x : NaN);
+  const list = (x: unknown) =>
+    Array.isArray(x) && x.every((s) => typeof s === "string") ? (x as string[]) : null;
+  const recent = num(r.recent_24h_valid_count);
+  const requiredRecent = num(r.required_24h_valid_count);
+  const measurements = num(r.measurement_count);
+  const requiredMeasurements = num(r.required_measurement_count);
+  const span = num(r.measurement_span_hours);
+  const requiredSpan = num(r.required_measurement_span_hours);
+  const missingItems = list(r.missing_items);
+  const supportedTasks = list(r.supported_tasks);
+  const limitedTasks = list(r.limited_tasks);
+  if (
+    typeof r.label !== "string" ||
+    typeof r.kinetics_available !== "boolean" ||
+    typeof r.forecast_eligible !== "boolean" ||
+    typeof r.forecast_status !== "string" ||
+    [recent, requiredRecent, measurements, requiredMeasurements, span, requiredSpan].some((n) =>
+      Number.isNaN(n),
+    ) ||
+    !missingItems ||
+    !supportedTasks ||
+    !limitedTasks
+  )
+    return undefined;
+  return {
+    status,
+    label: r.label,
+    recent24hValidCount: recent,
+    required24hValidCount: requiredRecent,
+    latestValidReadingAt: optText(r.latest_valid_reading_at),
+    measurementCount: measurements,
+    requiredMeasurementCount: requiredMeasurements,
+    measurementSpanHours: span,
+    requiredMeasurementSpanHours: requiredSpan,
+    kineticsAvailable: r.kinetics_available,
+    forecastEligible: r.forecast_eligible,
+    forecastStatus: r.forecast_status,
+    missingItems,
+    supportedTasks,
+    limitedTasks,
+  };
+}
+
 async function demoRequest(
   path: string,
   method = "GET",
@@ -184,18 +246,26 @@ async function demoRequest(
   if (useAuthStore.getState().user?.role !== "DOCTOR") {
     throw new Error("仅医护账号可管理演示数据。");
   }
-  const raw = await apiFetch<{
-    global_auto_rotate_enabled: boolean;
-    server_time: string;
-    items: Record<string, unknown>[];
-  }>(demoPath + path, {
+  const raw = await apiFetch<
+    Record<string, unknown> & {
+      global_auto_rotate_enabled: boolean;
+      server_time: string;
+      items: Record<string, unknown>[];
+    }
+  >(demoPath + path, {
     token: currentToken(),
     method,
     body: payload && JSON.stringify(payload),
     signal: AbortSignal.timeout(30000),
   });
+  return mapDemoOverview(raw);
+}
+
+/** Validate and map the demo overview; Phase 21 fields stay undefined when absent. */
+export function mapDemoOverview(raw: Record<string, unknown>): DemoLifecycleOverview {
   if (
     typeof raw.global_auto_rotate_enabled !== "boolean" ||
+    typeof raw.server_time !== "string" ||
     !raw.server_time ||
     !Array.isArray(raw.items)
   )
@@ -203,6 +273,10 @@ async function demoRequest(
   return {
     globalAutoRotateEnabled: raw.global_auto_rotate_enabled,
     serverTime: raw.server_time,
+    globalAutoTelemetryEnabled: optBool(raw.global_auto_telemetry_enabled),
+    telemetryIntervalMinutes: optNum(raw.telemetry_interval_minutes),
+    monitorRunning: optBool(raw.monitor_running),
+    monitorLastError: optText(raw.monitor_last_error),
     items: raw.items.map((item): DemoPatchLifecycleItem => {
       if (
         !Number.isInteger(item.wound_id) ||
@@ -235,16 +309,60 @@ async function demoRequest(
         lastRotatedAt: item.last_rotated_at ? String(item.last_rotated_at) : null,
         defaultUsedHours: Number(item.default_used_hours),
         defaultScenario: String(item.default_scenario ?? ""),
+        autoTelemetryEnabled: optBool(item.auto_telemetry_enabled),
+        highFreqStreaming: optBool(item.high_freq_streaming),
+        lastSampledAt: optText(item.last_sampled_at),
+        nextSampleAt: optText(item.next_sample_at),
+        lastSampleError: optText(item.last_sample_error),
+        demoScenarioMode:
+          item.demo_scenario_mode === "STANDARD" || item.demo_scenario_mode === "INSUFFICIENT_DEMO"
+            ? item.demo_scenario_mode
+            : undefined,
+        aiReadiness: mapDemoAiReadiness(item.ai_readiness),
       };
     }),
   };
 }
 
 export const fetchDemoPatchLifecycleApi = () => demoRequest("");
-export const updateDemoLifecycleSettingsApi = (enabled: boolean) =>
-  demoRequest("/settings", "PATCH", { global_auto_rotate_enabled: enabled });
+/** A plain boolean keeps the original single-switch behaviour. */
+export const updateDemoLifecycleSettingsApi = (
+  settings:
+    | boolean
+    | {
+        globalAutoRotateEnabled?: boolean;
+        globalAutoTelemetryEnabled?: boolean;
+        telemetryIntervalMinutes?: number;
+      },
+) =>
+  demoRequest(
+    "/settings",
+    "PATCH",
+    typeof settings === "boolean"
+      ? { global_auto_rotate_enabled: settings }
+      : defined({
+          global_auto_rotate_enabled: settings.globalAutoRotateEnabled,
+          global_auto_telemetry_enabled: settings.globalAutoTelemetryEnabled,
+          telemetry_interval_minutes: settings.telemetryIntervalMinutes,
+        }),
+  );
+export const updateDemoPatientSettingsApi = (
+  id: number,
+  settings: { autoRotateEnabled?: boolean; autoTelemetryEnabled?: boolean },
+) =>
+  demoRequest(
+    "/patients/" + id,
+    "PATCH",
+    defined({
+      auto_rotate_enabled: settings.autoRotateEnabled,
+      auto_telemetry_enabled: settings.autoTelemetryEnabled,
+    }),
+  );
 export const updateDemoPatientAutoRotateApi = (id: number, enabled: boolean) =>
-  demoRequest("/patients/" + id, "PATCH", { auto_rotate_enabled: enabled });
+  updateDemoPatientSettingsApi(id, { autoRotateEnabled: enabled });
+/** Initialise one simulated patient (or all of them with null) into a demo scenario. */
+export const initializeDemoScenarioApi = (woundId: number | null, mode?: DemoScenarioMode) =>
+  demoRequest("/initialize-demo", "POST", defined({ wound_id: woundId, mode }));
 export const rotateDemoPatchApi = (id: number) =>
   demoRequest("/patients/" + id + "/rotate", "POST");
 export const setDemoPatchProgressApi = (
