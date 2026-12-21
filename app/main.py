@@ -61,10 +61,16 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         except Exception as exc:
             logger.warning("demo_seed_failed", error=str(exc))
 
-    monitor = DemoLifecycleMonitor(db, pipeline, settings.demo_lifecycle_check_interval_seconds)
+    monitor = DemoLifecycleMonitor(
+        db,
+        pipeline,
+        settings.demo_lifecycle_check_interval_seconds,
+        simulator_adapter=simulator,
+        settings=settings,
+    )
     app.state.demo_lifecycle_monitor = monitor
     async with db.sessionmaker() as demo_session:
-        await ensure_demo_policies_initialized(demo_session)
+        await ensure_demo_policies_initialized(demo_session, settings)
         await demo_session.commit()
     await monitor.check()
     try:

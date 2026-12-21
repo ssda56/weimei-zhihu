@@ -61,6 +61,32 @@ class VerificationLayerDetail(BaseModel):
     corrections: list[str] = Field(default_factory=list)
 
 
+TaskCheckStatus = Literal["READY", "LIMITED", "INSUFFICIENT"]
+FailureCategory = Literal[
+    "INSUFFICIENT_DATA",
+    "FORMAT_ERROR",
+    "NUMERIC_BINDING",
+    "CITATION_ERROR",
+    "CLINICAL_SCOPE",
+    "VERIFIER_ERROR",
+]
+
+
+class TaskCheck(BaseModel):
+    """Per-task Layer 4 data-sufficiency outcome (Phase 21)."""
+
+    task_key: str
+    label: str
+    status: TaskCheckStatus
+    detail: str
+
+    def __getitem__(self, key: str) -> object:
+        return getattr(self, key)
+
+    def get(self, key: str, default: object = None) -> object:
+        return getattr(self, key, default)
+
+
 class VerificationResult(BaseModel):
     """Final 6-state verification decision emitted prior to `verified_chunk` SSE events."""
 
@@ -69,3 +95,8 @@ class VerificationResult(BaseModel):
     layers: list[VerificationLayerDetail] = Field(default_factory=list)
     missing_data: list[str] = Field(default_factory=list)
     verified_markdown: str
+    failure_category: FailureCategory | None = None
+    summary_reason: str | None = None
+    engine_used: str | None = None
+    fallback_reason: str | None = None
+    task_checks: list[TaskCheck] = Field(default_factory=list)

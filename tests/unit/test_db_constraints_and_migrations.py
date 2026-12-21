@@ -25,7 +25,8 @@ V5 = "0005_schema_cleanup_rag_metadata"
 V6 = "0006_session_flag_check"
 V12 = "0012_batch_import_and_title_zh"
 V13 = "0013_telemetry_isolation_lacs"
-HEAD = "0014_batch_upload_lease"
+V14 = "0014_batch_upload_lease"
+HEAD = "0015_demo_telemetry_maintenance"
 V11 = "0011_pubmed_fulltext_source"
 V10 = "0010_demo_patch_lifecycle"
 V9 = "0009_pubmed_academic_metadata"
@@ -132,20 +133,22 @@ def _compare_schema(engine: sa.Engine, orm: sa.Engine, revision: str) -> None:
         )
     actual, expected = sa.inspect(engine), sa.inspect(orm)
     tables = set(actual.get_table_names()) - {"alembic_version"}
-    legacy = set() if revision in (HEAD, V13, V12, V11, V10, V9, V8) else {"t_knowledge_audit_log"}
-    if revision not in (HEAD, V13, V12, V11, V10):
+    legacy = (
+        set() if revision in (HEAD, V14, V13, V12, V11, V10, V9, V8) else {"t_knowledge_audit_log"}
+    )
+    if revision not in (HEAD, V14, V13, V12, V11, V10):
         legacy.update({"t_demo_runtime_config", "t_demo_patch_policy"})
-    if revision not in (HEAD, V13, V12):
+    if revision not in (HEAD, V14, V13, V12):
         legacy.update({"t_rag_import_session", "t_rag_import_item"})
-    if revision != HEAD:
+    if revision not in (HEAD, V14):
         legacy.add("t_rag_import_chunk")
     assert len(tables) == (
         22
-        if revision == HEAD
+        if revision in (HEAD, V14)
         else 21
-        if revision in (HEAD, V13, V12)
+        if revision in (HEAD, V14, V13, V12)
         else 19
-        if revision in (HEAD, V13, V12, V11, V10)
+        if revision in (HEAD, V14, V13, V12, V11, V10)
         else 17
         if revision in (V9, V8)
         else 16
@@ -153,7 +156,10 @@ def _compare_schema(engine: sa.Engine, orm: sa.Engine, revision: str) -> None:
     assert tables | legacy == set(expected.get_table_names()) == set(TABLES)
     for name in tables:
         columns = {c["name"]: c["nullable"] for c in expected.get_columns(name)}
-        if revision not in (HEAD, V13) and name in {"t_sensor_reading", "t_monitoring_session"}:
+        if revision not in (HEAD, V14, V13) and name in {
+            "t_sensor_reading",
+            "t_monitoring_session",
+        }:
             new_columns = {
                 "t_sensor_reading": {"source_stream": False},
                 "t_monitoring_session": {
@@ -165,13 +171,23 @@ def _compare_schema(engine: sa.Engine, orm: sa.Engine, revision: str) -> None:
             }[name]
             for key, nullable in new_columns.items():
                 assert columns.pop(key) is nullable
-        if name == "t_knowledge_doc" and revision not in (HEAD, V13, V12):
+        if name == "t_knowledge_doc" and revision not in (HEAD, V14, V13, V12):
             assert columns.pop("title_zh") is False
             assert columns.pop("collection_name") is False
-        if revision != HEAD and name == "t_rag_import_session":
+        if revision not in (HEAD, V14) and name == "t_rag_import_session":
             assert columns.pop("lease_owner") is True
             assert columns.pop("lease_expires_at") is True
-        if revision not in (HEAD, V13, V12, V11, V10) and name in {
+        if revision != HEAD and name == "t_demo_patch_policy":
+            for key in (
+                "auto_telemetry_enabled",
+                "last_sampled_at",
+                "last_sample_error",
+                "sample_lease_owner",
+                "sample_lease_expires_at",
+                "demo_scenario_mode",
+            ):
+                columns.pop(key)
+        if revision not in (HEAD, V14, V13, V12, V11, V10) and name in {
             "t_patient",
             "t_patch",
             "t_device",
@@ -180,7 +196,7 @@ def _compare_schema(engine: sa.Engine, orm: sa.Engine, revision: str) -> None:
             assert columns.pop("is_simulated") is False
         if name == "t_knowledge_doc":
             for key, length in (("fulltext_source_channel", 32), ("fulltext_source_url", 512)):
-                if revision not in (HEAD, V13, V12, V11):
+                if revision not in (HEAD, V14, V13, V12, V11):
                     assert columns.pop(key) is False
                 else:
                     assert (
@@ -189,8 +205,8 @@ def _compare_schema(engine: sa.Engine, orm: sa.Engine, revision: str) -> None:
                     )
             assert next(
                 c["type"].length for c in actual.get_columns(name) if c["name"] == "title"
-            ) == (512 if revision in (HEAD, V13, V12, V11, V10, V9) else 200)
-            if revision not in (HEAD, V13, V12, V11, V10, V9):
+            ) == (512 if revision in (HEAD, V14, V13, V12, V11, V10, V9) else 200)
+            if revision not in (HEAD, V14, V13, V12, V11, V10, V9):
                 for key in (
                     "authors_json",
                     "journal",
@@ -199,7 +215,7 @@ def _compare_schema(engine: sa.Engine, orm: sa.Engine, revision: str) -> None:
                     "fulltext_license",
                 ):
                     columns.pop(key)
-        if revision not in (HEAD, V13, V12, V11, V10, V9, V8) and name == "t_knowledge_doc":
+        if revision not in (HEAD, V14, V13, V12, V11, V10, V9, V8) and name == "t_knowledge_doc":
             for key in [
                 "is_deleted",
                 "deleted_at",
@@ -219,7 +235,7 @@ def _compare_schema(engine: sa.Engine, orm: sa.Engine, revision: str) -> None:
         if revision in (V5, V6) and name in additions:
             assert columns.pop(additions[name]) is False
         assert {c["name"]: c["nullable"] for c in actual.get_columns(name)} == columns, name
-        if revision in (HEAD, V13, V12, V11, V10, V9, V8) and name in additions:
+        if revision in (HEAD, V14, V13, V12, V11, V10, V9, V8) and name in additions:
             for inspector in (actual, expected):
                 indexes = {
                     idx["name"]: idx["column_names"]
@@ -239,16 +255,16 @@ def _compare_schema(engine: sa.Engine, orm: sa.Engine, revision: str) -> None:
                         "updated_at",
                     ]
         fk, uq = _foreign_keys(expected, name), _unique(expected, name)
-        if revision not in (HEAD, V13) and name == "t_sensor_reading":
+        if revision not in (HEAD, V14, V13) and name == "t_sensor_reading":
             uq.discard(("session_id", "source_stream", "seq_epoch", "seq_no"))
             uq.add(("session_id", "seq_epoch", "seq_no"))
-        if name == "t_knowledge_doc" and revision not in (HEAD, V13, V12, V11, V10, V9, V8):
+        if name == "t_knowledge_doc" and revision not in (HEAD, V14, V13, V12, V11, V10, V9, V8):
             fk.remove((("deleted_by_user_id",), "t_user", ("id",), "SET NULL"))
             uq.remove(("pmid",))
             uq.remove(("source_origin", "external_id"))
         assert _foreign_keys(actual, name) == fk, name
         assert _unique(actual, name) == uq, name
-    if revision in (HEAD, V13):
+    if revision in (HEAD, V14, V13):
         reading_indexes = {
             i["name"]: i["column_names"] for i in actual.get_indexes("t_sensor_reading")
         }
@@ -291,6 +307,7 @@ def test_full_chain_and_orm(migration: tuple[Config, sa.Engine], tmp_path: Path)
         V11,
         V12,
         V13,
+        V14,
         HEAD,
     ]
     assert Path(chain[4].path).name == "0005_schema_cleanup_and_rag_metadata.py"
@@ -307,6 +324,8 @@ def test_full_chain_and_orm(migration: tuple[Config, sa.Engine], tmp_path: Path)
                 conn.exec_driver_sql("PRAGMA foreign_keys=ON")
                 _seed(conn)
                 _check_flags(conn)
+        command.downgrade(cfg, V14)
+        _compare_schema(engine, orm, V14)
         command.downgrade(cfg, V13)
         _compare_schema(engine, orm, V13)
         command.downgrade(cfg, V12)
@@ -947,3 +966,76 @@ def test_batch_upload_lease_0014_upgrade_roundtrip(migration: tuple[Config, sa.E
     assert "t_rag_import_chunk" not in inspector.get_table_names()
     command.upgrade(cfg, HEAD)
     assert "t_rag_import_chunk" in sa.inspect(engine).get_table_names()
+
+
+def test_demo_telemetry_maintenance_0015_upgrade_roundtrip(
+    migration: tuple[Config, sa.Engine],
+) -> None:
+    cfg, engine = migration
+    command.upgrade(cfg, HEAD)
+    inspector = sa.inspect(engine)
+    columns = {c["name"]: c for c in inspector.get_columns("t_demo_patch_policy")}
+    assert {
+        "auto_telemetry_enabled",
+        "last_sampled_at",
+        "last_sample_error",
+        "sample_lease_owner",
+        "sample_lease_expires_at",
+        "demo_scenario_mode",
+    } <= columns.keys()
+    assert columns["auto_telemetry_enabled"]["nullable"] is False
+    assert "1" in str(columns["auto_telemetry_enabled"].get("default"))
+    assert columns["last_sampled_at"]["nullable"] is True
+    assert columns["last_sample_error"]["nullable"] is True
+    assert columns["sample_lease_owner"]["nullable"] is True
+    assert columns["sample_lease_expires_at"]["nullable"] is True
+    assert columns["demo_scenario_mode"]["nullable"] is False
+    assert "STANDARD" in str(columns["demo_scenario_mode"].get("default"))
+    indexes = {i["name"]: i["column_names"] for i in inspector.get_indexes("t_demo_patch_policy")}
+    assert indexes["ix_t_demo_patch_policy_sample_lease_expires_at"] == ["sample_lease_expires_at"]
+    command.downgrade(cfg, V14)
+    inspector = sa.inspect(engine)
+    assert "sample_lease_expires_at" not in {
+        c["name"] for c in inspector.get_columns("t_demo_patch_policy")
+    }
+    assert "ix_t_demo_patch_policy_sample_lease_expires_at" not in {
+        i["name"] for i in inspector.get_indexes("t_demo_patch_policy")
+    }
+    assert "t_rag_import_chunk" in inspector.get_table_names()
+    command.upgrade(cfg, HEAD)
+    assert "demo_scenario_mode" in {
+        c["name"] for c in sa.inspect(engine).get_columns("t_demo_patch_policy")
+    }
+
+
+def test_demo_telemetry_maintenance_0015_mysql_offline_sql() -> None:
+    from io import StringIO
+    from runpy import run_path
+
+    from alembic.migration import MigrationContext
+    from alembic.operations import Operations
+
+    output = StringIO()
+    ctx = MigrationContext.configure(
+        dialect_name="mysql", opts={"as_sql": True, "output_buffer": output}
+    )
+    script = run_path(
+        str(
+            Path(__file__).resolve().parents[2]
+            / "alembic/versions/0015_demo_telemetry_maintenance.py"
+        )
+    )
+    with Operations.context(ctx):
+        script["upgrade"]()
+        script["downgrade"]()
+    sql = output.getvalue()
+    assert "auto_telemetry_enabled BOOL NOT NULL DEFAULT 1" in sql
+    assert "sample_lease_expires_at DATETIME" in sql
+    assert "sample_lease_owner VARCHAR(64)" in sql
+    assert "last_sample_error VARCHAR(255)" in sql
+    assert "demo_scenario_mode VARCHAR(24) NOT NULL DEFAULT 'STANDARD'" in sql
+    assert "CREATE INDEX ix_t_demo_patch_policy_sample_lease_expires_at" in sql
+    assert "DROP COLUMN demo_scenario_mode" in sql
+    assert "DROP INDEX ix_t_demo_patch_policy_sample_lease_expires_at" in sql
+    assert "CREATE TRIGGER" not in sql
+    assert "TEXT NOT NULL DEFAULT" not in sql

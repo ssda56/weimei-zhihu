@@ -18,7 +18,7 @@ from app.core.database import DatabaseManager
 from app.core.logging import get_logger
 from app.core.metrics import METRIC_REGISTRY
 from app.core.security import TokenPayload, UserRole
-from app.models import AiMessage, AiReport, AiSession, KnowledgeDoc, Wound
+from app.models import AiMessage, AiReport, AiSession, KnowledgeDoc, Wound, WoundMeasurement
 from app.models.base import now_mysql_naive
 from app.schemas.ai import AiMessageResponse, AiReportResponse, AiSessionResponse
 from app.schemas.common import VerificationStatus
@@ -31,6 +31,7 @@ from app.services.ai.schemas import (
     StructuredClinicalDraft,
     VerificationResult,
 )
+from app.services.ai.sufficiency import legacy_requested_tasks
 from app.services.ai.trend_service import TrendAnalysisResult, analyze_wound_trends
 from app.services.ai.verifier import (
     ClinicalGroundTruth,
@@ -131,6 +132,10 @@ def _build_local_clinical_draft(
     """Deterministic GroundTruth-grounded draft synthesis (zero-network offline fallback)."""
     window_str = f"{gt.intent.time_window_hours}h"
     claims: list[DraftClaim] = []
+    requested = set(gt.intent.requested_tasks or legacy_requested_tasks(gt.intent))
+    telemetry_requested = bool(requested & {"microenv_interpretation", "infection_trend"})
+    kinetics_requested = bool(requested & {"lacs_release", "zfms_activity"})
+    area_requested = bool(requested & {"area_change", "healing_forecast"})
 
     if gt.role == UserRole.PATIENT:
         if gt.trend.metrics:
@@ -212,7 +217,7 @@ def _build_local_clinical_draft(
         )
 
     # Clinician (DOCTOR) structured draft: every clinical figure bound to MetricReference
-    if gt.trend.metrics:
+    if gt.trend.metrics and telemetry_requested:
         obs_refs: list[MetricReference] = []
         obs_parts: list[str] = []
         for key in ("ph", "ros", "glucose", "temp", "humidity", "conductivity"):
@@ -290,7 +295,7 @@ def _build_local_clinical_draft(
             )
 
     # Branch 2a: LACS/ZFMs kinetics assessment (bound with model_version)
-    if gt.healing.latest_lacs_release_rate_pct is not None:
+    if kinetics_requested and gt.healing.latest_lacs_release_rate_pct is not None:
         kin_refs: list[MetricReference] = [
             MetricReference(
                 metric_key="lacs_release_rate_pct",
@@ -367,7 +372,7 @@ def _build_local_clinical_draft(
                 citation_ids=[],
             )
         )
-    else:
+    elif kinetics_requested:
         claims.append(
             DraftClaim(
                 statement=(
@@ -381,7 +386,7 @@ def _build_local_clinical_draft(
         )
 
     # Branch 2b: Longitudinal macro area measurement & healing forecast
-    if gt.healing.latest_area_cm2 is not None:
+    if area_requested and gt.healing.latest_area_cm2 is not None:
         meas_src = gt.healing.measurement_provenance
         area_refs: list[MetricReference] = [
             MetricReference(
@@ -505,6 +510,57 @@ def _build_local_clinical_draft(
         )
     )
 
+    # Requested-but-unavailable sub-tasks are disclosed explicitly without fabricated
+    # numbers, so a compound question can return its ready parts as PARTIAL.
+    limitations: list[tuple[str, str]] = []
+    if "healing_forecast" in requested and not gt.healing.forecast_eligible:
+        limitations.append(
+            (
+                "FORECAST",
+                "当前个体愈合预测数据不足，未满足预测条件，不输出预计愈合天数；"
+                "请补充连续随访测量及有效监测数据。",
+            )
+        )
+    if (
+        "healing_forecast" in requested
+        and gt.healing.forecast_eligible
+        and (gt.healing.forecast_status != "ELIGIBLE" or gt.healing.predicted_healing_days is None)
+    ):
+        limitations.append(
+            (
+                "FORECAST",
+                "当前面积轨迹暂不支持可靠的个体愈合周期外推，不输出预测天数；"
+                "请结合床旁查体并持续随访。",
+            )
+        )
+    if "area_change" in requested and gt.healing.latest_area_cm2 is None:
+        limitations.append(("OBSERVATION", "当前缺少创面宏观测量随访，无法计算面积变化。"))
+    if "microenv_interpretation" in requested and not gt.trend.metrics:
+        limitations.append(("OBSERVATION", "当前窗口无有效微环境读数，无法给出微环境综合解读。"))
+    if "intervention_association" in requested and not gt.trend.temporal_associations:
+        limitations.append(
+            (
+                "TREND",
+                "当前窗口未找到护理事件前后有效读数配对，无法量化干预时间关联；"
+                "仅能说明时间先后的关联，不构成因果证明。",
+            )
+        )
+    if "zfms_activity" in requested and (
+        gt.healing.latest_zfms_pod_activity is None or gt.healing.latest_zfms_sod_activity is None
+    ):
+        limitations.append(
+            ("FORECAST", "当前 ZFMs POD/SOD 双酶活性动力学资料不足，暂不输出活性估计。")
+        )
+    for claim_type, statement in limitations:
+        claims.append(
+            DraftClaim(
+                statement=statement,
+                claim_type=claim_type,  # type: ignore[arg-type]
+                metric_refs=[],
+                citation_ids=[],
+            )
+        )
+
     return StructuredClinicalDraft(
         claims=claims,
         summary_md=render_verified_markdown_from_claims(claims, gt),
@@ -518,9 +574,12 @@ async def _synthesize_draft_via_llm(
     *,
     repair_feedback: str | None = None,
     transport: httpx.AsyncBaseTransport | None = None,
+    diagnostics: dict[str, str] | None = None,
 ) -> tuple[StructuredClinicalDraft, str]:
     """Buffer a `StructuredClinicalDraft` from LLM, falling back seamlessly to local engine."""
     if not settings.ai_llm_enabled:
+        if diagnostics is not None:
+            diagnostics["fallback_reason"] = "ai_disabled"
         return _build_local_clinical_draft(question, gt), "local-deterministic-v1"
 
     pred_lo = (
@@ -621,7 +680,25 @@ async def _synthesize_draft_via_llm(
         "in the corresponding claim.citation_ids; "
         "(4) Never make definitive diagnoses, prescription dosing orders, "
         "causal proof claims, or fixed -40% individual healing forecasts; "
-        "(5) If role=PATIENT, keep advice strictly home-care safe with SOS reminder."
+        "(5) If role=PATIENT, keep advice strictly home-care safe with SOS reminder. "
+        "Field mapping (use exact GroundTruth values): telemetry metric_key=ph→unit 'pH', "
+        "ros→'μmol/L', glucose→'mmol/L', temp→'°C', humidity→'%', conductivity→'mS/cm'; "
+        "latest/mean/min/max stat_type maps to the same GroundTruth metric field. "
+        "Macro: initial_area_cm2/latest_area_cm2→'cm²', area_change_pct→'%' (stat_type "
+        "delta), measurement_count→'次'; predicted_healing_days→'天' only when "
+        "forecast_eligible=true and forecast_status='ELIGIBLE'. Kinetics: "
+        "lacs_release_rate_pct, cumulative_lacs_release_pct, zfms_pod_activity, "
+        "zfms_sod_activity→'%', risk_score→'分', with model_version=healing.model_version. "
+        "time_window must equal the exact configured window (e.g. '48h'); data_source "
+        "must equal context_mode-appropriate GroundTruth provenance. "
+        'Canonical example JSON: {"claims":[{"statement":"最新 pH 7.02 pH，均值 7.00 pH。",'
+        '"claim_type":"OBSERVATION","metric_refs":[{"metric_key":"ph",'
+        '"value":7.02,"unit":"pH","time_window":"48h","stat_type":'
+        '"latest","data_source":"SIMULATOR","model_version":null}],'
+        '"citation_ids":[]}],"summary_md":"最新 pH 7.02 pH。"}. '
+        "For compound requested_tasks, emit claims for the ready sub-tasks and state a "
+        "non-numeric Chinese limitation sentence for unavailable sub-tasks (never "
+        "fabricate a predicted healing duration or other missing values). Keep numbers minimal."
     )
     user_msg = (
         f"Question: {question}\nGroundTruth JSON:\n{json.dumps(gt_compact, ensure_ascii=False)}"
@@ -662,8 +739,17 @@ async def _synthesize_draft_via_llm(
             if start_idx != -1 and end_idx > start_idx:
                 cleaned = cleaned[start_idx : end_idx + 1]
             draft = StructuredClinicalDraft.model_validate(json.loads(cleaned))
+            # Valid JSON with empty claims/prose flows through the normal verifier so
+            # the existing one-shot silent repair retry is preserved before local fallback.
             return draft, settings.ai_model
     except Exception as exc:
+        if diagnostics is not None:
+            if isinstance(exc, (httpx.TimeoutException, TimeoutError)):
+                diagnostics["fallback_reason"] = "ai_timeout"
+            elif isinstance(exc, httpx.HTTPError):
+                diagnostics["fallback_reason"] = "ai_service_error"
+            else:
+                diagnostics["fallback_reason"] = "ai_invalid_response"
         logger.warning(
             "ai_draft_llm_fallback_local",
             exc_type=type(exc).__name__,
@@ -682,6 +768,22 @@ async def _gather_three_way_evidence(
     transport: httpx.AsyncBaseTransport | None = None,
 ) -> tuple[TrendAnalysisResult, HealingAssessmentResult, list[LiteratureEvidence]]:
     """Collect all three evidence branches and drain siblings on failure or cancellation."""
+    effective_source_policy = source_policy
+    if source_policy == "auto":
+        # Once a simulated patient has an initialized SIMULATOR follow-up series,
+        # the isolated demo context is the authoritative AI context. Legacy seed
+        # data (CLINICIAN_ENTRY only) keeps its original auto behavior.
+        async with db.sessionmaker() as probe_session:
+            has_sim_measurement = await probe_session.scalar(
+                select(WoundMeasurement.id)
+                .where(
+                    WoundMeasurement.wound_id == wound.id,
+                    WoundMeasurement.data_source == "SIMULATOR",
+                )
+                .limit(1)
+            )
+        if has_sim_measurement is not None:
+            effective_source_policy = "demo_sim_only"
 
     async def _branch_trend() -> TrendAnalysisResult:
         async with db.sessionmaker() as s:
@@ -689,7 +791,7 @@ async def _gather_three_way_evidence(
                 s,
                 wound_id=wound.id,
                 time_window_hours=intent.time_window_hours,
-                source_policy=source_policy,
+                source_policy=effective_source_policy,
             )
 
     async def _branch_healing() -> HealingAssessmentResult:
@@ -697,7 +799,7 @@ async def _gather_three_way_evidence(
             return await analyze_wound_healing(
                 s,
                 wound_id=wound.id,
-                source_policy=source_policy,
+                source_policy=effective_source_policy,
             )
 
     async def _branch_rag() -> list[LiteratureEvidence]:
@@ -750,6 +852,50 @@ async def _gather_three_way_evidence(
         healing_res.predicted_healing_range_days = None
 
     return trend_res, healing_res, evidences
+
+
+_RECOVERABLE_LLM_FAILURES = frozenset({"FORMAT_ERROR", "NUMERIC_BINDING"})
+LOCAL_ENGINE = "local-deterministic-v1"
+
+
+def _verification_with_engine(
+    verification: VerificationResult,
+    *,
+    engine_used: str,
+    fallback_reason: str | None,
+) -> VerificationResult:
+    """Attach engine provenance after verification (never before a verdict exists)."""
+    return verification.model_copy(
+        update={"engine_used": engine_used, "fallback_reason": fallback_reason}
+    )
+
+
+def _try_local_deterministic_fallback(
+    verification: VerificationResult,
+    *,
+    question: str,
+    gt: ClinicalGroundTruth,
+    model_used: str,
+    fallback_reason: str | None,
+) -> tuple[VerificationResult, str, str | None]:
+    """Regenerate safely with local GroundTruth engine only for recoverable LLM faults.
+
+    A full re-verification always runs. Data insufficiency and L5 clinical-scope
+    failures are never eligible and therefore cannot be bypassed.
+    """
+    if (
+        verification.status == VerificationStatus.FAILED
+        and verification.failure_category in _RECOVERABLE_LLM_FAILURES
+        and model_used != LOCAL_ENGINE
+    ):
+        local_draft = _build_local_clinical_draft(question, gt)
+        local_verification = verify_clinical_draft(local_draft, gt)
+        return (
+            local_verification,
+            LOCAL_ENGINE,
+            fallback_reason or "llm_verification_failed",
+        )
+    return verification, model_used, fallback_reason
 
 
 async def execute_verified_pipeline(
@@ -821,7 +967,11 @@ async def execute_verified_pipeline(
 
     # Node 5: Buffered StructuredClinicalDraft Synthesis
     t3 = time.perf_counter()
-    draft, model_used = await _synthesize_draft_via_llm(question, gt, settings, transport=transport)
+    diagnostics: dict[str, str] = {}
+    draft, model_used = await _synthesize_draft_via_llm(
+        question, gt, settings, transport=transport, diagnostics=diagnostics
+    )
+    fallback_reason = diagnostics.get("fallback_reason")
     _record_step("draft", "done", max(1, int((time.perf_counter() - t3) * 1000)))
 
     # Node 6: 5-Layer Verifier + up to 1 silent Repair Retry on FAILED
@@ -837,14 +987,28 @@ async def execute_verified_pipeline(
         failed_feedback = "；".join(
             layer.message for layer in verification.layers if not layer.passed
         )
+        repair_diagnostics: dict[str, str] = {}
         repaired_draft, model_used = await _synthesize_draft_via_llm(
             question,
             gt,
             settings,
             repair_feedback=failed_feedback,
             transport=transport,
+            diagnostics=repair_diagnostics,
         )
+        fallback_reason = repair_diagnostics.get("fallback_reason")
         verification = verify_clinical_draft(repaired_draft, gt)
+
+    verification, model_used, fallback_reason = _try_local_deterministic_fallback(
+        verification,
+        question=question,
+        gt=gt,
+        model_used=model_used,
+        fallback_reason=fallback_reason,
+    )
+    verification = _verification_with_engine(
+        verification, engine_used=model_used, fallback_reason=fallback_reason
+    )
 
     verify_step_status = (
         "done"
@@ -1007,12 +1171,16 @@ async def stream_verified_chat_sse(
         yield _step_event(3, "running")
         t3 = time.perf_counter()
         code = "verification_error"
+        draft_diagnostics: dict[str, str] = {}
         draft_task = asyncio.create_task(
-            _synthesize_draft_via_llm(question, gt, settings, transport=transport)
+            _synthesize_draft_via_llm(
+                question, gt, settings, transport=transport, diagnostics=draft_diagnostics
+            )
         )
         async for heartbeat in _heartbeats(draft_task):
             yield heartbeat
         draft, model_used = draft_task.result()
+        fallback_reason = draft_diagnostics.get("fallback_reason")
         yield _step_event(3, "done", max(1, int((time.perf_counter() - t3) * 1000)))
 
         # Stage 4: 5-Layer Deterministic Verification + max 1 silent Repair Retry
@@ -1029,6 +1197,7 @@ async def stream_verified_chat_sse(
             failed_feedback = "；".join(
                 layer.message for layer in verification.layers if not layer.passed
             )
+            repair_diagnostics: dict[str, str] = {}
             repair_task = asyncio.create_task(
                 _synthesize_draft_via_llm(
                     question,
@@ -1036,12 +1205,25 @@ async def stream_verified_chat_sse(
                     settings,
                     repair_feedback=failed_feedback,
                     transport=transport,
+                    diagnostics=repair_diagnostics,
                 )
             )
             async for heartbeat in _heartbeats(repair_task):
                 yield heartbeat
             repaired_draft, model_used = repair_task.result()
+            fallback_reason = repair_diagnostics.get("fallback_reason")
             verification = verify_clinical_draft(repaired_draft, gt)
+
+        verification, model_used, fallback_reason = _try_local_deterministic_fallback(
+            verification,
+            question=question,
+            gt=gt,
+            model_used=model_used,
+            fallback_reason=fallback_reason,
+        )
+        verification = _verification_with_engine(
+            verification, engine_used=model_used, fallback_reason=fallback_reason
+        )
 
         verify_step_status = (
             "done"
