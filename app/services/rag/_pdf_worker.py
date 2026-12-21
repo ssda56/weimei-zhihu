@@ -48,6 +48,23 @@ def _limit_memory() -> None:
 
 
 def main() -> None:
+    import argparse
+
+    parser = argparse.ArgumentParser(add_help=False)
+    parser.add_argument("legacy_max_pages", nargs="?")
+    parser.add_argument("--max-pages", type=int, default=None)
+    parser.add_argument("--max-chars", type=int, default=1_000_000)
+    parser.add_argument("--probe", action="store_true")
+    parser.add_argument("--paged", action="store_true")
+    options = parser.parse_args()
+    max_pages = options.max_pages
+    if max_pages is None and options.legacy_max_pages:
+        max_pages = int(options.legacy_max_pages)
+    if max_pages is None:
+        max_pages = 80
+    if max_pages <= 0 or options.max_chars <= 0:
+        raise SystemExit(2)
+
     _limit_memory()
     import pdfplumber
 
@@ -55,19 +72,18 @@ def main() -> None:
     with pdfplumber.open(io.BytesIO(raw)) as pdf:
         if pdf.doc.encryption or not pdf.pages:
             raise SystemExit(3)
-        probe = "--probe" in sys.argv
-        if len(pdf.pages) > int(sys.argv[1]):
+        if len(pdf.pages) > max_pages:
             raise SystemExit(2)
         parts = []
         size = 0
-        for page in pdf.pages[:2] if probe else pdf.pages:
+        for page in pdf.pages[:2] if options.probe else pdf.pages:
             text = (page.extract_text() or "").strip()
             size += len(text)
-            if size > 1_000_000:
-                raise SystemExit(2)
+            if size > options.max_chars:
+                raise SystemExit(4)
             parts.append(text)
             page.close()
-        if probe:
+        if options.probe:
             meta = {
                 k: str(v)[:1024]
                 for k, v in pdf.metadata.items()
@@ -77,7 +93,13 @@ def main() -> None:
                 json.dumps(dict(meta=meta, pages=len(pdf.pages), text=" ".join(parts))).encode()
             )
             return
-        sys.stdout.buffer.write("\n\n".join(parts).strip().encode())
+        if options.paged:
+            text = "\n\n".join(
+                f"## Page {index}\n{part}" for index, part in enumerate(parts, 1) if part
+            )
+        else:
+            text = "\n\n".join(parts).strip()
+        sys.stdout.buffer.write(text.encode())
 
 
 if __name__ == "__main__":

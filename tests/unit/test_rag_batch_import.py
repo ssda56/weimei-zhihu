@@ -108,7 +108,7 @@ async def api(tmp_path, test_settings, db_manager):
     clear_fulltext_cache()
 
 
-async def upload(c, files, kind="MULTI_PDF", split=False):
+async def upload(c, files, kind="MULTI_PDF", split=False, wait=True):
     size = 450 if split else 1024 * 1024
     req = dict(
         source_kind=kind,
@@ -137,7 +137,15 @@ async def upload(c, files, kind="MULTI_PDF", split=False):
             assert resp.status_code == 200, resp.text
     res = await c.post(url + "/finalize")
     assert res.status_code == 200, res.text
-    return url, res.json()
+    body = res.json()
+    if not wait:
+        return url, body
+    manager = c._transport.app.state.batch_imports
+    task = manager.tasks.get(body["session_uid"])
+    if task is not None:
+        await task
+    body = (await c.get(url)).json()
+    return url, body
 
 
 async def submit(api, url, ids, **opts):
@@ -720,3 +728,284 @@ async def test_p1_11_batch_metadata_only_to_abstract_upgrade_is_allowed(api, db_
         assert doc.content_scope == "ABSTRACT_ONLY"
         assert doc.title_zh == "人工维护元数据"
         assert doc.source_type == "GUIDELINE" and doc.evidence_level == "LEVEL_1A"
+
+
+async def test_p1_14_two_managers_chunk_progress_is_database_backed(api, db_manager):
+    import asyncio
+
+    from app.models import RagImportChunk
+
+    c, _, s = api
+    init = await c.post(
+        ROOT,
+        json={
+            "source_kind": "MULTI_PDF",
+            "chunk_size": 3,
+            "files": [{"filename": "a.pdf", "size_bytes": 5}],
+        },
+    )
+    uid = init.json()["session_uid"]
+    url = ROOT + "/" + uid
+
+    class Part:
+        def __init__(self, body: bytes):
+            self.file = io.BytesIO(body)
+
+    first = BatchImportManager(db_manager, s)
+    second = BatchImportManager(db_manager, s)
+    assert first.worker_id != second.worker_id
+    await asyncio.gather(
+        first.chunk(1, uid, 0, 0, Part(b"abc"), None),
+        second.chunk(1, uid, 1, 0, Part(b"de"), None),
+    )
+    body = (await c.get(url)).json()
+    assert body["files"][0]["received_chunks"] == [0, 1]
+    await first.chunk(1, uid, 0, 0, Part(b"abc"), None)
+    async with db_manager.sessionmaker() as db:
+        rows = list(
+            await db.scalars(select(RagImportChunk).where(RagImportChunk.session_uid == uid))
+        )
+    assert len(rows) == 2
+    assert sorted(row.chunk_index for row in rows) == [0, 1]
+
+
+async def test_p1_15_lease_claim_blocks_active_worker_and_expired_takeover(api, db_manager):
+    from datetime import timedelta
+
+    from app.models.base import now_mysql_naive
+
+    c, _, s = api
+    init = await c.post(
+        ROOT,
+        json={
+            "source_kind": "MULTI_PDF",
+            "files": [{"filename": "a.pdf", "size_bytes": 5}],
+            "chunk_size": 5,
+        },
+    )
+    uid = init.json()["session_uid"]
+    first = BatchImportManager(db_manager, s)
+    second = BatchImportManager(db_manager, s)
+    other = BatchImportManager(db_manager, s)
+    assert await first._claim(uid, ("UPLOADING",), "PARSING") is True
+    assert await second._claim(uid, ("PARSING",), "PARSING") is False
+    await other.recover()
+    assert uid not in other.tasks
+    async with db_manager.sessionmaker() as db:
+        row = await db.get(RagImportSession, uid)
+        assert row is not None
+        row.lease_expires_at = now_mysql_naive() - timedelta(seconds=1)
+        await db.commit()
+    await other.recover()
+    task = other.tasks.get(uid)
+    assert task is not None
+    await task
+    async with db_manager.sessionmaker() as db:
+        row = await db.get(RagImportSession, uid, populate_existing=True)
+        assert row is not None and row.lease_owner is None and row.lease_expires_at is None
+        assert row.status == "FAILED" and row.data["retry_target"] == "PARSING"
+
+
+async def test_p1_16_cleanup_expired_protects_live_leases_and_orphans_inside_root(api, db_manager):
+    import os
+    import time
+    from datetime import timedelta
+
+    from app.models.base import now_mysql_naive
+
+    c, app, s = api
+    req = {
+        "source_kind": "MULTI_PDF",
+        "files": [{"filename": "a.pdf", "size_bytes": 5}],
+        "chunk_size": 5,
+    }
+    expired_id = (await c.post(ROOT, json=req)).json()["session_uid"]
+    protected_id = (await c.post(ROOT, json=req)).json()["session_uid"]
+    fresh_id = (await c.post(ROOT, json=req)).json()["session_uid"]
+    manager = app.state.batch_imports
+    now = now_mysql_naive()
+    async with db_manager.sessionmaker() as db:
+        expired = await db.get(RagImportSession, expired_id)
+        protected = await db.get(RagImportSession, protected_id)
+        assert expired is not None and protected is not None
+        expired.status = "FAILED"
+        expired.expires_at = now - timedelta(hours=1)
+        protected.status = "PARSING"
+        protected.expires_at = now - timedelta(hours=1)
+        protected.lease_owner = "another-live-worker"
+        protected.lease_expires_at = now + timedelta(hours=1)
+        await db.commit()
+    root = s.rag_batch_tmp_dir
+    old_orphan = root / "orphan-old"
+    new_orphan = root / "orphan-new"
+    old_orphan.mkdir(parents=True)
+    (old_orphan / "junk.txt").write_text("x", encoding="utf-8")
+    new_orphan.mkdir()
+    old = time.time() - 2 * 24 * 3600
+    os.utime(old_orphan, (old, old))
+    os.utime(old_orphan / "junk.txt", (old, old))
+
+    expired_now = await manager.cleanup_expired()
+    assert expired_id in expired_now
+    body = (await c.get(ROOT + "/" + expired_id)).json()
+    assert body["status"] == "EXPIRED"
+    assert not manager.folder(expired_id).exists()
+    assert manager.folder(protected_id).exists()
+    assert manager.folder(fresh_id).exists()
+    assert not old_orphan.exists() and new_orphan.exists()
+    async with db_manager.sessionmaker() as db:
+        protected = await db.get(RagImportSession, protected_id, populate_existing=True)
+        fresh = await db.get(RagImportSession, fresh_id, populate_existing=True)
+        expired = await db.get(RagImportSession, expired_id, populate_existing=True)
+        assert protected is not None and protected.status == "PARSING"
+        assert fresh is not None and fresh.status == "UPLOADING"
+        assert expired is not None and expired.status == "EXPIRED"
+
+
+async def test_p1_17_finalize_returns_parsing_snapshot_then_stages_and_counts_align(
+    api, monkeypatch
+):
+    import asyncio
+    import threading
+
+    from app.services.rag import batch_importer as bi
+
+    c, app, s = api
+    await c.get(ROOT)
+    manager = app.state.batch_imports
+    seen: list[tuple[str, int, int]] = []
+    original_progress = manager._set_parse_progress
+
+    async def capture(uid, stage, completed=0, total=0):
+        seen.append((stage, completed, total))
+        await original_progress(uid, stage, completed, total)
+
+    monkeypatch.setattr(manager, "_set_parse_progress", capture)
+    original_probe = bi.probe_pdf
+    entered = threading.Event()
+    release = threading.Event()
+
+    def slow_probe(*args, **kwargs):
+        entered.set()
+        release.wait(5)
+        return original_probe(*args, **kwargs)
+
+    monkeypatch.setattr(bi, "probe_pdf", slow_probe)
+    url, initial = await upload(c, [("a.pdf", pdf(1)), ("b.pdf", pdf(2))], wait=False)
+    assert initial["status"] == "PARSING"
+    assert initial["parse_progress"]["stage"] == "ASSEMBLING"
+    assert initial["selected_items"] == initial["total_items"] == initial["completed_items"] == 0
+    await asyncio.to_thread(entered.wait, 5)
+    visible = (await c.get(url)).json()
+    progress = visible["parse_progress"]
+    assert visible["status"] == "PARSING" and progress["stage"] == "PROBING_PDF"
+    assert progress["completed"] == 0 and progress["total"] == 2
+    release.set()
+    task = manager.tasks.get(initial["session_uid"])
+    assert task is not None
+    await task
+    final = (await c.get(url)).json()
+    assert final["status"] == "PREVIEW"
+    assert final["parse_progress"]["stage"] == "AWAITING_CONFIRM"
+    assert final["total_items"] == 2 and final["selected_items"] == 0
+    names = [stage for stage, _, _ in seen]
+    for required in (
+        "ASSEMBLING",
+        "EXTRACTING",
+        "PARSING_EXCEL",
+        "PROBING_PDF",
+        "MATCHING",
+        "DEDUPLICATING",
+    ):
+        assert required in names
+    assert ("PROBING_PDF", 1, 2) in seen and ("PROBING_PDF", 2, 2) in seen
+
+    queued = await c.post(
+        url + "/submit",
+        json={"items": [{"item_id": 1, "selected": True}, {"item_id": 2, "selected": True}]},
+    )
+    assert queued.status_code == 200, queued.text
+    snapshot = queued.json()
+    assert snapshot["status"] == "QUEUED" and snapshot["selected_items"] == 2
+    task = manager.tasks.get(initial["session_uid"])
+    assert task is not None
+    await task
+    final = (await c.get(url)).json()
+    assert final["completed_items"] == final["selected_items"] == 2
+    assert final["completed_items"] == (
+        final["imported_count"]
+        + final["upgraded_count"]
+        + final["skipped_count"]
+        + final["failed_count"]
+    )
+    listing = (await c.get(ROOT)).json()["items"]
+    listed = next(item for item in listing if item["session_uid"] == initial["session_uid"])
+    for key in (
+        "total_items",
+        "selected_items",
+        "completed_items",
+        "imported_count",
+        "upgraded_count",
+        "skipped_count",
+        "failed_count",
+    ):
+        assert listed[key] == final[key]
+
+
+async def test_p1_17_parse_failure_retry_target_and_retry_success(api, monkeypatch):
+    from app.services.rag import batch_importer as bi
+
+    c, app, _ = api
+    await c.get(ROOT)
+    original = bi.unpack
+
+    def broken(*args, **kwargs):
+        raise ValueError("broken bundle")
+
+    monkeypatch.setattr(bi, "unpack", broken)
+    url, failed = await upload(c, [("a.pdf", pdf(1))])
+    assert failed["status"] == "FAILED"
+    assert failed["retry_target"] == "PARSING" and failed["parse_progress"] is None
+    monkeypatch.setattr(bi, "unpack", original)
+    retried = await c.post(url + "/retry")
+    assert retried.status_code == 200, retried.text
+    snapshot = retried.json()
+    assert snapshot["status"] == "PARSING"
+    task = app.state.batch_imports.tasks.get(failed["session_uid"])
+    assert task is not None
+    await task
+    final = (await c.get(url)).json()
+    assert final["status"] == "PREVIEW" and final["retry_target"] is None
+    assert final["summary"]["total"] == 1
+
+
+async def test_p1_17_cancel_parsing_clears_progress_and_lease(api, monkeypatch):
+    import asyncio
+    import threading
+
+    from app.services.rag import batch_importer as bi
+
+    c, app, _ = api
+    await c.get(ROOT)
+    original_probe = bi.probe_pdf
+    entered = threading.Event()
+    release = threading.Event()
+
+    def slow_probe(*args, **kwargs):
+        entered.set()
+        release.wait(5)
+        return original_probe(*args, **kwargs)
+
+    monkeypatch.setattr(bi, "probe_pdf", slow_probe)
+    url, initial = await upload(c, [("a.pdf", pdf(1))], wait=False)
+    uid = initial["session_uid"]
+    await asyncio.to_thread(entered.wait, 5)
+    cancel_task = asyncio.create_task(c.post(url + "/cancel"))
+    await asyncio.sleep(0.05)
+    release.set()
+    response = await cancel_task
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["status"] == "CANCELLED"
+    assert body["parse_progress"] is None and body["retry_target"] is None
+    assert app.state.batch_imports.tasks.get(uid) is None

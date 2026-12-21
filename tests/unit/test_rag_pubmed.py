@@ -1730,3 +1730,14 @@ async def test_p1_09_metadata_only_cache_is_not_reported_as_verified(
     assert cached(client, item) == (None, False)
     got = await acquire(client, item)
     assert got.available and got.text and cached(client, item)[0] is not None
+
+
+async def test_p2_04_single_upload_invalid_pdf_returns_clear_422(api):
+    c, _, _ = api
+    response = await c.post(
+        "documents",
+        data={"title": "Broken PDF"},
+        files={"file": ("broken.pdf", b"%PDF-bad", "application/pdf")},
+    )
+    assert response.status_code == 422, response.text
+    assert "PDF" in response.json()["detail"]

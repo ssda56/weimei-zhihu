@@ -6,6 +6,7 @@ import io
 import json
 import re
 from contextlib import AsyncExitStack
+from contextvars import ContextVar
 from dataclasses import dataclass
 from functools import lru_cache
 from typing import Any
@@ -21,6 +22,7 @@ from app.models import KnowledgeChunk, KnowledgeDoc
 from app.models.base import now_mysql_naive
 from app.services.rag.bm25_index import get_bm25_index
 from app.services.rag.operations import _lock, audit, cancel, child_ids, clean_audit, vector_task
+from app.services.rag.pdf_extractor import extract_pdf_text
 from app.services.rag.schemas import IngestResult, RagProgress, VectorReindexResult
 from app.services.rag.vector_store import get_vector_store
 from app.services.rag.workers import run_blocking
@@ -112,19 +114,23 @@ class DocumentMetadata:
         self.external_id = (self.external_id or "").strip() or None
 
 
+_EXTRACT_SETTINGS: ContextVar[Settings | None] = ContextVar(
+    "rag_pdf_extraction_settings", default=None
+)
+
+
 def extract_text_from_bytes(filename: str, content_bytes: bytes) -> str:
-    """Parse PDF (`pdfplumber`), DOCX (`python-docx`), or Markdown/TXT into clean UTF-8 text."""
+    """Parse PDF via the shared isolated worker, or DOCX/Markdown/TXT into UTF-8 text."""
     lower = filename.lower()
     if lower.endswith(".pdf"):
-        import pdfplumber
-
-        pages: list[str] = []
-        with pdfplumber.open(io.BytesIO(content_bytes)) as pdf:
-            for idx, page in enumerate(pdf.pages, start=1):
-                txt = (page.extract_text() or "").strip()
-                if txt:
-                    pages.append(f"## Page {idx}\n{txt}")
-        return "\n\n".join(pages)
+        settings = _EXTRACT_SETTINGS.get() or get_settings()
+        return extract_pdf_text(
+            content_bytes,
+            max_pages=settings.fulltext_max_pdf_pages,
+            max_chars=settings.rag_pdf_max_chars,
+            timeout=settings.rag_pdf_parse_timeout_seconds,
+            paged=True,
+        )
 
     if lower.endswith(".docx"):
         from docx import Document
@@ -714,7 +720,11 @@ async def _ingest(
         )
 
     await session.commit()
-    extracted = await run_blocking(extract_text_from_bytes, filename, content_bytes)
+    token = _EXTRACT_SETTINGS.set(active_settings)
+    try:
+        extracted = await run_blocking(extract_text_from_bytes, filename, content_bytes)
+    finally:
+        _EXTRACT_SETTINGS.reset(token)
     if not extracted:
         raise ValueError("Document contains no extractable text")
 

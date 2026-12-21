@@ -5,19 +5,17 @@ import ipaddress
 import json
 import re
 import socket
-import subprocess
-import sys
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import replace
 from html.parser import HTMLParser
-from pathlib import Path
 from urllib.parse import quote, urljoin
 from xml.etree import ElementTree as ET
 
 import httpx
 
 from app.services.rag.ingestion import normalize_doi
+from app.services.rag.pdf_extractor import PdfExtractError, extract_pdf_text
 from app.services.rag.pubmed_client import FulltextFetchResult as Result
 from app.services.rag.pubmed_client import (
     PubMedClient,
@@ -309,25 +307,17 @@ class _ArticlePage(HTMLParser):
         return "\n\n".join(out) if count else ""
 
 
-def _pdf(raw: bytes, pages: int, timeout: float) -> str:
-    if not raw.startswith(b"%PDF-") or b"%%EOF" not in raw[-2048:]:
-        raise _Failure("PARSE_ERROR")
+def _pdf(raw: bytes, pages: int, timeout: float, max_chars: int = 1_000_000) -> str:
     try:
-        run = subprocess.run(
-            [sys.executable, "-I", str(Path(__file__).with_name("_pdf_worker.py")), str(pages)],
-            input=raw,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
-            timeout=timeout,
-            check=False,
+        return extract_pdf_text(
+            raw, max_pages=pages, max_chars=max_chars, timeout=timeout, paged=False
         )
-    except subprocess.TimeoutExpired:
-        raise _Failure("NETWORK_ERROR") from None
-    if run.returncode == 2:
-        raise _Failure("INCOMPLETE_CONTENT")
-    if run.returncode:
-        raise _Failure("PARSE_ERROR")
-    return run.stdout.decode()
+    except PdfExtractError as exc:
+        if exc.reason == "TIMEOUT":
+            raise _Failure("NETWORK_ERROR") from None
+        if exc.reason == "INCOMPLETE_CONTENT":
+            raise _Failure("INCOMPLETE_CONTENT") from None
+        raise _Failure("PARSE_ERROR") from None
 
 
 async def _landing(client: PubMedClient, item: Item, start: str, deadline: float) -> Result:
@@ -350,6 +340,7 @@ async def _landing(client: PubMedClient, item: Item, start: str, deadline: float
                 raw,
                 client.settings.fulltext_max_pdf_pages,
                 max(0.01, deadline - time.monotonic()),
+                client.settings.rag_pdf_max_chars,
             )
             if re.search(r"all rights (?:are )?reserved|not licensed under", text[:1500], re.I):
                 return _result("LICENSE_RESTRICTED")

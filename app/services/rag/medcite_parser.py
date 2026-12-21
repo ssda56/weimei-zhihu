@@ -5,8 +5,6 @@ import hashlib
 import json
 import re
 import stat
-import subprocess
-import sys
 import unicodedata
 from datetime import datetime, timedelta
 from pathlib import Path, PureWindowsPath
@@ -16,6 +14,7 @@ from zipfile import ZipFile, ZipInfo
 
 from app.core.config import Settings
 from app.services.rag.ingestion import normalize_doi
+from app.services.rag.pdf_extractor import extract_pdf_text, probe_pdf_bytes
 
 Row = dict[str, Any]
 ALIASES = {
@@ -163,27 +162,24 @@ def spreadsheet(path: Path, s: Settings) -> list[Row]:
 
 
 def pdf_text(path: Path, s: Settings, probe: bool = False) -> str:
-    with path.open("rb", buffering=0) as f:
-        if f.read(5) != b"%PDF-":
-            raise ValueError("PDF 格式无效")
-        f.seek(0)
-        command = [
-            sys.executable,
-            "-I",
-            str(Path(__file__).with_name("_pdf_worker.py")),
-            str(s.fulltext_max_pdf_pages),
-        ]
-        result = subprocess.run(
-            command + (["--probe"] if probe else []),
-            stdin=f,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
-            timeout=s.fulltext_publisher_timeout_seconds,
+    raw = path.read_bytes()
+    if probe:
+        return json.dumps(
+            probe_pdf_bytes(
+                raw,
+                max_pages=s.fulltext_max_pdf_pages,
+                max_chars=s.rag_pdf_max_chars,
+                timeout=s.rag_pdf_parse_timeout_seconds,
+            ),
+            ensure_ascii=False,
         )
-    text = result.stdout.decode().strip()
-    if result.returncode or not text:
-        raise ValueError("PDF 已损坏、加密、超限或没有可读正文")
-    return text
+    return extract_pdf_text(
+        raw,
+        max_pages=s.fulltext_max_pdf_pages,
+        max_chars=s.rag_pdf_max_chars,
+        timeout=s.rag_pdf_parse_timeout_seconds,
+        paged=True,
+    )
 
 
 _DOI_IN_TEXT_RE = re.compile(r"10\.\d{4,9}/[-._;()/:a-z0-9]+", re.I)
@@ -235,8 +231,11 @@ def probe_pdf(path: Path, name: str, s: Settings) -> Row:
             _title=title,
             _text=canonical(text[:20000]),
         )
-    except (ValueError, subprocess.SubprocessError, OSError):
-        row.update(preview_status="PARSE_FAILED", error="PDF 损坏、加密、超限或无可读正文")
+    except (ValueError, OSError) as exc:
+        row.update(
+            preview_status="PARSE_FAILED",
+            error=str(exc) or "PDF 损坏、加密、超限或无可读正文",
+        )
     return row
 
 

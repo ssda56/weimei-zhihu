@@ -24,7 +24,8 @@ from app.services.alert_service import ALERT_METRIC_VALUE_MAX_LEN, _build_sos_me
 V5 = "0005_schema_cleanup_rag_metadata"
 V6 = "0006_session_flag_check"
 V12 = "0012_batch_import_and_title_zh"
-HEAD = "0013_telemetry_isolation_lacs"
+V13 = "0013_telemetry_isolation_lacs"
+HEAD = "0014_batch_upload_lease"
 V11 = "0011_pubmed_fulltext_source"
 V10 = "0010_demo_patch_lifecycle"
 V9 = "0009_pubmed_academic_metadata"
@@ -131,16 +132,20 @@ def _compare_schema(engine: sa.Engine, orm: sa.Engine, revision: str) -> None:
         )
     actual, expected = sa.inspect(engine), sa.inspect(orm)
     tables = set(actual.get_table_names()) - {"alembic_version"}
-    legacy = set() if revision in (HEAD, V12, V11, V10, V9, V8) else {"t_knowledge_audit_log"}
-    if revision not in (HEAD, V12, V11, V10):
+    legacy = set() if revision in (HEAD, V13, V12, V11, V10, V9, V8) else {"t_knowledge_audit_log"}
+    if revision not in (HEAD, V13, V12, V11, V10):
         legacy.update({"t_demo_runtime_config", "t_demo_patch_policy"})
-    if revision not in (HEAD, V12):
+    if revision not in (HEAD, V13, V12):
         legacy.update({"t_rag_import_session", "t_rag_import_item"})
+    if revision != HEAD:
+        legacy.add("t_rag_import_chunk")
     assert len(tables) == (
-        21
-        if revision in (HEAD, V12)
+        22
+        if revision == HEAD
+        else 21
+        if revision in (HEAD, V13, V12)
         else 19
-        if revision in (HEAD, V12, V11, V10)
+        if revision in (HEAD, V13, V12, V11, V10)
         else 17
         if revision in (V9, V8)
         else 16
@@ -148,7 +153,7 @@ def _compare_schema(engine: sa.Engine, orm: sa.Engine, revision: str) -> None:
     assert tables | legacy == set(expected.get_table_names()) == set(TABLES)
     for name in tables:
         columns = {c["name"]: c["nullable"] for c in expected.get_columns(name)}
-        if revision != HEAD and name in {"t_sensor_reading", "t_monitoring_session"}:
+        if revision not in (HEAD, V13) and name in {"t_sensor_reading", "t_monitoring_session"}:
             new_columns = {
                 "t_sensor_reading": {"source_stream": False},
                 "t_monitoring_session": {
@@ -160,10 +165,13 @@ def _compare_schema(engine: sa.Engine, orm: sa.Engine, revision: str) -> None:
             }[name]
             for key, nullable in new_columns.items():
                 assert columns.pop(key) is nullable
-        if name == "t_knowledge_doc" and revision not in (HEAD, V12):
+        if name == "t_knowledge_doc" and revision not in (HEAD, V13, V12):
             assert columns.pop("title_zh") is False
             assert columns.pop("collection_name") is False
-        if revision not in (HEAD, V12, V11, V10) and name in {
+        if revision != HEAD and name == "t_rag_import_session":
+            assert columns.pop("lease_owner") is True
+            assert columns.pop("lease_expires_at") is True
+        if revision not in (HEAD, V13, V12, V11, V10) and name in {
             "t_patient",
             "t_patch",
             "t_device",
@@ -172,7 +180,7 @@ def _compare_schema(engine: sa.Engine, orm: sa.Engine, revision: str) -> None:
             assert columns.pop("is_simulated") is False
         if name == "t_knowledge_doc":
             for key, length in (("fulltext_source_channel", 32), ("fulltext_source_url", 512)):
-                if revision not in (HEAD, V12, V11):
+                if revision not in (HEAD, V13, V12, V11):
                     assert columns.pop(key) is False
                 else:
                     assert (
@@ -181,8 +189,8 @@ def _compare_schema(engine: sa.Engine, orm: sa.Engine, revision: str) -> None:
                     )
             assert next(
                 c["type"].length for c in actual.get_columns(name) if c["name"] == "title"
-            ) == (512 if revision in (HEAD, V12, V11, V10, V9) else 200)
-            if revision not in (HEAD, V12, V11, V10, V9):
+            ) == (512 if revision in (HEAD, V13, V12, V11, V10, V9) else 200)
+            if revision not in (HEAD, V13, V12, V11, V10, V9):
                 for key in (
                     "authors_json",
                     "journal",
@@ -191,7 +199,7 @@ def _compare_schema(engine: sa.Engine, orm: sa.Engine, revision: str) -> None:
                     "fulltext_license",
                 ):
                     columns.pop(key)
-        if revision not in (HEAD, V12, V11, V10, V9, V8) and name == "t_knowledge_doc":
+        if revision not in (HEAD, V13, V12, V11, V10, V9, V8) and name == "t_knowledge_doc":
             for key in [
                 "is_deleted",
                 "deleted_at",
@@ -211,7 +219,7 @@ def _compare_schema(engine: sa.Engine, orm: sa.Engine, revision: str) -> None:
         if revision in (V5, V6) and name in additions:
             assert columns.pop(additions[name]) is False
         assert {c["name"]: c["nullable"] for c in actual.get_columns(name)} == columns, name
-        if revision in (HEAD, V12, V11, V10, V9, V8) and name in additions:
+        if revision in (HEAD, V13, V12, V11, V10, V9, V8) and name in additions:
             for inspector in (actual, expected):
                 indexes = {
                     idx["name"]: idx["column_names"]
@@ -231,16 +239,16 @@ def _compare_schema(engine: sa.Engine, orm: sa.Engine, revision: str) -> None:
                         "updated_at",
                     ]
         fk, uq = _foreign_keys(expected, name), _unique(expected, name)
-        if revision != HEAD and name == "t_sensor_reading":
+        if revision not in (HEAD, V13) and name == "t_sensor_reading":
             uq.discard(("session_id", "source_stream", "seq_epoch", "seq_no"))
             uq.add(("session_id", "seq_epoch", "seq_no"))
-        if name == "t_knowledge_doc" and revision not in (HEAD, V12, V11, V10, V9, V8):
+        if name == "t_knowledge_doc" and revision not in (HEAD, V13, V12, V11, V10, V9, V8):
             fk.remove((("deleted_by_user_id",), "t_user", ("id",), "SET NULL"))
             uq.remove(("pmid",))
             uq.remove(("source_origin", "external_id"))
         assert _foreign_keys(actual, name) == fk, name
         assert _unique(actual, name) == uq, name
-    if revision == HEAD:
+    if revision in (HEAD, V13):
         reading_indexes = {
             i["name"]: i["column_names"] for i in actual.get_indexes("t_sensor_reading")
         }
@@ -282,6 +290,7 @@ def test_full_chain_and_orm(migration: tuple[Config, sa.Engine], tmp_path: Path)
         V10,
         V11,
         V12,
+        V13,
         HEAD,
     ]
     assert Path(chain[4].path).name == "0005_schema_cleanup_and_rag_metadata.py"
@@ -298,6 +307,8 @@ def test_full_chain_and_orm(migration: tuple[Config, sa.Engine], tmp_path: Path)
                 conn.exec_driver_sql("PRAGMA foreign_keys=ON")
                 _seed(conn)
                 _check_flags(conn)
+        command.downgrade(cfg, V13)
+        _compare_schema(engine, orm, V13)
         command.downgrade(cfg, V12)
         _compare_schema(engine, orm, V12)
         command.downgrade(cfg, V11)
@@ -894,3 +905,45 @@ def test_telemetry_isolation_lacs_0013_mysql_offline_sql():
     assert "lacs_last_release_rate_pct FLOAT" in sql
     assert "TEXT NOT NULL DEFAULT" not in sql
     assert "CREATE TRIGGER" not in sql
+
+
+def test_batch_upload_lease_0014_upgrade_roundtrip(migration: tuple[Config, sa.Engine]) -> None:
+    cfg, engine = migration
+    command.upgrade(cfg, HEAD)
+    inspector = sa.inspect(engine)
+    columns = {c["name"] for c in inspector.get_columns("t_rag_import_session")}
+    assert {"lease_owner", "lease_expires_at"} <= columns
+    assert "t_rag_import_chunk" in inspector.get_table_names()
+    indexes = {i["name"]: i["column_names"] for i in inspector.get_indexes("t_rag_import_session")}
+    assert indexes["ix_t_rag_import_session_lease_owner"] == ["lease_owner"]
+    assert indexes["ix_t_rag_import_session_lease_expires_at"] == ["lease_expires_at"]
+    chunk_columns = {c["name"] for c in inspector.get_columns("t_rag_import_chunk")}
+    assert chunk_columns == {
+        "session_uid",
+        "file_index",
+        "chunk_index",
+        "size_bytes",
+        "sha256",
+        "received_at",
+    }
+    with engine.begin() as conn:
+        conn.exec_driver_sql("PRAGMA foreign_keys=ON")
+        conn.exec_driver_sql(
+            "INSERT INTO t_rag_import_session "
+            "(uid, owner, status, expires_at, data) "
+            "VALUES ('migration-lease', 1, 'PARSING', '2030-01-01 00:00:00', '{}')"
+        )
+        conn.exec_driver_sql(
+            "INSERT INTO t_rag_import_chunk "
+            "(session_uid, file_index, chunk_index, size_bytes, sha256, received_at) "
+            "VALUES ('migration-lease', 0, 0, 3, 'abc', '2030-01-01 00:00:00')"
+        )
+        conn.exec_driver_sql("DELETE FROM t_rag_import_session WHERE uid = 'migration-lease'")
+        assert conn.exec_driver_sql("SELECT count(*) FROM t_rag_import_chunk").scalar_one() == 0
+    command.downgrade(cfg, V13)
+    inspector = sa.inspect(engine)
+    columns = {c["name"] for c in inspector.get_columns("t_rag_import_session")}
+    assert "lease_owner" not in columns and "lease_expires_at" not in columns
+    assert "t_rag_import_chunk" not in inspector.get_table_names()
+    command.upgrade(cfg, HEAD)
+    assert "t_rag_import_chunk" in sa.inspect(engine).get_table_names()
