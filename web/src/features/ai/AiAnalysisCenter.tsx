@@ -1,5 +1,12 @@
 import { useRouteWoundContext, WoundSelectionPrompt } from "@/components/shared/WoundRoute";
-import { useMemo, useRef, useState, type FormEvent } from "react";
+import {
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type FormEvent,
+} from "react";
 import {
   BookOpen,
   Database,
@@ -7,13 +14,19 @@ import {
   Send,
   Sparkles,
 } from "lucide-react";
-import { generateAiReportApi, USE_MOCK_DATA } from "@/api/service";
+import {
+  fetchAiSessionsApi,
+  generateAiReportApi,
+  isAiSessionMismatch,
+  USE_MOCK_DATA,
+} from "@/api/service";
 import {
   EVIDENCE_LEVEL_LABELS,
   limitedScopeLabel,
   WOUND_STAGE_LABELS,
   WOUND_TYPE_LABELS,
   type AiMessage,
+  type AiSessionRecord,
   type WoundRecord,
   type LiteratureCitation,
 } from "@/api/types";
@@ -31,6 +44,8 @@ import {
   selectSessionTelemetry,
   sessionReadingHint,
 } from "@/lib/telemetrySelectors";
+import { formatFullDateTime } from "@/lib/formatters";
+import { useAuthStore } from "@/stores/authStore";
 import { useTelemetryStore } from "@/stores/telemetryStore";
 import { useUiStore } from "@/stores/uiStore";
 import { useWoundAiStream } from "@/features/ai/useWoundAiStream";
@@ -58,6 +73,7 @@ const QUICK_PROMPTS = [
 
 export function AiAnalysisCenter() {
   const hydrated = useTelemetryStore((s) => s.hydrated);
+  const userId = useAuthStore((s) => s.user?.userId ?? 0);
   const { wound, patient } = useRouteWoundContext();
   if (!hydrated) return <p>正在获取创面资料…</p>;
   if (!wound || !patient) return <WoundSelectionPrompt />;
@@ -65,7 +81,7 @@ export function AiAnalysisCenter() {
   // A new key discards the entire conversation, including chart and drawer state, before paint.
   return (
     <WoundAiWorkspace
-      key={`${wound.patientId}:${wound.id}`}
+      key={`${userId}:${wound.patientId}:${wound.id}`}
       wound={wound}
       patientName={patient.name}
     />
@@ -99,32 +115,140 @@ function WoundAiWorkspace({ wound, patientName }: { wound: WoundRecord; patientN
 
   const [activeTab, setActiveTab] = useState<CenterTab>("workspace");
   const [question, setQuestion] = useState("");
-  const { isStreaming, runStream } = useWoundAiStream(wound.id);
+  const { isStreaming, runStream, cancelStream } = useWoundAiStream(wound.id);
   const [activeCitation, setActiveCitation] = useState<LiteratureCitation | null>(null);
   const [savedNotice, setSavedNotice] = useState<{ text: string; error: boolean } | null>(null);
   const [archivingMsgId, setArchivingMsgId] = useState<string | null>(null);
   const archiveLock = useRef(false);
-  const [messages, setMessages] = useState<WorkspaceMessage[]>(() => [
-    {
-      id: "welcome-msg",
-      role: "assistant",
-      woundId: wound.id,
-      woundCode: wound.woundCode,
-      patientName,
-      createdAt: new Date().toISOString(),
-      content: `### 欢迎使用微酶智护 AI 临床决策工作台
+
+  // AI conversation session of THIS wound only (null = a new, not yet persisted conversation).
+  const [activeAiSessionId, setActiveAiSessionId] = useState<number | null>(null);
+  const [historySessions, setHistorySessions] = useState<AiSessionRecord[]>([]);
+  const [historyState, setHistoryState] = useState<"loading" | "ready" | "error">(
+    USE_MOCK_DATA ? "ready" : "loading",
+  );
+  const [switchingSession, setSwitchingSession] = useState(false);
+  const [sessionNotice, setSessionNotice] = useState<string | null>(null);
+  const mountedRef = useRef(true);
+  const currentWoundIdRef = useRef(wound.id);
+  // Bumped by every conversation action; a stale history response can never land.
+  const actionSeqRef = useRef(0);
+  const listSeqRef = useRef(0);
+  const historyAbortRef = useRef<AbortController | null>(null);
+  const rejectedSessionIdsRef = useRef<Set<number>>(new Set());
+  const messageSeqRef = useRef(0);
+
+  const welcomeMessage = (): WorkspaceMessage => ({
+    id: "welcome-msg",
+    role: "assistant",
+    woundId: wound.id,
+    woundCode: wound.woundCode,
+    patientName,
+    createdAt: new Date().toISOString(),
+    content: `### 欢迎使用微酶智护 AI 临床决策工作台
 
 当前创面部位为 **${wound.woundSite}**。请选择下方快捷提问或输入临床问题。系统将在完成一致性检查后展示分析结果与参考文献。`,
-    },
-  ]);
+  });
+  const [messages, setMessages] = useState<WorkspaceMessage[]>(() => [welcomeMessage()]);
   const visibleMessages = messages.filter((msg) =>
     msg.woundId === wound.id && msg.woundCode === wound.woundCode && msg.patientName === patientName,
   );
   const latest = visibleMessages.at(-1);
 
+  const isStillCurrent = (requestWoundId: number) =>
+    mountedRef.current && currentWoundIdRef.current === requestWoundId;
+
+  useLayoutEffect(() => {
+    currentWoundIdRef.current = wound.id;
+  });
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  /**
+   * Load this wound's sessions. `restore` and `switch` change the conversation and are bound
+   * to an action sequence; `list` only refreshes the session list.
+   */
+  const requestHistory = (action: "restore" | "switch" | "list", sessionId?: number) => {
+    const requestWoundId = wound.id;
+    const actionSeq = action === "list" ? null : ++actionSeqRef.current;
+    const listSeq = ++listSeqRef.current;
+    historyAbortRef.current?.abort();
+    const controller = new AbortController();
+    historyAbortRef.current = controller;
+    if (action === "switch") {
+      cancelStream();
+      setSwitchingSession(true);
+    }
+    return fetchAiSessionsApi(
+      requestWoundId,
+      { woundCode: wound.woundCode, patientName },
+      controller.signal,
+    )
+      .then((sessions) => {
+        if (!isStillCurrent(requestWoundId)) return;
+        if (actionSeq !== null && actionSeqRef.current !== actionSeq) return;
+        // A session the server just refused for this wound stays out of this view.
+        const list = sessions.filter((s) => !rejectedSessionIdsRef.current.has(s.id));
+        if (listSeqRef.current === listSeq) setHistorySessions(list);
+        setHistoryState("ready");
+        if (action === "restore") {
+          const latestSession = list[0];
+          // Never fall back to an older session, and never overwrite a started conversation.
+          if (latestSession && latestSession.messages.length > 0) {
+            setMessages(latestSession.messages);
+            setActiveAiSessionId(latestSession.id);
+          }
+        } else if (action === "switch") {
+          const target = list.find((s) => s.id === sessionId);
+          if (target) {
+            setMessages(target.messages);
+            setActiveAiSessionId(target.id);
+            setSessionNotice(null);
+          } else {
+            setSessionNotice("该会话已不存在或不属于当前创面。");
+          }
+        }
+      })
+      .catch(() => {
+        if (!isStillCurrent(requestWoundId)) return;
+        if (actionSeq !== null && actionSeqRef.current !== actionSeq) return;
+        if (action === "list") return;
+        setHistoryState("error");
+        if (action === "switch") setSessionNotice("历史会话加载失败，请稍后重试。");
+      })
+      .finally(() => {
+        // Only the newest switch request may unlock the selector.
+        if (
+          action === "switch" &&
+          actionSeqRef.current === actionSeq &&
+          historyAbortRef.current === controller &&
+          isStillCurrent(requestWoundId)
+        ) {
+          setSwitchingSession(false);
+        }
+      });
+  };
+
+  // Mount: restore the latest session of this wound (the workspace is keyed by user + wound).
+  useEffect(() => {
+    if (USE_MOCK_DATA) return;
+    void requestHistory("restore");
+    return () => {
+      actionSeqRef.current += 1;
+      historyAbortRef.current?.abort();
+      historyAbortRef.current = null;
+    };
+  }, [wound.id, wound.woundCode, patientName]);
+
   const runAnalysis = (promptText: string) => {
     const cleanPrompt = promptText.trim();
-    if (!cleanPrompt || isStreaming) return;
+    // A pending session switch must never be bypassed by a question bound to the old session.
+    if (!cleanPrompt || isStreaming || switchingSession) return;
 
     const { id: requestWoundId, woundCode: requestWoundCode } = wound;
     const requestPatientName = patientName;
@@ -134,41 +258,96 @@ function WoundAiWorkspace({ wound, patientName }: { wound: WoundRecord; patientN
       patientName: requestPatientName,
       createdAt: new Date().toISOString(),
     };
-    const assistantId = `ai-${messages.length}`;
+    messageSeqRef.current += 1;
+    const assistantId = `ai-${messageSeqRef.current}`;
+    const userId = `user-${messageSeqRef.current}`;
     const updateAnswer = (patch: Partial<AiMessage>) =>
       setMessages((prev) =>
         prev.map((m) =>
           m.id === assistantId && m.woundId === requestWoundId ? { ...m, ...patch } : m,
         ),
       );
+    const failAnswer = (content: string) =>
+      updateAnswer({
+        content,
+        verification: undefined,
+        pipelineSteps: [],
+        charts: [],
+        citations: [],
+      });
 
     return runStream(
-      { question: cleanPrompt, wound, latestReading: latestValid, latestKinetics },
+      {
+        question: cleanPrompt,
+        wound,
+        latestReading: latestValid,
+        latestKinetics,
+        aiSessionId: activeAiSessionId,
+      },
       {
         onStart: () => {
+          // A question makes a pending restore or switch obsolete; refresh the session list only.
+          actionSeqRef.current += 1;
+          setSwitchingSession(false);
+          void requestHistory("list");
           setMessages((prev) => [
             ...prev,
-            { ...context, id: `user-${prev.length}`, role: "user", content: cleanPrompt },
+            { ...context, id: userId, role: "user", content: cleanPrompt },
             { ...context, id: assistantId, role: "assistant", content: "" },
           ]);
           setQuestion("");
           setSavedNotice(null);
+          setSessionNotice(null);
         },
         onStage: (pipelineSteps) => updateAnswer({ pipelineSteps }),
         onVerification: (verification) => updateAnswer({ verification }),
         onChunk: (content) => updateAnswer({ content }),
         onCharts: (charts) => updateAnswer({ charts }),
         onCitations: (citations) => updateAnswer({ citations }),
-        onDone: (totalDurationMs) => updateAnswer({ totalDurationMs }),
-        onError: () => updateAnswer({
-          content: "分析未完成，请重试。",
-          verification: undefined,
-          pipelineSteps: [],
-          charts: [],
-          citations: [],
-        }),
+        onDone: (totalDurationMs, meta) => {
+          // The hook delivers callbacks only for the current wound and the current request.
+          if (!isStillCurrent(requestWoundId)) return;
+          updateAnswer({ totalDurationMs });
+          const nextSessionId = meta?.aiSessionId;
+          if (nextSessionId) setActiveAiSessionId(nextSessionId);
+          // Keep the session list (titles, order, stored turns) in step with the server.
+          void requestHistory("list");
+        },
+        onError: (error) => {
+          if (!isStillCurrent(requestWoundId)) return;
+          if (isAiSessionMismatch(error)) {
+            // Never reuse a refused session: start clean and keep it out of this view.
+            if (activeAiSessionId !== null) {
+              rejectedSessionIdsRef.current.add(activeAiSessionId);
+            }
+            setActiveAiSessionId(null);
+            setMessages([welcomeMessage()]);
+            setHistorySessions((prev) => prev.filter((s) => s.id !== activeAiSessionId));
+            setSessionNotice("当前对话与该创面不匹配，已为您开启新对话，请重新提问。");
+            return;
+          }
+          failAnswer("分析未完成，请重试。");
+        },
       },
     );
+  };
+
+  const handleNewConversation = () => {
+    cancelStream();
+    historyAbortRef.current?.abort();
+    historyAbortRef.current = null;
+    actionSeqRef.current += 1;
+    setSwitchingSession(false);
+    setActiveAiSessionId(null);
+    setMessages([welcomeMessage()]);
+    setQuestion("");
+    setSavedNotice(null);
+    setSessionNotice(null);
+  };
+
+  const handleSelectSession = (sessionId: number) => {
+    if (sessionId === activeAiSessionId) return;
+    void requestHistory("switch", sessionId);
   };
 
   const handleSubmit = (e: FormEvent) => {
@@ -185,12 +364,15 @@ function WoundAiWorkspace({ wound, patientName }: { wound: WoundRecord; patientN
     ) return;
 
     const targetId = msg.woundId;
+    const requestWoundId = wound.id;
     const target = `${msg.patientName}（${msg.woundCode}）`;
     archiveLock.current = true;
     setArchivingMsgId(msg.id);
     setSavedNotice(null);
     try {
       const report = await generateAiReportApi(targetId);
+      // A late response must never touch another wound's UI after a switch or unmount.
+      if (!isStillCurrent(requestWoundId)) return;
       if (report.woundId !== targetId || !report.id) {
         setSavedNotice({ error: true, text: `无法确认${target}的报告归属，请核对报告列表。` });
         return;
@@ -201,10 +383,11 @@ function WoundAiWorkspace({ wound, patientName }: { wound: WoundRecord; patientN
       ));
       setSavedNotice({ error: false, text: `已生成并保存至${target}「AI 报告」列表。` });
     } catch {
+      if (!isStillCurrent(requestWoundId)) return;
       setSavedNotice({ error: true, text: `${target}报告归档失败，请核对报告列表后重试。` });
     } finally {
       archiveLock.current = false;
-      setArchivingMsgId(null);
+      if (isStillCurrent(requestWoundId)) setArchivingMsgId(null);
     }
   };
 
@@ -306,6 +489,52 @@ function WoundAiWorkspace({ wound, patientName }: { wound: WoundRecord; patientN
                     </span>
                   </div>
                 </div>
+              </div>
+              <div className="space-y-1.5 pt-1 text-xs">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="text-ink-secondary shrink-0">AI 会话</span>
+                  {historySessions.length > 0 ? (
+                    <select
+                      aria-label="当前创面的 AI 会话"
+                      value={activeAiSessionId ?? ""}
+                      disabled={isStreaming || switchingSession}
+                      onChange={(e) => {
+                        const value = e.target.value;
+                        if (value === "") handleNewConversation();
+                        else handleSelectSession(Number(value));
+                      }}
+                      className="min-w-0 flex-1 px-2 py-1 rounded-lg bg-subtle border border-hairline text-ink-primary"
+                    >
+                      <option value="">新对话（未开始）</option>
+                      {activeAiSessionId !== null &&
+                      !historySessions.some((s) => s.id === activeAiSessionId) ? (
+                        <option value={activeAiSessionId}>当前会话 #{activeAiSessionId}</option>
+                      ) : null}
+                      {historySessions.map((s) => (
+                        <option key={s.id} value={s.id}>
+                          {s.title} · {formatFullDateTime(s.updatedAt)}
+                        </option>
+                      ))}
+                    </select>
+                  ) : (
+                    <span className="text-ink-secondary">
+                      {activeAiSessionId === null ? "新对话" : `会话 #${activeAiSessionId}`}
+                    </span>
+                  )}
+                  <Button size="xs" variant="outline" onClick={handleNewConversation}>
+                    新建对话
+                  </Button>
+                </div>
+                {historyState === "loading" ? (
+                  <p className="text-[11px] text-ink-secondary">正在加载该创面的历史会话…</p>
+                ) : historyState === "error" ? (
+                  <p role="alert" className="text-[11px] text-red-700">
+                    历史会话加载失败，当前仅显示新对话。
+                  </p>
+                ) : null}
+                {sessionNotice ? (
+                  <p role="alert" className="text-[11px] text-amber-800">{sessionNotice}</p>
+                ) : null}
               </div>
             </div>
           </aside>
@@ -413,9 +642,11 @@ function WoundAiWorkspace({ wound, patientName }: { wound: WoundRecord; patientN
                         <span>
                           {!hasEligibleStatus(msg)
                             ? "当前结果未通过核验或数据不足，暂不可归档为正式报告。"
-                            : msg.totalDurationMs == null
-                              ? "分析完成后可生成报告。"
-                              : `分析耗时 ${(msg.totalDurationMs / 1000).toFixed(1)} 秒`}
+                            : msg.totalDurationMs != null
+                              ? `分析耗时 ${(msg.totalDurationMs / 1000).toFixed(1)} 秒`
+                              : msg.serverMessageId != null
+                                ? "历史会话记录（重新提问后可生成报告）"
+                                : "分析完成后可生成报告。"}
                         </span>
                         <Button
                           size="xs"
@@ -459,7 +690,7 @@ function WoundAiWorkspace({ wound, patientName }: { wound: WoundRecord; patientN
                   <button
                     key={qp}
                     type="button"
-                    disabled={isStreaming}
+                    disabled={isStreaming || switchingSession}
                     onClick={() => void runAnalysis(qp)}
                     className="px-3 py-1 rounded-full bg-subtle hover:bg-brand-soft border border-hairline hover:border-brand/30 text-xs text-ink-primary transition-colors disabled:opacity-50"
                   >
@@ -472,11 +703,14 @@ function WoundAiWorkspace({ wound, patientName }: { wound: WoundRecord; patientN
                   type="text"
                   value={question}
                   onChange={(e) => setQuestion(e.target.value)}
-                  disabled={isStreaming}
+                  disabled={isStreaming || switchingSession}
                   placeholder={`向微酶智护 AI 提问关于 ${wound.woundCode} 的临床趋势、释药或愈合分析...`}
                   className="flex-1 px-3.5 py-2.5 rounded-xl bg-subtle/70 border border-hairline text-sm text-ink-primary focus:outline-none focus:border-brand"
                 />
-                <Button type="submit" disabled={isStreaming || !question.trim()}>
+                <Button
+                  type="submit"
+                  disabled={isStreaming || switchingSession || !question.trim()}
+                >
                   <Send className="w-4 h-4" />
                   <span>分析</span>
                 </Button>

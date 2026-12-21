@@ -3,23 +3,35 @@ import { streamAiAnalysis, type StreamAiCallbacks } from "@/api/service";
 
 type StreamHandlers = Partial<StreamAiCallbacks> & {
   onStart: () => void;
-  onError: () => void;
+  onError: (error: Error) => void;
 };
 
 export function useWoundAiStream(woundId: number) {
   const [isStreaming, setIsStreaming] = useState(false);
   const abortRef = useRef<AbortController | null>(null);
   const currentWoundId = useRef<number | null>(null);
+  // Monotonic token: a wound switch, unmount or cancel invalidates every in-flight event.
+  const generationRef = useRef(0);
 
   useLayoutEffect(() => {
     currentWoundId.current = woundId;
+    generationRef.current += 1;
     setIsStreaming(false);
     return () => {
+      generationRef.current += 1;
       currentWoundId.current = null;
       abortRef.current?.abort();
       abortRef.current = null;
     };
   }, [woundId]);
+
+  /** Safely stop the current stream; late events of that request are dropped for good. */
+  const cancelStream = () => {
+    generationRef.current += 1;
+    abortRef.current?.abort();
+    abortRef.current = null;
+    setIsStreaming(false);
+  };
 
   const runStream = async (
     params: Parameters<typeof streamAiAnalysis>[0],
@@ -29,10 +41,13 @@ export function useWoundAiStream(woundId: number) {
     if (currentWoundId.current !== requestWoundId || abortRef.current) return;
 
     const controller = new AbortController();
+    const reqGen = generationRef.current;
     abortRef.current = controller;
-    // Controller identity also rejects delayed events after switching away and back.
+    // A request stays current only for its own wound, generation and controller:
+    // switching A -> B -> A or cancelling drops every delayed event of the old request.
     const isCurrent = () =>
       currentWoundId.current === requestWoundId &&
+      generationRef.current === reqGen &&
       abortRef.current === controller &&
       !controller.signal.aborted;
 
@@ -64,17 +79,26 @@ export function useWoundAiStream(woundId: number) {
           onCitations: (citations) => {
             if (isCurrent() && receivedVerdict && !completed) handlers.onCitations?.(citations);
           },
-          onDone: (duration) => {
+          onDone: (duration, meta) => {
             if (!isCurrent() || !receivedVerdict || !hasContent || completed) return;
             completed = true;
-            handlers.onDone?.(duration);
+            handlers.onDone?.(duration, meta);
+          },
+          onError: (error) => {
+            if (!isCurrent() || completed) return;
+            completed = true;
+            handlers.onError(error);
           },
         },
         controller.signal,
       );
-      if (isCurrent() && !completed) handlers.onError();
-    } catch {
-      if (isCurrent() && !completed) handlers.onError();
+      if (isCurrent() && !completed) {
+        handlers.onError(new Error("分析流连接异常中断，请重试。"));
+      }
+    } catch (error) {
+      if (isCurrent() && !completed) {
+        handlers.onError(error instanceof Error ? error : new Error("分析未完成，请重试。"));
+      }
     } finally {
       if (isCurrent()) {
         abortRef.current = null;
@@ -83,5 +107,5 @@ export function useWoundAiStream(woundId: number) {
     }
   };
 
-  return { isStreaming, runStream };
+  return { isStreaming, runStream, cancelStream };
 }

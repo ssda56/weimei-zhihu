@@ -3,6 +3,8 @@ import { apiFetch } from "@/api/client";
 import {
   mapAiReport,
   mapAiText,
+  mapAiSession,
+  mapPipelineSteps,
   mapAlert,
   mapAuthUser,
   mapBackendChart,
@@ -26,6 +28,8 @@ import { buildAiDemoPayload, MOCK_RAG_SEARCH_HITS } from "@/api/mockData";
 import type {
   AiChartSpec,
   AiPipelineStep,
+  AiSessionRecord,
+  AiStreamDoneMeta,
   AiReport,
   AlertRecord,
   CareEvent,
@@ -757,18 +761,46 @@ export interface StreamAiCallbacks {
   onChunk: (accumulatedText: string) => void;
   onCharts: (charts: AiChartSpec[]) => void;
   onCitations: (citations: LiteratureCitation[]) => void;
-  onDone: (totalDurationMs: number) => void;
+  onDone: (totalDurationMs: number, meta?: AiStreamDoneMeta) => void;
   onError?: (error: Error) => void;
 }
 
-const STAGE_DESCRIPTIONS: Record<AiPipelineStep["key"], string> = {
-  intent: "识别分析问题",
-  parallel_evidence: "趋势分析、愈合评估与文献检索",
-  aggregate: "汇总监测事实与文献证据",
-  draft: "整理待核验内容",
-  verify: "核对数值、引用、证据、数据充分性与安全范围",
-  emit: "展示核验结果",
+/** The server refused a reused AI session because it does not belong to this wound. */
+export class AiSessionMismatchError extends Error {
+  readonly sessionMismatch = true;
+  constructor() {
+    super("当前对话与该创面不匹配，已开启新对话，请重新提问。");
+    this.name = "AiSessionMismatchError";
+  }
+}
+
+export function isAiSessionMismatch(error: unknown): boolean {
+  return error instanceof AiSessionMismatchError;
+}
+
+const positiveInt = (value: unknown) => {
+  const n = Number(value);
+  return Number.isInteger(n) && n > 0 ? n : undefined;
 };
+
+/**
+ * Historical AI sessions of ONE wound, newest first. Records of any other wound are dropped
+ * here as well as in the mapper, so a mixed list can never reach a wound-scoped view.
+ */
+export async function fetchAiSessionsApi(
+  woundId: number,
+  context: { woundCode: string; patientName: string },
+  signal?: AbortSignal,
+): Promise<AiSessionRecord[]> {
+  if (USE_MOCK_DATA) return [];
+  const rows = await apiFetch<Record<string, unknown>[]>(`/ai/sessions?wound_id=${woundId}`, {
+    token: currentToken(),
+    signal,
+  });
+  return rows
+    .map((row) => mapAiSession(row, { woundId, ...context }))
+    .filter((session) => session.woundId === woundId);
+}
 
 export async function streamAiAnalysis(
   params: {
@@ -778,6 +810,8 @@ export async function streamAiAnalysis(
     latestKinetics: KineticsAssessment | undefined;
     forcedStatus?: VerificationStatus;
     patientSafeMode?: boolean;
+    /** Reused only within the same wound; a positive integer is sent as ai_session_id. */
+    aiSessionId?: number | null;
   },
   callbacks: StreamAiCallbacks,
   signal?: AbortSignal,
@@ -794,10 +828,14 @@ export async function streamAiAnalysis(
       body: JSON.stringify({
         wound_id: params.wound.id,
         question: params.question,
+        ...(Number.isInteger(params.aiSessionId) && Number(params.aiSessionId) > 0
+          ? { ai_session_id: params.aiSessionId }
+          : {}),
       }),
       signal,
     });
     if (!resp.ok || !resp.body) {
+      if (resp.status === 409) throw new AiSessionMismatchError();
       throw new Error(`AI 分析请求失败 (${resp.status})`);
     }
 
@@ -807,12 +845,12 @@ export async function streamAiAnalysis(
     let latestSteps: AiPipelineStep[] = [];
 
     let terminal = false;
-    const fail = (message: string) => {
+    const failWith = (error: Error) => {
       terminal = true;
-      const error = new Error(message);
       if (!callbacks.onError) throw error;
       callbacks.onError(error);
     };
+    const fail = (message: string) => failWith(new Error(message));
     const handleSseBlock = (block: string) => {
       if (terminal) return;
       let eventName = "message";
@@ -828,13 +866,7 @@ export async function streamAiAnalysis(
       const rawData = JSON.parse(dataLines.join("\n")) as Record<string, unknown>;
 
       if (eventName === "stage" && Array.isArray(rawData.steps)) {
-        latestSteps = (rawData.steps as Record<string, unknown>[]).map((s) => ({
-          key: String(s.key) as AiPipelineStep["key"],
-          label: String(s.label ?? ""),
-          sublabel: STAGE_DESCRIPTIONS[s.key as AiPipelineStep["key"]] ?? "",
-          status: (String(s.status ?? "pending") as AiPipelineStep["status"]) || "pending",
-          durationMs: s.duration_ms ? Number(s.duration_ms) : undefined,
-        }));
+        latestSteps = mapPipelineSteps(rawData.steps);
         callbacks.onStage(latestSteps);
       } else if (eventName === "verification") {
         callbacks.onVerification(mapVerification(rawData));
@@ -847,7 +879,11 @@ export async function streamAiAnalysis(
           (rawData.citations as Record<string, unknown>[]).map(mapEvidenceToCitation),
         );
       } else if (eventName === "error") {
-        fail(String(rawData.message ?? "分析请求中断，请重试。"));
+        if (String(rawData.code ?? "") === "session_mismatch") {
+          failWith(new AiSessionMismatchError());
+        } else {
+          fail(String(rawData.message ?? "分析请求中断，请重试。"));
+        }
       } else if (eventName === "done") {
         terminal = true;
         if (latestSteps.length > 0) {
@@ -858,6 +894,10 @@ export async function streamAiAnalysis(
         }
         callbacks.onDone(
           Number(rawData.total_duration_ms ?? Math.round(performance.now() - start)),
+          {
+            aiSessionId: positiveInt(rawData.ai_session_id),
+            messageId: positiveInt(rawData.message_id),
+          },
         );
       }
     };

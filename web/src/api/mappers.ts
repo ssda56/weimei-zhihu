@@ -5,6 +5,9 @@
 import type {
   AiChartSeries,
   AiChartSpec,
+  AiMessage,
+  AiPipelineStep,
+  AiSessionRecord,
   AiReport,
   AlertRecord,
   AlertSeverity,
@@ -627,6 +630,116 @@ export function mapAiReport(raw: RawObj): AiReport {
     citations: rawCitations.map(mapEvidenceToCitation),
     modelUsed: asStr(raw.model_used, "微酶智护临床推理引擎 v1.0"),
     createdAt: asIso(raw.created_at),
+  };
+}
+
+const AI_STAGE_DESCRIPTIONS: Record<AiPipelineStep["key"], string> = {
+  intent: "识别分析问题",
+  parallel_evidence: "趋势分析、愈合评估与文献检索",
+  aggregate: "汇总监测事实与文献证据",
+  draft: "整理待核验内容",
+  verify: "核对数值、引用、证据、数据充分性与安全范围",
+  emit: "展示核验结果",
+};
+
+const PIPELINE_STEP_KEYS = new Set([
+  "intent",
+  "parallel_evidence",
+  "aggregate",
+  "draft",
+  "verify",
+  "emit",
+]);
+const PIPELINE_STEP_STATUSES = new Set(["pending", "running", "done", "warn", "error"]);
+
+/** Map a backend pipeline trace (SSE `stage` steps or persisted `pipeline_trace`). */
+export function mapPipelineSteps(raw: unknown): AiPipelineStep[] {
+  if (!Array.isArray(raw)) return [];
+  const steps: AiPipelineStep[] = [];
+  for (const item of raw as RawObj[]) {
+    const key = asStr(item.key);
+    const status = asStr(item.status, "pending");
+    if (!PIPELINE_STEP_KEYS.has(key)) continue;
+    steps.push({
+      key: key as AiPipelineStep["key"],
+      label: asStr(item.label),
+      sublabel:
+        AI_STAGE_DESCRIPTIONS[key as AiPipelineStep["key"]] ?? asStr(item.sublabel),
+      status: (PIPELINE_STEP_STATUSES.has(status)
+        ? status
+        : "pending") as AiPipelineStep["status"],
+      durationMs: item.duration_ms ? Number(item.duration_ms) : undefined,
+    });
+  }
+  return steps;
+}
+
+/**
+ * Map one persisted AI conversation session.
+ *
+ * Messages are tagged with the CURRENT wound context only when the server record itself
+ * belongs to that wound; a foreign session keeps its raw woundId and carries no messages,
+ * so it can never be rendered under another wound.
+ */
+export function mapAiSession(
+  raw: RawObj,
+  context: { woundId: number; woundCode: string; patientName: string },
+): AiSessionRecord {
+  const sessionId = asNum(raw.id);
+  const woundId = asOptNum(raw.wound_id);
+  const messages: AiMessage[] = [];
+  if (woundId === context.woundId) {
+    const rawMessages = Array.isArray(raw.messages) ? (raw.messages as RawObj[]) : [];
+    for (const item of rawMessages) {
+      const role = asStr(item.role);
+      const messageId = asNum(item.id);
+      // A turn never crosses sessions; anything unexpected is dropped instead of shown.
+      if (
+        !messageId ||
+        asNum(item.ai_session_id) !== sessionId ||
+        (role !== "user" && role !== "assistant")
+      ) {
+        continue;
+      }
+      const message: AiMessage = {
+        id: `hist-${sessionId}-${messageId}`,
+        role,
+        woundId: context.woundId,
+        woundCode: context.woundCode,
+        patientName: context.patientName,
+        createdAt: asIso(item.created_at),
+        content:
+          role === "user" ? asStr(item.content) : mapAiText(asStr(item.content)),
+        aiSessionId: sessionId,
+        serverMessageId: messageId,
+      };
+      if (role === "assistant") {
+        const verificationRaw = (item.verification as RawObj | undefined) ?? {};
+        message.verification = mapVerification({
+          ...verificationRaw,
+          // The persisted status column is authoritative over the nested snapshot.
+          status: asStr(item.verification_status) || asStr(verificationRaw.status),
+        });
+        message.pipelineSteps = mapPipelineSteps(item.pipeline_trace);
+        message.charts = Array.isArray(item.charts)
+          ? (item.charts as RawObj[]).map(mapBackendChart)
+          : [];
+        message.citations = Array.isArray(item.citations)
+          ? (item.citations as RawObj[]).map(mapEvidenceToCitation)
+          : [];
+        message.modelUsed = asStr(item.model_used) || undefined;
+      }
+      messages.push(message);
+    }
+  }
+  return {
+    id: sessionId,
+    userId: asNum(raw.user_id),
+    woundId,
+    title: asStr(raw.title, "临床辅助分析"),
+    createdAt: asIso(raw.created_at),
+    updatedAt: asIso(raw.updated_at),
+    messages,
   };
 }
 

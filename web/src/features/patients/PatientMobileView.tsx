@@ -1,7 +1,7 @@
 import { PatchLifecycleBadge } from "@/components/shared/PatchLifecycleBadge";
 import { useRouteWoundContext, WoundSelectionPrompt } from "@/components/shared/WoundRoute";
 import { ClinicalDataStatus } from "@/components/shared/ClinicalDataStatus";
-import { useMemo, useState, type FormEvent } from "react";
+import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { useNavigate } from "react-router-dom";
 import {
   BatteryCharging,
@@ -17,6 +17,7 @@ import {
   Watch,
 } from "lucide-react";
 import { useWoundAiStream } from "@/features/ai/useWoundAiStream";
+import { fetchAiSessionsApi, isAiSessionMismatch, USE_MOCK_DATA } from "@/api/service";
 import { CARE_EVENT_LABELS, type AiMessage, type PatientRecord, type WoundRecord } from "@/api/types";
 import { PatchLogoMark } from "@/components/brand/BrandMotifs";
 import { DataProvenanceBadge } from "@/components/shared/DataProvenanceBadge";
@@ -149,15 +150,64 @@ function PatientWoundView({
   const [aiInput, setAiInput] = useState("");
   const { isStreaming: aiBusy, runStream } = useWoundAiStream(wound.id);
   const context = { woundId: wound.id, woundCode: wound.woundCode, patientName: patient.name };
-  const [aiMessages, setAiMessages] = useState<AiMessage[]>([
-    {
-      ...context,
-      id: "pat-ai-welcome",
-      role: "assistant",
-      createdAt: new Date().toISOString(),
-      content: `您好，${patient.name}！我是微酶智护居家护理助手。我可以帮您解读今日监测数据与日常护理解答；**不替代医生诊断或开具处方**，如遇突发不适请直接点击「一键 SOS」。`,
-    },
-  ]);
+  const aiWelcome = (): AiMessage => ({
+    ...context,
+    id: "pat-ai-welcome",
+    role: "assistant",
+    createdAt: new Date().toISOString(),
+    content: `您好，${patient.name}！我是微酶智护居家护理助手。我可以帮您解读今日监测数据与日常护理解答；**不替代医生诊断或开具处方**，如遇突发不适请直接点击「一键 SOS」。`,
+  });
+  const [aiMessages, setAiMessages] = useState<AiMessage[]>([aiWelcome()]);
+  // Conversation session of THIS wound only; null until the first answer is persisted.
+  const [activeAiSessionId, setActiveAiSessionId] = useState<number | null>(null);
+  const [aiHistoryError, setAiHistoryError] = useState(false);
+  const [aiNotice, setAiNotice] = useState<string | null>(null);
+  const aiMessageSeqRef = useRef(0);
+  const aiMountedRef = useRef(true);
+  const aiWoundIdRef = useRef(wound.id);
+  const aiActionSeqRef = useRef(0);
+
+  useEffect(() => {
+    aiWoundIdRef.current = wound.id;
+  }, [wound.id]);
+
+  useEffect(() => {
+    aiMountedRef.current = true;
+    return () => {
+      aiMountedRef.current = false;
+    };
+  }, []);
+
+  // Mount: restore this wound's latest conversation. A late response can never land on
+  // another patient or wound (key remount + abort + wound re-check).
+  useEffect(() => {
+    if (USE_MOCK_DATA) return;
+    const seq = ++aiActionSeqRef.current;
+    const controller = new AbortController();
+    fetchAiSessionsApi(
+      wound.id,
+      { woundCode: wound.woundCode, patientName: patient.name },
+      controller.signal,
+    )
+      .then((list) => {
+        if (controller.signal.aborted || !aiMountedRef.current) return;
+        if (aiWoundIdRef.current !== wound.id || aiActionSeqRef.current !== seq) return;
+        const latestSession = list[0];
+        if (latestSession && latestSession.messages.length > 0) {
+          setAiMessages(latestSession.messages);
+          setActiveAiSessionId(latestSession.id);
+        }
+      })
+      .catch(() => {
+        if (controller.signal.aborted || !aiMountedRef.current) return;
+        if (aiWoundIdRef.current !== wound.id || aiActionSeqRef.current !== seq) return;
+        setAiHistoryError(true);
+      });
+    return () => {
+      aiActionSeqRef.current += 1;
+      controller.abort();
+    };
+  }, [wound.id, wound.woundCode, patient.name]);
 
   const provenance = resolveSessionProvenance(latestValid, device);
   const readingHint = sessionReadingHint(session, telemetry.readings);
@@ -196,26 +246,55 @@ function PatientWoundView({
   const askPatientAi = async (q: string) => {
     const clean = q.trim();
     if (!clean || aiBusy) return;
-    const aId = `pa-${aiMessages.length}`;
+    const requestWoundId = wound.id;
+    const stillCurrent = () => aiMountedRef.current && aiWoundIdRef.current === requestWoundId;
+    aiMessageSeqRef.current += 1;
+    const aId = `pa-${aiMessageSeqRef.current}`;
+    const uId = `pu-${aiMessageSeqRef.current}`;
     const updateAnswer = (patch: Partial<AiMessage>) =>
       setAiMessages((prev) => prev.map((m) =>
         m.id === aId && m.woundId === context.woundId ? { ...m, ...patch } : m,
       ));
     await runStream(
-      { question: clean, wound, latestReading: latestValid, latestKinetics, patientSafeMode: true },
+      {
+        question: clean,
+        wound,
+        latestReading: latestValid,
+        latestKinetics,
+        patientSafeMode: true,
+        aiSessionId: activeAiSessionId,
+      },
       {
         onStart: () => {
+          // A question makes a pending history restore obsolete.
+          aiActionSeqRef.current += 1;
           const base = { ...context, createdAt: new Date().toISOString() };
           setAiMessages((prev) => [
             ...prev,
-            { ...base, id: `pu-${prev.length}`, role: "user", content: clean },
+            { ...base, id: uId, role: "user", content: clean },
             { ...base, id: aId, role: "assistant", content: "" },
           ]);
           setAiInput("");
+          setAiNotice(null);
         },
         onVerification: (verification) => updateAnswer({ verification }),
         onChunk: (content) => updateAnswer({ content }),
-        onError: () => updateAnswer({ content: "分析未完成，请重试。", verification: undefined }),
+        onDone: (_totalDurationMs, meta) => {
+          if (!stillCurrent()) return;
+          const nextSessionId = meta?.aiSessionId;
+          if (nextSessionId) setActiveAiSessionId(nextSessionId);
+        },
+        onError: (error) => {
+          if (!stillCurrent()) return;
+          if (isAiSessionMismatch(error)) {
+            // Never reuse a refused session: start clean and tell the patient to ask again.
+            setActiveAiSessionId(null);
+            setAiMessages([aiWelcome()]);
+            setAiNotice("当前对话已失效，已为您开启新对话，请重新提问。");
+            return;
+          }
+          updateAnswer({ content: "分析未完成，请重试。", verification: undefined });
+        },
       },
     );
   };
@@ -564,6 +643,14 @@ function PatientWoundView({
               <ShieldCheck className="w-4 h-4 text-emerald-600 shrink-0" />
               <span>护理建议仅供参考，不能替代医生诊断或处方。</span>
             </div>
+            {aiHistoryError ? (
+              <p role="alert" className="text-[11px] text-amber-800">
+                历史对话加载失败，已为您开启新对话。
+              </p>
+            ) : null}
+            {aiNotice ? (
+              <p role="alert" className="text-[11px] text-amber-800">{aiNotice}</p>
+            ) : null}
 
             <div className="space-y-2.5 flex-1">
               {aiMessages.filter((msg) => msg.woundId === wound.id).map((msg) => (
