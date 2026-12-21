@@ -403,6 +403,27 @@ export interface AiMessage {
   pipelineSteps?: AiPipelineStep[];
   totalDurationMs?: number;
   modelUsed?: string;
+  /** Server-side AI conversation session this turn belongs to (never shared across wounds). */
+  aiSessionId?: number;
+  /** Persisted message id returned by the backend (history turns only). */
+  serverMessageId?: number;
+}
+
+/** Session identity returned by the SSE `done` event. */
+export interface AiStreamDoneMeta {
+  aiSessionId?: number;
+  messageId?: number;
+}
+
+/** One persisted AI conversation session of a single wound. */
+export interface AiSessionRecord {
+  id: number;
+  userId: number;
+  woundId: number | null;
+  title: string;
+  createdAt: string;
+  updatedAt: string;
+  messages: AiMessage[];
 }
 
 export interface AiReport {
