@@ -29,8 +29,12 @@ import {
   formatRelativeMinutes,
   getMetricSeverity,
   resolveQualityBadge,
-  resolveSourceProvenance,
 } from "@/lib/formatters";
+import {
+  resolveSessionProvenance,
+  selectSessionTelemetry,
+  sessionReadingHint,
+} from "@/lib/telemetrySelectors";
 import { useTelemetryStore } from "@/stores/telemetryStore";
 import { cn } from "@/lib/utils";
 
@@ -65,15 +69,17 @@ export function MultiPatientMonitor() {
       );
       const device = devices.find((d) => d.id === session?.deviceId);
       const patch = patches.find((p) => p.id === session?.patchId);
-      const readings = readingsByWound[wound.id] ?? [];
-      const latestValid = [...readings]
-        .reverse()
-        .find((r) => r.qualityStatus !== "INVALID");
-      const kineticsList = kineticsByWound[wound.id] ?? [];
-      const latestKinetics = kineticsList[kineticsList.length - 1];
-      const riskScore = latestKinetics?.riskScore ?? 30;
-      const sparklineRos = readings.slice(-16).map((r) => r.rosUmol);
-      const provenance = resolveSourceProvenance(latestValid?.dataSource, device);
+      const telemetry = selectSessionTelemetry(
+        readingsByWound[wound.id] ?? [],
+        kineticsByWound[wound.id] ?? [],
+        session?.id,
+      );
+      const latestValid = telemetry.latestReading;
+      const latestKinetics = telemetry.latestKinetics;
+      // No kinetics (e.g. a freshly replaced patch) means no score: never a made-up default.
+      const riskScore = latestKinetics?.riskScore;
+      const sparklineRos = telemetry.readings.slice(-16).map((r) => r.rosUmol);
+      const provenance = resolveSessionProvenance(latestValid, device);
       const qualityBadge = resolveQualityBadge(latestValid?.qualityStatus);
 
       return {
@@ -88,6 +94,7 @@ export function MultiPatientMonitor() {
         sparklineRos,
         provenance,
         qualityBadge,
+        readingHint: sessionReadingHint(session, telemetry.readings),
       };
     });
   }, [wounds, patients, sessions, devices, patches, readingsByWound, kineticsByWound]);
@@ -95,7 +102,7 @@ export function MultiPatientMonitor() {
   // Compute live risk_score DESC order
   const liveRiskOrder = useMemo(() => {
     return [...rows]
-      .sort((a, b) => b.riskScore - a.riskScore)
+      .sort((a, b) => (b.riskScore ?? -1) - (a.riskScore ?? -1))
       .map((r) => r.wound.id);
   }, [rows]);
 
@@ -159,7 +166,7 @@ export function MultiPatientMonitor() {
   }, [rows, frozenOrder, typeFilter, stageFilter, sourceFilter]);
 
   // Top 4 KPI summary counts
-  const highAttentionCount = rows.filter((r) => r.riskScore >= 70).length;
+  const highAttentionCount = rows.filter((r) => (r.riskScore ?? -1) >= 70).length;
   const onlineDevicesCount = devices.filter((d) => d.isOnline).length;
   const pendingAlertsCount = alerts.filter((a) => a.status !== "RESOLVED").length;
 
@@ -167,7 +174,13 @@ export function MultiPatientMonitor() {
     navigate(`/clinician/wounds/${woundId}`);
   };
 
-  const getAttentionStyle = (risk: number) => {
+  const getAttentionStyle = (risk: number | undefined) => {
+    if (risk === undefined) {
+      return {
+        label: "暂无评分",
+        cls: "bg-slate-100 text-slate-500 border-slate-200",
+      };
+    }
     if (risk >= 70) {
       return {
         label: "重点关注",
@@ -389,7 +402,13 @@ export function MultiPatientMonitor() {
                           {item.patient?.patientCode}
                         </span>
                       </div>
-                      <DataProvenanceBadge kind={item.provenance} />
+                      {item.provenance ? (
+                        <DataProvenanceBadge kind={item.provenance} />
+                      ) : (
+                        <span className="text-[11px] text-ink-secondary whitespace-nowrap">
+                          {item.readingHint}
+                        </span>
+                      )}
                     </div>
 
                     {/* Subheader: Wound site + Attention level */}
@@ -407,7 +426,8 @@ export function MultiPatientMonitor() {
                             attn.cls,
                           )}
                         >
-                          {attn.label} · {item.riskScore}
+                          {attn.label}
+                          {item.riskScore === undefined ? "" : ` · ${item.riskScore}`}
                         </span>
                       </div>
                     </div>
@@ -539,7 +559,8 @@ export function MultiPatientMonitor() {
                                 attn.cls,
                               )}
                             >
-                              {attn.label} · {item.riskScore}
+                              {attn.label}
+                              {item.riskScore === undefined ? "" : ` · ${item.riskScore}`}
                             </span>
                           </td>
                           <td className="py-3 px-3 font-semibold tabular-nums">
@@ -566,7 +587,13 @@ export function MultiPatientMonitor() {
                           </td>
                           <td className="py-3 px-4">
                             <div className="flex items-center gap-1 flex-wrap">
-                              <DataProvenanceBadge kind={item.provenance} />
+                              {item.provenance ? (
+                                <DataProvenanceBadge kind={item.provenance} />
+                              ) : (
+                                <span className="text-[11px] text-ink-secondary whitespace-nowrap">
+                                  {item.readingHint}
+                                </span>
+                              )}
                               {item.qualityBadge ? (
                                 <DataProvenanceBadge kind={item.qualityBadge} />
                               ) : null}

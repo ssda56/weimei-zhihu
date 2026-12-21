@@ -28,8 +28,12 @@ import {
   formatDateOnly,
   formatFullDateTime,
   getMetricSeverity,
-  resolveSourceProvenance,
 } from "@/lib/formatters";
+import {
+  resolveSessionProvenance,
+  selectSessionTelemetry,
+  sessionReadingHint,
+} from "@/lib/telemetrySelectors";
 import { useAuthStore } from "@/stores/authStore";
 import { useTelemetryStore } from "@/stores/telemetryStore";
 import { useUiStore } from "@/stores/uiStore";
@@ -118,13 +122,17 @@ function PatientWoundView({
   const device = devices.find((d) => d.id === session?.deviceId);
   const patch = patches.find((p) => p.id === session?.patchId);
 
-  const readings = readingsByWound[wound.id] ?? [];
-  const latestValid = useMemo(
-    () => [...readings].reverse().find((r) => r.qualityStatus !== "INVALID"),
-    [readings],
+  const telemetry = useMemo(
+    () =>
+      selectSessionTelemetry(
+        readingsByWound[wound.id] ?? [],
+        kineticsByWound[wound.id] ?? [],
+        session?.id,
+      ),
+    [readingsByWound, kineticsByWound, wound.id, session?.id],
   );
-  const kinetics = kineticsByWound[wound.id] ?? [];
-  const latestKinetics = kinetics[kinetics.length - 1];
+  const latestValid = telemetry.latestReading;
+  const latestKinetics = telemetry.latestKinetics;
   const measurements = measurementsByWound[wound.id] ?? [];
   const latestMeasurement = measurements[measurements.length - 1];
   const careEvents = careEventsByWound[wound.id] ?? [];
@@ -151,7 +159,8 @@ function PatientWoundView({
     },
   ]);
 
-  const provenance = resolveSourceProvenance(latestValid?.dataSource, device);
+  const provenance = resolveSessionProvenance(latestValid, device);
+  const readingHint = sessionReadingHint(session, telemetry.readings);
   const areaDeltaPct = latestMeasurement
     ? (
         ((latestMeasurement.areaCm2 - wound.initialAreaCm2) /
@@ -227,7 +236,11 @@ function PatientWoundView({
           </div>
         </div>
         <div className="flex items-center gap-1.5">
-          <DataProvenanceBadge kind={provenance} />
+          {provenance ? (
+            <DataProvenanceBadge kind={provenance} />
+          ) : (
+            <span className="text-[11px] text-ink-secondary whitespace-nowrap">{readingHint}</span>
+          )}
           {!isDoctorPreview ? (
             <button
               type="button"
@@ -339,7 +352,11 @@ function PatientWoundView({
             <section className="space-y-2">
               <div className="flex items-center justify-between px-0.5">
                 <h3 className="text-xs font-bold text-ink-primary">今日微环境状态</h3>
-                <DataProvenanceBadge kind={provenance} />
+                {provenance ? (
+                  <DataProvenanceBadge kind={provenance} />
+                ) : (
+                  <span className="text-[11px] text-ink-secondary">{readingHint}</span>
+                )}
               </div>
               <div className="grid grid-cols-2 gap-2">
                 {(
@@ -393,8 +410,17 @@ function PatientWoundView({
                     <div className="text-[11px] text-ink-secondary">
                       创面渗出液湿润度 / 电导率
                     </div>
-                    <div className="text-[10px] text-emerald-700 font-medium mt-0.5">
-                      湿润平衡处于参考范围，继续保持边缘干燥
+                    <div
+                      className={cn(
+                        "text-[10px] font-medium mt-0.5",
+                        latestValid?.humidityPct != null && latestValid?.conductivityMs != null
+                          ? "text-emerald-700"
+                          : "text-ink-secondary",
+                      )}
+                    >
+                      {latestValid?.humidityPct != null && latestValid?.conductivityMs != null
+                        ? "湿润平衡处于参考范围，继续保持边缘干燥"
+                        : "暂无有效读数"}
                     </div>
                   </div>
                   <div className="text-right tabular-nums text-xs font-bold text-ink-primary shrink-0">

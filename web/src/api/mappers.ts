@@ -162,6 +162,9 @@ export function mapSession(raw: RawObj): MonitoringSession {
     patchId: asNum(raw.patch_id),
     status: raw.status,
     ...mapPatchSnapshot(raw),
+    // Absent serials stay null so callers fall back to the patch inventory instead of "".
+    patchSn: asStr(raw.patch_sn).trim() || null,
+    deviceUid: asStr(raw.device_uid).trim() || null,
     endedAt: asOptIso(raw.ended_at),
     endReason: raw.end_reason ? (asStr(raw.end_reason) as MonitoringSession["endReason"]) : null,
     cumulativeLacsReleasePct: asNum(raw.cumulative_lacs_release_pct, 0),

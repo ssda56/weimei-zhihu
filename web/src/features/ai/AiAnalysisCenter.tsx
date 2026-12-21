@@ -26,7 +26,11 @@ import { AiPipelineTracker } from "@/features/ai/AiPipelineTracker";
 import { CitationDrawer } from "@/features/ai/CitationDrawer";
 import { RagKnowledgeTab } from "@/features/ai/RagKnowledgeTab";
 import { VerificationBanner } from "@/features/ai/VerificationBanner";
-import { resolveSourceProvenance } from "@/lib/formatters";
+import {
+  resolveSessionProvenance,
+  selectSessionTelemetry,
+  sessionReadingHint,
+} from "@/lib/telemetrySelectors";
 import { useTelemetryStore } from "@/stores/telemetryStore";
 import { useUiStore } from "@/stores/uiStore";
 import { useWoundAiStream } from "@/features/ai/useWoundAiStream";
@@ -79,13 +83,19 @@ function WoundAiWorkspace({ wound, patientName }: { wound: WoundRecord; patientN
     (s) => s.woundId === wound.id && s.status === "ACTIVE",
   );
   const device = devices.find((d) => d.id === activeSession?.deviceId);
-  const readings = readingsByWound[wound.id] ?? [];
-  const latestValid = useMemo(
-    () => [...readings].reverse().find((r) => r.qualityStatus !== "INVALID"),
-    [readings],
+  const telemetry = useMemo(
+    () =>
+      selectSessionTelemetry(
+        readingsByWound[wound.id] ?? [],
+        kineticsByWound[wound.id] ?? [],
+        activeSession?.id,
+      ),
+    [readingsByWound, kineticsByWound, wound.id, activeSession?.id],
   );
-  const kinetics = kineticsByWound[wound.id] ?? [];
-  const latestKinetics = kinetics[kinetics.length - 1];
+  const latestValid = telemetry.latestReading;
+  const latestKinetics = telemetry.latestKinetics;
+  const provenance = resolveSessionProvenance(latestValid, device);
+  const readingHint = sessionReadingHint(activeSession, telemetry.readings);
 
   const [activeTab, setActiveTab] = useState<CenterTab>("workspace");
   const [question, setQuestion] = useState("");
@@ -254,9 +264,11 @@ function WoundAiWorkspace({ wound, patientName }: { wound: WoundRecord; patientN
                 <h3 className="text-sm font-semibold text-ink-primary">
                   当前授权临床上下文
                 </h3>
-                <DataProvenanceBadge
-                  kind={resolveSourceProvenance(latestValid?.dataSource, device)}
-                />
+                {provenance ? (
+                  <DataProvenanceBadge kind={provenance} />
+                ) : (
+                  <span className="text-[11px] text-ink-secondary">{readingHint}</span>
+                )}
               </div>
 
               <div className="rounded-xl bg-subtle/70 border border-hairline p-3 text-xs space-y-1">

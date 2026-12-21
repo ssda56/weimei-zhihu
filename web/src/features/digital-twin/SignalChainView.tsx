@@ -5,20 +5,30 @@ import type { DeviceRecord, SensorReading } from "@/api/types";
 import { DataProvenanceBadge } from "@/components/shared/DataProvenanceBadge";
 import { EChartCard } from "@/components/shared/EChartCard";
 import { formatMetricValue, METRIC_REGISTRY } from "@/config/metrics";
-import { formatShortTime, resolveQualityBadge, resolveSourceProvenance } from "@/lib/formatters";
+import { formatShortTime, resolveQualityBadge } from "@/lib/formatters";
+import {
+  getLatestValidReading,
+  resolveSessionProvenance,
+} from "@/lib/telemetrySelectors";
 import { cn } from "@/lib/utils";
 
 export function SignalChainView({
   readings,
   device,
   theme = "light",
+  hint = null,
+  sessionKey,
 }: {
   readings: SensorReading[];
   device: DeviceRecord | undefined;
   theme?: "light" | "roadshow-dark";
+  /** Honest hint shown while the session has no reading yet. */
+  hint?: string | null;
+  /** Bound monitoring session id; resets chart zoom pause when the patch changes. */
+  sessionKey?: number;
 }) {
-  const latest = [...readings].reverse().find((r) => r.qualityStatus !== "INVALID");
-  const provenance = resolveSourceProvenance(latest?.dataSource, device);
+  const latest = getLatestValidReading(readings);
+  const provenance = resolveSessionProvenance(latest, device);
 
   const kalmanOption: EChartsOption = useMemo(() => {
     const slice = readings.slice(-24);
@@ -172,7 +182,11 @@ export function SignalChainView({
             </h3>
           </div>
           <div className="flex items-center gap-1.5">
-            <DataProvenanceBadge kind={provenance} theme={theme} />
+            {provenance ? (
+              <DataProvenanceBadge kind={provenance} theme={theme} />
+            ) : (
+              <span className="text-[11px] text-ink-secondary whitespace-nowrap">{hint}</span>
+            )}
             {resolveQualityBadge(latest?.qualityStatus) ? (
               <DataProvenanceBadge
                 kind={resolveQualityBadge(latest?.qualityStatus)!}
@@ -225,6 +239,8 @@ export function SignalChainView({
             option={kalmanOption}
             height={240}
             provenance={provenance}
+            provenanceHint={hint}
+            sessionKey={sessionKey}
             exportUnits="ROS(μmol/L)"
             theme={theme}
           />
@@ -235,6 +251,8 @@ export function SignalChainView({
             option={batteryOption}
             height={165}
             provenance={provenance}
+            provenanceHint={hint}
+            sessionKey={sessionKey}
             exportUnits="SOC(%), mV"
             theme={theme}
             compact

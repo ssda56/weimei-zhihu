@@ -12,13 +12,17 @@ import {
   fetchActivePatchSessionsApi,
   fetchBootstrapData,
   fetchCareEventsApi,
+  fetchSessionReadingsApi,
+  fetchWoundSessionsApi,
   injectSimulatorApi,
+  isMissingSessionsRoute,
   toggleSimulatorStreamApi,
   triggerSosApi,
   updateAlertStatusApi,
   USE_MOCK_DATA,
 } from "@/api/service";
 import { useUiStore } from "@/stores/uiStore";
+import { filterReadingsBySessionAndProvenance } from "@/lib/telemetrySelectors";
 import {
   generateInitialAiReports,
   generateInitialSeries,
@@ -146,6 +150,12 @@ interface TelemetryState {
   sessions: MonitoringSession[];
   readingsByWound: Record<number, SensorReading[]>;
   kineticsByWound: Record<number, KineticsAssessment[]>;
+  /** Per-session caches (the only source of truth); the *ByWound maps mirror each wound's ACTIVE session. */
+  readingsBySession: Record<number, SensorReading[]>;
+  kineticsBySession: Record<number, KineticsAssessment[]>;
+  historyStatusBySession: Record<number, "loading" | "ready" | "error">;
+  /** False when the backend does not expose GET /wounds/{id}/sessions yet. */
+  sessionHistoryAvailable: boolean;
   measurementsByWound: Record<number, WoundMeasurement[]>;
   careEventsByWound: Record<number, CareEvent[]>;
   aiReportsByWound: Record<number, AiReport[]>;
@@ -186,6 +196,8 @@ interface TelemetryState {
     },
   ) => Promise<void>;
   refreshActiveSessions: () => Promise<void>;
+  refreshWoundSessions: (woundId: number) => Promise<void>;
+  loadSessionHistory: (woundId: number, sessionId: number, force?: boolean) => Promise<void>;
   replacePatchSession: (woundId: number, patchId: number, detail?: string) => Promise<void>;
   refreshPatchEvents: (woundId: number, sessionId: number) => Promise<void>;
   addAiReport: (woundId: number, report: AiReport) => void;
@@ -193,6 +205,14 @@ interface TelemetryState {
 
 function initialClinicalData() {
   const seed = USE_MOCK_DATA ? generateInitialSeries() : null;
+  const readingsBySession: Record<number, SensorReading[]> = {};
+  const kineticsBySession: Record<number, KineticsAssessment[]> = {};
+  for (const list of Object.values(seed?.readingsByWound ?? {})) {
+    for (const r of list) (readingsBySession[r.sessionId] ??= []).push(r);
+  }
+  for (const list of Object.values(seed?.kineticsByWound ?? {})) {
+    for (const k of list) (kineticsBySession[k.sessionId] ??= []).push(k);
+  }
   return {
     hydrated: USE_MOCK_DATA,
     hydrating: false,
@@ -208,6 +228,10 @@ function initialClinicalData() {
     sessions: USE_MOCK_DATA ? INITIAL_SESSIONS : [],
     readingsByWound: seed?.readingsByWound ?? {},
     kineticsByWound: seed?.kineticsByWound ?? {},
+    readingsBySession,
+    kineticsBySession,
+    historyStatusBySession: {},
+    sessionHistoryAvailable: true,
     measurementsByWound: USE_MOCK_DATA ? INITIAL_MEASUREMENTS : {},
     careEventsByWound: USE_MOCK_DATA ? INITIAL_CARE_EVENTS : {},
     aiReportsByWound: seed ? generateInitialAiReports(seed.readingsByWound, seed.kineticsByWound) : {},
@@ -228,6 +252,9 @@ let nextMeasurementId = 1500;
 let activeWs: WebSocket | null = null;
 let wsPingTimer: number | null = null;
 
+// In-flight history loads, keyed by load version + wound + session (one request per session).
+const historyLoads = new Map<string, Promise<void>>();
+
 // HTTP and WebSocket may deliver the same persisted observation in either order.
 function appendReading(
   state: TelemetryState,
@@ -235,37 +262,47 @@ function appendReading(
   mapped: ReturnType<typeof mapReading>,
   deviceUid: string,
 ): Partial<TelemetryState> {
-  if (!state.wounds.some((w) => w.id === wid) || !mapped.reading.id) return state;
-  const prevList = state.readingsByWound[wid] ?? [];
-  if (prevList.some((r) => r.id === mapped.reading.id)) return state;
-  const prevKin = state.kineticsByWound[wid] ?? [];
-  const nextKinList = mapped.kinetics ? [...prevKin.slice(-119), mapped.kinetics] : prevKin;
-  const hexEntry: HexFrameLogEntry | null = mapped.reading.rawHexFrame
+  const { reading, kinetics } = mapped;
+  if (!state.wounds.some((w) => w.id === wid) || !reading.id || !reading.sessionId) return state;
+  const sid = reading.sessionId;
+  // The frame's session must belong to the announced wound; anything else is not trusted.
+  if (!state.sessions.some((s) => s.id === sid && s.woundId === wid)) return state;
+  const prevList = state.readingsBySession[sid] ?? [];
+  if (prevList.some((r) => r.id === reading.id)) return state;
+  const prevKin = state.kineticsBySession[sid] ?? [];
+  const nextList = [...prevList.slice(-119), reading];
+  const nextKinList = kinetics ? [...prevKin.slice(-119), kinetics] : prevKin;
+  // A frame is live only for the wound's current patch; a late frame of a closed session
+  // stays in that session's own cache and never touches the live view.
+  const isActive = state.sessions.some(
+    (s) => s.id === sid && s.woundId === wid && s.status === "ACTIVE",
+  );
+  const authoritativeReading =
+    reading.qualityStatus !== "INVALID" &&
+    filterReadingsBySessionAndProvenance(nextList, sid).some((r) => r.id === reading.id);
+  const hexEntry: HexFrameLogEntry | null = isActive && reading.rawHexFrame
     ? {
-        id: `hex-${mapped.reading.id}`,
+        id: `hex-${reading.id}`,
         woundId: wid,
-        timestamp: mapped.reading.recordedAt,
+        timestamp: reading.recordedAt,
         deviceUid,
-        seqNo: mapped.reading.seqNo,
-        hexFrame: mapped.reading.rawHexFrame,
+        seqNo: reading.seqNo,
+        hexFrame: reading.rawHexFrame,
         crcValid: true,
         dedupStatus: "ACCEPTED",
-        qualityStatus: mapped.reading.qualityStatus,
-        summary: `pH ${mapped.reading.phValue?.toFixed(2) ?? "--"} | ROS ${mapped.reading.rosUmol?.toFixed(1) ?? "--"}`,
+        qualityStatus: reading.qualityStatus,
+        summary: `pH ${reading.phValue?.toFixed(2) ?? "--"} | ROS ${reading.rosUmol?.toFixed(1) ?? "--"}`,
       }
     : null;
   return {
-    readingsByWound: {
-      ...state.readingsByWound,
-      [wid]: [...prevList.slice(-119), mapped.reading],
-    },
-    kineticsByWound: {
-      ...state.kineticsByWound,
-      [wid]: nextKinList,
-    },
-    wounds: mapped.kinetics
+    readingsBySession: { ...state.readingsBySession, [sid]: nextList },
+    kineticsBySession: { ...state.kineticsBySession, [sid]: nextKinList },
+    readingsByWound: isActive ? { ...state.readingsByWound, [wid]: nextList } : state.readingsByWound,
+    kineticsByWound: isActive ? { ...state.kineticsByWound, [wid]: nextKinList } : state.kineticsByWound,
+    // The wound stage follows only kinetics that the live view actually shows.
+    wounds: isActive && kinetics && authoritativeReading
       ? state.wounds.map((w) =>
-          w.id === wid ? { ...w, currentStage: mapped.kinetics!.woundStage } : w,
+          w.id === wid ? { ...w, currentStage: kinetics.woundStage } : w,
         )
       : state.wounds,
     hexLogs: hexEntry ? [hexEntry, ...state.hexLogs].slice(0, 40) : state.hexLogs,
@@ -289,6 +326,8 @@ function mergeActiveSession(
     !state.wounds.some((w) => w.id === woundId)
   )
     return {};
+  // A session the server already closed never reopens (stale frame or replayed response).
+  if (state.sessions.some((s) => s.id === id && s.status === "CLOSED")) return {};
   const old = state.sessions.find((s) => s.woundId === woundId && s.status === "ACTIVE");
   // Ignore a delayed HTTP response or replayed frame from an earlier rotation.
   if (
@@ -320,22 +359,23 @@ function mergeActiveSession(
           ],
         }
       : state.careEventsByWound;
+  const sessions = [
+    ...state.sessions
+      .filter((s) => s.id !== id)
+      .map((s) =>
+        s.id === old?.id
+          ? {
+              ...s,
+              status: "CLOSED" as const,
+              endedAt: session.startedAt,
+              endReason: "PATCH_CHANGE" as const,
+            }
+          : s,
+      ),
+    session,
+  ];
   return {
-    sessions: [
-      ...state.sessions
-        .filter((s) => s.id !== id)
-        .map((s) =>
-          s.id === old?.id
-            ? {
-                ...s,
-                status: "CLOSED" as const,
-                endedAt: session.startedAt,
-                endReason: "PATCH_CHANGE" as const,
-              }
-            : s,
-        ),
-      session,
-    ],
+    sessions,
     patches: [
       ...state.patches
         .filter((p) => p.id !== patchId)
@@ -343,8 +383,90 @@ function mergeActiveSession(
       { ...patch, status: "IN_USE" },
     ],
     careEventsByWound,
+    // A new patch starts from its own (empty) cache and never inherits the old patch's readings.
+    ...(old?.id !== id ? liveViewFor(state, woundId, sessions) : {}),
     liveTick: state.liveTick + 1,
   };
+}
+
+// The live view of a wound is exactly its ACTIVE session's cache (empty for a new patch).
+function liveViewFor(state: TelemetryState, woundId: number, sessions: MonitoringSession[]) {
+  const active = sessions.find((s) => s.woundId === woundId && s.status === "ACTIVE");
+  return {
+    readingsByWound: {
+      ...state.readingsByWound,
+      [woundId]: active ? state.readingsBySession[active.id] ?? [] : [],
+    },
+    kineticsByWound: {
+      ...state.kineticsByWound,
+      [woundId]: active ? state.kineticsBySession[active.id] ?? [] : [],
+    },
+  };
+}
+
+// Merge a server session list without ever reviving a closed session or leaving two ACTIVE ones.
+function mergeServerSessions(
+  current: MonitoringSession[],
+  incoming: MonitoringSession[],
+): MonitoringSession[] {
+  const byId = new Map(current.map((s) => [s.id, s]));
+  for (const next of incoming) {
+    const prev = byId.get(next.id);
+    if (prev?.status === "CLOSED" && next.status === "ACTIVE") continue;
+    // An older snapshot (out-of-order response) must not roll back countdown or cumulative release.
+    if (
+      prev?.status === "ACTIVE" &&
+      next.status === "ACTIVE" &&
+      prev.serverTime &&
+      next.serverTime &&
+      Date.parse(next.serverTime) < Date.parse(prev.serverTime)
+    ) {
+      continue;
+    }
+    byId.set(
+      next.id,
+      prev
+        ? {
+            ...prev,
+            ...next,
+            patchSn: next.patchSn ?? prev.patchSn,
+            deviceUid: next.deviceUid ?? prev.deviceUid,
+          }
+        : next,
+    );
+  }
+  const merged = [...byId.values()];
+  const newestActive = new Map<number, MonitoringSession>();
+  for (const s of merged) {
+    const top = newestActive.get(s.woundId);
+    if (s.status === "ACTIVE" && (!top || s.id > top.id)) newestActive.set(s.woundId, s);
+  }
+  return merged.map((s) => {
+    const top = newestActive.get(s.woundId);
+    if (s.status !== "ACTIVE" || !top || top.id === s.id) return s;
+    return {
+      ...s,
+      status: "CLOSED" as const,
+      endedAt: top.startedAt,
+      endReason: "PATCH_CHANGE" as const,
+    };
+  });
+}
+
+// Merge by id and restore chronological order, so a late REST response never drops newer WS frames.
+function mergeTelemetry<T extends { id: number }>(
+  existing: T[],
+  incoming: T[],
+  timeOf: (item: T) => string,
+): T[] {
+  const byId = new Map<number, T>();
+  for (const item of existing) byId.set(item.id, item);
+  for (const item of incoming) byId.set(item.id, item);
+  const time = (item: T) => {
+    const parsed = Date.parse(timeOf(item));
+    return Number.isFinite(parsed) ? parsed : 0;
+  };
+  return [...byId.values()].sort((a, b) => time(a) - time(b) || a.id - b.id);
 }
 
 export const useTelemetryStore = create<TelemetryState>((set, get) => ({
@@ -353,6 +475,7 @@ export const useTelemetryStore = create<TelemetryState>((set, get) => ({
 
   resetClinicalData: () => {
     loadVersion++;
+    historyLoads.clear();
     get().disconnectWebSocket();
     set(initialClinicalData());
     useUiStore.setState({ selectedWoundId: 0, alertSheetOpen: false });
@@ -464,6 +587,8 @@ export const useTelemetryStore = create<TelemetryState>((set, get) => ({
                   ...(msg.data.care_event as Record<string, unknown>),
                 }) : undefined;
             set(state => mergeActiveSession(state, session, patch, event));
+            // The frame carries only the new session; pull the list so the closed one gets its server record.
+            void get().refreshWoundSessions(wound.id).catch(() => undefined);
           } else if (msg.event === "telemetry" && msg.wound_id) {
             const wid = Number(msg.wound_id);
             const rawReading = (msg.data.reading as Record<string, unknown> | undefined) ?? msg.data;
@@ -533,6 +658,8 @@ export const useTelemetryStore = create<TelemetryState>((set, get) => ({
     const state = get();
     const nextReadings = { ...state.readingsByWound };
     const nextKinetics = { ...state.kineticsByWound };
+    const nextSessionReadings = { ...state.readingsBySession };
+    const nextSessionKinetics = { ...state.kineticsBySession };
     const nextHexLogs = [...state.hexLogs];
 
     for (const wound of state.wounds) {
@@ -630,6 +757,8 @@ export const useTelemetryStore = create<TelemetryState>((set, get) => ({
 
       nextReadings[wound.id] = [...list.slice(-71), reading];
       nextKinetics[wound.id] = [...(nextKinetics[wound.id] ?? []).slice(-71), assessment];
+      nextSessionReadings[session.id] = [...(nextSessionReadings[session.id] ?? []).slice(-71), reading];
+      nextSessionKinetics[session.id] = [...(nextSessionKinetics[session.id] ?? []).slice(-71), assessment];
 
       if (wound.id === 201 || wound.id === 202) {
         nextHexLogs.unshift({
@@ -650,6 +779,8 @@ export const useTelemetryStore = create<TelemetryState>((set, get) => ({
     set({
       readingsByWound: nextReadings,
       kineticsByWound: nextKinetics,
+      readingsBySession: nextSessionReadings,
+      kineticsBySession: nextSessionKinetics,
       hexLogs: nextHexLogs.slice(0, 40),
       liveTick: state.liveTick + 1,
     });
@@ -830,6 +961,14 @@ export const useTelemetryStore = create<TelemetryState>((set, get) => ({
         ...state.kineticsByWound,
         [wound.id]: [...(state.kineticsByWound[wound.id] ?? []).slice(-71), assessment],
       },
+      readingsBySession: {
+        ...state.readingsBySession,
+        [session.id]: [...(state.readingsBySession[session.id] ?? []).slice(-71), reading],
+      },
+      kineticsBySession: {
+        ...state.kineticsBySession,
+        [session.id]: [...(state.kineticsBySession[session.id] ?? []).slice(-71), assessment],
+      },
       wounds: state.wounds.map((w) =>
         w.id === wound.id ? { ...w, currentStage: kin.woundStage } : w,
       ),
@@ -988,6 +1127,8 @@ export const useTelemetryStore = create<TelemetryState>((set, get) => ({
       if (version !== loadVersion || !get().sessions.some(s => s.id === session.id && s.status === "ACTIVE")) return;
       set(state => ({ careEventsByWound: { ...state.careEventsByWound, [session.woundId]: events } }));
     }));
+    // Sync the full list (with the server's CLOSED record of the replaced patch) for rotated wounds.
+    await Promise.all(changed.map(session => get().refreshWoundSessions(session.woundId)));
   },
 
   replacePatchSession: async (woundId, patchId, detail) => {
@@ -1022,6 +1163,92 @@ export const useTelemetryStore = create<TelemetryState>((set, get) => ({
     set((state) => ({
       careEventsByWound: { ...state.careEventsByWound, [woundId]: events },
     }));
+  },
+
+  refreshWoundSessions: async (woundId) => {
+    if (USE_MOCK_DATA) return;
+    const version = loadVersion;
+    let listed: MonitoringSession[];
+    try {
+      listed = await fetchWoundSessionsApi(woundId);
+    } catch (error) {
+      if (!isMissingSessionsRoute(error)) throw error;
+      if (version === loadVersion) set({ sessionHistoryAvailable: false });
+      return;
+    }
+    if (version !== loadVersion) return;
+    if (listed.some((s) => s.woundId !== woundId)) throw new Error("会话与创面归属不一致");
+    set((state) => {
+      if (!state.wounds.some((w) => w.id === woundId)) return state;
+      const sessions = mergeServerSessions(state.sessions, listed);
+      return {
+        ...state,
+        sessions,
+        sessionHistoryAvailable: true,
+        ...liveViewFor(state, woundId, sessions),
+        liveTick: state.liveTick + 1,
+      };
+    });
+  },
+
+  loadSessionHistory: async (woundId, sessionId, force = false) => {
+    const version = loadVersion;
+    if (!get().sessions.some((s) => s.id === sessionId && s.woundId === woundId)) return;
+    if (USE_MOCK_DATA) {
+      set((state) => ({
+        historyStatusBySession: { ...state.historyStatusBySession, [sessionId]: "ready" },
+      }));
+      return;
+    }
+    const status = get().historyStatusBySession[sessionId];
+    if (!force && (status === "ready" || status === "loading")) return;
+    const key = `${version}:${woundId}:${sessionId}`;
+    const pending = historyLoads.get(key);
+    if (pending) return pending;
+    set((state) => ({
+      historyStatusBySession: { ...state.historyStatusBySession, [sessionId]: "loading" },
+    }));
+    const task = (async () => {
+      try {
+        const { readings, kinetics } = await fetchSessionReadingsApi(woundId, sessionId);
+        if (version !== loadVersion) return;
+        set((state) => {
+          const nextReadings = mergeTelemetry(
+            state.readingsBySession[sessionId] ?? [],
+            readings,
+            (r) => r.recordedAt,
+          );
+          const nextKinetics = mergeTelemetry(
+            state.kineticsBySession[sessionId] ?? [],
+            kinetics,
+            (k) => k.assessedAt,
+          );
+          const isActive = state.sessions.some(
+            (s) => s.id === sessionId && s.woundId === woundId && s.status === "ACTIVE",
+          );
+          return {
+            readingsBySession: { ...state.readingsBySession, [sessionId]: nextReadings },
+            kineticsBySession: { ...state.kineticsBySession, [sessionId]: nextKinetics },
+            ...(isActive
+              ? {
+                  readingsByWound: { ...state.readingsByWound, [woundId]: nextReadings },
+                  kineticsByWound: { ...state.kineticsByWound, [woundId]: nextKinetics },
+                }
+              : {}),
+            historyStatusBySession: { ...state.historyStatusBySession, [sessionId]: "ready" },
+          };
+        });
+      } catch {
+        if (version !== loadVersion) return;
+        set((state) => ({
+          historyStatusBySession: { ...state.historyStatusBySession, [sessionId]: "error" },
+        }));
+      } finally {
+        historyLoads.delete(key);
+      }
+    })();
+    historyLoads.set(key, task);
+    return task;
   },
 
   addAiReport: (woundId, report) => {

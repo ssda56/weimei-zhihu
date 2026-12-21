@@ -159,6 +159,10 @@ export interface BootstrapBundle {
   sessions: MonitoringSession[];
   readingsByWound: Record<number, SensorReading[]>;
   kineticsByWound: Record<number, KineticsAssessment[]>;
+  readingsBySession: Record<number, SensorReading[]>;
+  kineticsBySession: Record<number, KineticsAssessment[]>;
+  /** False when the backend has no GET /wounds/{id}/sessions yet (active session only). */
+  sessionHistoryAvailable: boolean;
   measurementsByWound: Record<number, WoundMeasurement[]>;
   careEventsByWound: Record<number, CareEvent[]>;
   aiReportsByWound: Record<number, AiReport[]>;
@@ -262,6 +266,71 @@ export async function fetchActivePatchSessionsApi() {
   return { sessions, patches: patches.map(mapPatch) };
 }
 
+export interface SessionTelemetry {
+  readings: SensorReading[];
+  kinetics: KineticsAssessment[];
+}
+
+function mapSessionTelemetry(
+  rows: Record<string, unknown>[],
+  sessionId: number,
+): SessionTelemetry {
+  const readings: SensorReading[] = [];
+  const kinetics: KineticsAssessment[] = [];
+  for (const item of rows) {
+    const mapped = mapReading(item);
+    if (mapped.reading.sessionId !== sessionId) {
+      throw new Error("读数与会话归属不一致");
+    }
+    readings.push(mapped.reading);
+    if (mapped.kinetics) {
+      if (
+        mapped.kinetics.sessionId !== sessionId ||
+        mapped.kinetics.readingId !== mapped.reading.id
+      ) {
+        throw new Error("动力学评估与读数归属不一致");
+      }
+      kinetics.push(mapped.kinetics);
+    }
+  }
+  return { readings, kinetics };
+}
+
+/**
+ * True only for FastAPI's default 404/405 of an unregistered route. A missing or
+ * unauthorized wound carries its own detail and keeps failing closed.
+ */
+export function isMissingSessionsRoute(error: unknown): boolean {
+  const message = error instanceof Error ? error.message : String(error);
+  return (
+    /^API 404:\s*\{"detail":\s*"Not Found"\}\s*$/.test(message) ||
+    /^API 405:\s*\{"detail":\s*"Method Not Allowed"\}\s*$/.test(message)
+  );
+}
+
+/** All ACTIVE + CLOSED monitoring sessions of one wound. */
+export async function fetchWoundSessionsApi(
+  woundId: number,
+  token = currentToken(),
+): Promise<MonitoringSession[]> {
+  const rows = await apiFetch<Record<string, unknown>[]>(`/wounds/${woundId}/sessions`, { token });
+  return rows.map(mapSession);
+}
+
+/** Authoritative readings + kinetics of exactly one session (never another session's). */
+export async function fetchSessionReadingsApi(
+  woundId: number,
+  sessionId: number,
+  limit = 120,
+  token = currentToken(),
+): Promise<SessionTelemetry> {
+  const rows = await apiFetch<Record<string, unknown>[]>(
+    `/wounds/${woundId}/readings?session_id=${sessionId}&limit=${limit}`,
+    { token },
+  );
+  return mapSessionTelemetry(rows, sessionId);
+}
+
 export async function fetchBootstrapData(
   token: string,
   role: UserRole,
@@ -282,29 +351,58 @@ export async function fetchBootstrapData(
   const patches = rawPatches.map(mapPatch);
   const alerts = rawAlerts.map(mapAlert);
 
+  const sessionsByWound: Record<number, MonitoringSession[]> = {};
+  const readingsBySession: Record<number, SensorReading[]> = {};
+  const kineticsBySession: Record<number, KineticsAssessment[]> = {};
   const readingsByWound: Record<number, SensorReading[]> = {};
   const kineticsByWound: Record<number, KineticsAssessment[]> = {};
   const measurementsByWound: Record<number, WoundMeasurement[]> = {};
   const careEventsByWound: Record<number, CareEvent[]> = {};
   const aiReportsByWound: Record<number, AiReport[]> = {};
+  let sessionHistoryAvailable = true;
 
   await Promise.all(
     wounds.map(async (w) => {
-      const [rawReadings, rawMeasurements, rawEvents, rawReports] = await Promise.all([
-        apiFetch<Record<string, unknown>[]>(`/wounds/${w.id}/readings?limit=120`, { token }),
+      const knownActive = sessions.find(
+        (s) => s.woundId === w.id && s.status === "ACTIVE",
+      );
+      const [listedSessions, rawMeasurements, rawEvents, rawReports, telemetry] =
+        await Promise.all([
+          fetchWoundSessionsApi(w.id, token).catch((error) => {
+            if (!isMissingSessionsRoute(error)) throw error;
+            sessionHistoryAvailable = false;
+            return [] as MonitoringSession[];
+          }),
         apiFetch<Record<string, unknown>[]>(`/wounds/${w.id}/measurements`, { token }),
         apiFetch<Record<string, unknown>[]>(`/wounds/${w.id}/care-events`, { token }),
         apiFetch<Record<string, unknown>[]>(`/ai/reports/${w.id}`, { token }),
-      ]);
-      const rList: SensorReading[] = [];
-      const kList: KineticsAssessment[] = [];
-      for (const item of rawReadings) {
-        const mapped = mapReading(item);
-        rList.push(mapped.reading);
-        if (mapped.kinetics) kList.push(mapped.kinetics);
+          // Only the current patch's session is loaded up front; a wound without an active
+          // session never shows closed-session readings as live data.
+          knownActive
+            ? fetchSessionReadingsApi(w.id, knownActive.id, 120, token)
+            : Promise.resolve({ readings: [], kinetics: [] }),
+        ]);
+      if (listedSessions.some((s) => s.woundId !== w.id)) {
+        throw new Error("会话与创面归属不一致");
       }
-      readingsByWound[w.id] = rList;
-      kineticsByWound[w.id] = kList;
+      const byId = new Map(listedSessions.map((s) => [s.id, s]));
+      // The session list is authoritative; fall back to the overview snapshot only without it.
+      if (listedSessions.length === 0 && knownActive) byId.set(knownActive.id, knownActive);
+      sessionsByWound[w.id] = [...byId.values()].sort((a, b) => b.id - a.id);
+      if (knownActive) {
+        readingsBySession[knownActive.id] = telemetry.readings;
+        kineticsBySession[knownActive.id] = telemetry.kinetics;
+      }
+      const active = sessionsByWound[w.id].find((s) => s.status === "ACTIVE");
+      // A rotation between the two requests can make the list's ACTIVE session differ from the
+      // overview snapshot: load that session's readings instead of showing an empty live view.
+      if (active && active.id !== knownActive?.id) {
+        const current = await fetchSessionReadingsApi(w.id, active.id, 120, token);
+        readingsBySession[active.id] = current.readings;
+        kineticsBySession[active.id] = current.kinetics;
+      }
+      readingsByWound[w.id] = active ? readingsBySession[active.id] ?? [] : [];
+      kineticsByWound[w.id] = active ? kineticsBySession[active.id] ?? [] : [];
       const mList = rawMeasurements.map(mapMeasurement);
       measurementsByWound[w.id] = mList;
       w.forecastEligible = mList.length >= 2;
@@ -318,9 +416,12 @@ export async function fetchBootstrapData(
     wounds,
     devices,
     patches,
-    sessions,
+    sessions: wounds.flatMap((w) => sessionsByWound[w.id] ?? []),
     readingsByWound,
     kineticsByWound,
+    readingsBySession,
+    kineticsBySession,
+    sessionHistoryAvailable,
     measurementsByWound,
     careEventsByWound,
     aiReportsByWound,
