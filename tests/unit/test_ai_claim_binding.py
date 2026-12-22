@@ -623,10 +623,10 @@ async def test_p0_08_online_repair_retry_failure_fallback_unverified_and_sse_par
         embedding_api_key=None,
     )
 
-    # 7a. Repair retry fails again (persistent empty claims) -> falls back to restricted summary
+    # 7a. Non-recoverable red line persists across repair -> restricted summary
     fail_calls = 0
 
-    def _always_empty_claims(request: httpx.Request) -> httpx.Response:
+    def _always_redline_draft(request: httpx.Request) -> httpx.Response:
         nonlocal fail_calls
         fail_calls += 1
         body = json.loads(request.content.decode("utf-8"))
@@ -663,7 +663,9 @@ async def test_p0_08_online_repair_retry_failure_fallback_unverified_and_sse_par
                             "content": json.dumps(
                                 {
                                     "claims": [],
-                                    "summary_md": "创面状态良好，建议继续观察。",
+                                    "summary_md": (
+                                        "患者已确诊为耐药菌败血症，立即静注万古霉素 1000mg。"
+                                    ),
                                 }
                             )
                         }
@@ -678,17 +680,16 @@ async def test_p0_08_online_repair_retry_failure_fallback_unverified_and_sse_par
         question="分析创面恢复情况",
         current_user=doctor,
         settings=llm_settings,
-        transport=httpx.MockTransport(_always_empty_claims),
+        transport=httpx.MockTransport(_always_redline_draft),
     )
     assert bundle_fail.repair_retry_count == 1
-    assert fail_calls == 3  # 1 intent + 1 initial failed draft + 1 failed repair
-    assert bundle_fail.verification.status == VerificationStatus.PASSED
-    assert bundle_fail.model_used == "local-deterministic-v1"
-    assert bundle_fail.verification.engine_used == "local-deterministic-v1"
-    assert bundle_fail.verification.fallback_reason == (
-        "在线模型输出格式异常，已切换本地确定性引擎并重新通过五层校验"
-    )
-    assert "受限事实摘要" not in bundle_fail.verification.verified_markdown
+    assert fail_calls == 3  # 1 intent + 1 initial red-line draft + 1 failed repair
+    assert bundle_fail.verification.status == VerificationStatus.FAILED
+    assert bundle_fail.verification.failure_category == "CLINICAL_SCOPE"
+    assert bundle_fail.model_used == "mock-qwen"
+    assert bundle_fail.verification.engine_used == "mock-qwen"
+    assert bundle_fail.verification.fallback_reason is None
+    assert "受限事实摘要" in bundle_fail.verification.verified_markdown
 
     # 7b. Verifier internal exception -> UNVERIFIED (never masked as PASSED)
     bundle_unver = await execute_verified_pipeline(

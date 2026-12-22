@@ -770,7 +770,7 @@ async def test_phase21_online_ai_fallback_local_rechecks_and_records_engine(p21)
     assert state["draft_calls"] == 1
     assert bundle.verification.task_checks
 
-    # Recoverable online numeric-binding failure: one silent repair, then local engine.
+    # Recoverable online numeric-binding failure: local deterministic recheck, no repair wait.
     state.update(mode="numeric", draft_calls=0)
     fallback = await orch.execute_verified_pipeline(
         p21.db,
@@ -780,8 +780,8 @@ async def test_phase21_online_ai_fallback_local_rechecks_and_records_engine(p21)
         settings=llm_settings,
         transport=transport,
     )
-    assert fallback.repair_retry_count == 1
-    assert state["draft_calls"] == 2
+    assert fallback.repair_retry_count == 0
+    assert state["draft_calls"] == 1
     assert fallback.verification.status in {VerificationStatus.PASSED, VerificationStatus.CORRECTED}
     assert fallback.verification.engine_used == "local-deterministic-v1"
     assert fallback.verification.fallback_reason == (

@@ -80,6 +80,7 @@ class Settings(BaseSettings):
     ai_api_key: str | None = Field(default=None, repr=False)
     ai_model: str = "qwen-plus"
     ai_timeout_seconds: float = 30.0
+    ai_repair_timeout_seconds: float = Field(default=8.0, gt=0)
     ai_max_tokens: int = 1200
     ai_max_repair_retries: int = 1
 
