@@ -65,6 +65,47 @@ export function PatchExplodedSvg({
   const subInk = isDark ? "#9CC7B8" : "#4A655D";
   const leaderStroke = isDark ? "rgba(52,211,153,0.45)" : "rgba(5,150,105,0.42)";
 
+  // Labels live in a fixed right-hand column so they never inherit the compact layer spacing
+  // of the assembled patch. 64px row pitch keeps two-line labels clear at every explode value.
+  const labelAnchorY: Record<PatchLayerId, number> = { 1: 107, 2: 171, 3: 235, 4: 299, 5: 363 };
+  const layerLabels: Array<{
+    id: PatchLayerId;
+    title: string;
+    subtitle: string;
+    color: string;
+  }> = [
+    {
+      id: 1,
+      title: "L1 Parylene 封装层",
+      subtitle: "医用级 IP67 隔菌透湿防水膜",
+      color: "#0EA5A4",
+    },
+    {
+      id: 2,
+      title: "L2 PCB 主控电路层",
+      subtitle: "ESP32-S3 · AD5940 · 双 TMUX1108",
+      color: "#059669",
+    },
+    {
+      id: 3,
+      title: "L3 MXene 柔性传感层",
+      subtitle: "IDE 叉指 + 三电极电化学阵列",
+      color: "#14B8A6",
+    },
+    {
+      id: 4,
+      title: "L4 4% LACS 水凝胶层",
+      subtitle: `三响应推演释药率 ${lacsRate === undefined ? "--" : `${lacsRate.toFixed(1)}%`}`,
+      color: "#06B6D4",
+    },
+    {
+      id: 5,
+      title: "L5 ZFMs 纳米酶界面层",
+      subtitle: `POD ${latestKinetics?.zfmsPodActivity.toFixed(0) ?? "--"}% · SOD ${latestKinetics?.zfmsSodActivity.toFixed(0) ?? "--"}%`,
+      color: podDominant ? "#D97706" : "#059669",
+    },
+  ];
+
   // Isometric diamond slab path around center (cx=280, cy=0), rx=138, ry=64
   const diamond = "M 280 -64 L 418 0 L 280 64 L 142 0 Z";
   const leftSide = (thickness: number) =>
@@ -262,19 +303,6 @@ export function PatchExplodedSvg({
           </text>
         </g>
 
-        {overlays.labels ? (
-          <g>
-            <line x1="418" y1="0" x2="462" y2="0" stroke={leaderStroke} strokeWidth="1.2" />
-            <circle cx="462" cy="0" r="2.5" fill={podDominant ? "#D97706" : "#059669"} />
-            <text x="470" y="-2" fontSize="11.5" fontWeight="700" fill={labelInk}>
-              L5 ZFMs 纳米酶界面层
-            </text>
-            <text x="470" y="12" fontSize="9.5" fill={subInk}>
-              POD {latestKinetics?.zfmsPodActivity.toFixed(0) ?? "--"}% · SOD{" "}
-              {latestKinetics?.zfmsSodActivity.toFixed(0) ?? "--"}%
-            </text>
-          </g>
-        ) : null}
       </motion.g>
 
       {/* ===================== LAYER 4: 4% LACS 水凝胶层 ===================== */}
@@ -316,18 +344,6 @@ export function PatchExplodedSvg({
             transition={{ duration: 1.8, repeat: Infinity, delay: idx * 0.25 }}
           />
         ))}
-        {overlays.labels ? (
-          <g>
-            <line x1="418" y1="0" x2="462" y2="0" stroke={leaderStroke} strokeWidth="1.2" />
-            <circle cx="462" cy="0" r="2.5" fill="#06B6D4" />
-            <text x="470" y="-2" fontSize="11.5" fontWeight="700" fill={labelInk}>
-              L4 4% LACS 水凝胶层
-            </text>
-            <text x="470" y="12" fontSize="9.5" fill={subInk}>
-              三响应推演释药率 {lacsRate === undefined ? "--" : `${lacsRate.toFixed(1)}%`}
-            </text>
-          </g>
-        ) : null}
       </motion.g>
 
       {/* ===================== LAYER 3: MXene 柔性传感层 ===================== */}
@@ -380,18 +396,6 @@ export function PatchExplodedSvg({
             <text x="314" y="-26">G {latestReading.rawGlucoseNa}nA</text>
             <text x="348" y="14">ROS {latestReading.rawRosDpvNa}nA</text>
             <text x="278" y="42">pH {latestReading.rawPhOcpMv}mV</text>
-          </g>
-        ) : null}
-        {overlays.labels ? (
-          <g>
-            <line x1="418" y1="0" x2="462" y2="0" stroke={leaderStroke} strokeWidth="1.2" />
-            <circle cx="462" cy="0" r="2.5" fill="#14B8A6" />
-            <text x="470" y="-2" fontSize="11.5" fontWeight="700" fill={labelInk}>
-              L3 MXene 柔性传感层
-            </text>
-            <text x="470" y="12" fontSize="9.5" fill={subInk}>
-              IDE 叉指 + 三电极电化学阵列
-            </text>
           </g>
         ) : null}
       </motion.g>
@@ -457,18 +461,6 @@ export function PatchExplodedSvg({
           </g>
         ) : null}
 
-        {overlays.labels ? (
-          <g>
-            <line x1="418" y1="0" x2="462" y2="0" stroke={leaderStroke} strokeWidth="1.2" />
-            <circle cx="462" cy="0" r="2.5" fill="#059669" />
-            <text x="470" y="-2" fontSize="11.5" fontWeight="700" fill={labelInk}>
-              L2 PCB 主控电路层
-            </text>
-            <text x="470" y="12" fontSize="9.5" fill={subInk}>
-              ESP32-S3 · AD5940 · 双 TMUX1108
-            </text>
-          </g>
-        ) : null}
       </motion.g>
 
       {/* ===================== LAYER 1: Parylene 封装层 ===================== */}
@@ -497,19 +489,47 @@ export function PatchExplodedSvg({
             <circle key={i} cx={cx} cy={i % 2 === 0 ? -12 : 12} r="1.4" />
           ))}
         </g>
-        {overlays.labels ? (
-          <g>
-            <line x1="418" y1="0" x2="462" y2="0" stroke={leaderStroke} strokeWidth="1.2" />
-            <circle cx="462" cy="0" r="2.5" fill="#0EA5A4" />
-            <text x="470" y="-2" fontSize="11.5" fontWeight="700" fill={labelInk}>
-              L1 Parylene 封装层
-            </text>
-            <text x="470" y="12" fontSize="9.5" fill={subInk}>
-              医用级 IP67 隔菌透湿防水膜
-            </text>
-          </g>
-        ) : null}
       </motion.g>
+
+      {/* Fixed callout column: stable vertical pitch prevents overlap in the assembled view. */}
+      {overlays.labels ? (
+        <g aria-label="贴片五层结构标注">
+          {layerLabels.map((label) => {
+            const anchorY = labelAnchorY[label.id];
+            const startY = offsets[label.id];
+            return (
+              <g
+                key={label.id}
+                data-layer-label={label.id}
+                opacity={layerDimmed(label.id) ? 0.35 : 1}
+                onClick={() => onSelectLayer?.(label.id)}
+                className="cursor-pointer"
+              >
+                <path
+                  d={`M 418 ${startY} C 438 ${startY}, 442 ${anchorY}, 462 ${anchorY}`}
+                  fill="none"
+                  stroke={leaderStroke}
+                  strokeWidth="1.2"
+                  strokeLinecap="round"
+                />
+                <circle cx="462" cy={anchorY} r="2.5" fill={label.color} />
+                <text
+                  x="470"
+                  y={anchorY - 2}
+                  fontSize="11.5"
+                  fontWeight="700"
+                  fill={labelInk}
+                >
+                  {label.title}
+                </text>
+                <text x="470" y={anchorY + 12} fontSize="9.5" fill={subInk}>
+                  {label.subtitle}
+                </text>
+              </g>
+            );
+          })}
+        </g>
+      ) : null}
 
       {/* Bottom live status strip inside SVG when rawSignals is toggled */}
       {overlays.rawSignals && latestReading ? (
