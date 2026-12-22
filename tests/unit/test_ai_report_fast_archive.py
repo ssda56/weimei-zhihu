@@ -353,7 +353,7 @@ async def test_fast_archive_enforces_ownership_and_regenerates_legacy_locally(
 @pytest.mark.parametrize(
     ("status", "markdown"),
     [
-        (VerificationStatus.FAILED, ""),
+        (VerificationStatus.FAILED, "非空但不能归档的失败正文"),
         (VerificationStatus.PASSED, "   "),
     ],
 )
