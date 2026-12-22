@@ -149,7 +149,7 @@ erDiagram
 **关键业务不变量**：
 - **单一活跃会话与并发换片约束**：同一台 `DEVICE` 同一时刻仅允许 1 个 `ACTIVE` 的 `t_monitoring_session`；同一处 `WOUND` 同一时刻最多 1 个 `ACTIVE` 会话。换贴片在单事务内按固定顺序加 `FOR UPDATE` 行锁（`t_wound → t_device → t_monitoring_session`），同步校验新 `t_patch` 满足 `status='UNUSED'` 且库存有效期未过期（`expires_at > now`）并通过条件更新原子占用，同时由 `uq_active_session_wound` / `uq_active_session_device` 及严格防 `UNKNOWN` 穿透的 `ck_session_active_flag`（迁移 `0002` + `0006`）兜底，关闭旧会话、将旧 `t_patch.status` 置为 `REPLACED`、开启新会话并写入 `t_care_event(event_type='PATCH_CHANGE')`；事务提交后立即清理已关闭旧会话的 Kalman 内存状态。
 - **实测与推演分离、来源隔离与乱序保护**：`t_sensor_reading` 一经写入即为不可变观测事实（Immutable Fact），禁止因算法升级而覆盖修改；所有模型推演写入 `t_kinetics_assessment` 并附带 `model_version`，支持无损重算。`data_provenance.py` 统一区分真实临床来源（`HARDWARE_WIFI` / `HARDWARE_BLE` / `MANUAL`；测量源 `CLINICIAN_ENTRY`）与仿真演示来源（`SIMULATOR`），真实监测会话收到仿真数据时严格隔离实时 Kalman、累计释药、动力学分期、趋势样本与临床告警，同时完整保留纯仿真演示/路演模式；乱序或历史补传帧仅落库不回退最新设备状态或创面分期。
-- **质控拦截、时间口径与状态机守卫**：仅 `quality_status != 'INVALID'` 的实测记录参与阈值告警触发、时间归一化 LACS 累计释药积分、Kalman 状态演进与 AI 趋势分析；当整帧判定 `quality_status == 'INVALID'` 时，原始观测与六指标独立质控标记照常落库，但**禁止整帧初始化或更新任何指标的 Kalman 内部状态**；全系统时间统一经 `to_mysql_naive` 转为 `UTC+08:00` Naive Datetime（采集时钟超前容忍 5 秒，统计窗口均限制 `<= now`）；告警严格遵循 `OPEN → ACKNOWLEDGED → RESOLVED` 单调终态迁移（幂等保留首次确认人/时间）；今日有效监测覆盖率按 `UTC+08:00` 自然日 24 小时桶跨当日全部会话统计。
+- **质控拦截、时间口径与状态机守卫**：仅 `quality_status != 'INVALID'` 的实测记录参与阈值告警触发、时间归一化 LACS 累计释药积分、Kalman 状态演进与 AI 趋势分析；当整帧判定 `quality_status == 'INVALID'` 时，原始观测与六指标独立质控标记照常落库，但**禁止整帧初始化或更新任何指标的 Kalman 内部状态**；全系统时间统一经 `to_mysql_naive` 转为 `UTC+08:00` Naive Datetime（采集时钟超前容忍 5 秒，统计窗口均限制 `<= now`）；告警严格遵循 `OPEN → ACKNOWLEDGED → RESOLVED` 单调终态迁移（幂等保留首次确认人/时间）；阈值告警按 `(创面, 来源流, 指标, 越阈方向)` 维护未解决告警周期，`OPEN/ACKNOWLEDGED` 期间重复或降级读数不得新建告警，仅严重度升级可新建更高级别告警，显式 `RESOLVED` 后保留 60 秒冷却再允许新周期；今日有效监测覆盖率按 `UTC+08:00` 自然日 24 小时桶跨当日全部会话统计。
 - **RBAC 授权链路与数据库约束验证**：患者 (`PATIENT`) 访问任意 `wound_id` / `session_id` 时，服务端通过 `wound.patient_id == user.linked_patient_id` 强校验；SQLite 环境按连接强制开启 `PRAGMA foreign_keys=ON`，并通过完整 Alembic 迁移链测试验证 ORM 与数据库 Schema 一致性。
 
 ---
@@ -201,7 +201,7 @@ app/
     │   ├── normalizer.py           # 标定映射 + 按 (session_id, source_stream, metric_key) LRU 隔离的无副作用 Kalman 候选滤波 + 整帧 INVALID 隔离 + 质控标记
     │   ├── persistence.py          # 不可变落库 t_sensor_reading + 仅最新时间戳更新 t_device 状态 (防乱序与仿真帧覆盖)
     │   └── consumers/              # 持久化后三路独立下游消费者
-    │       ├── alert_engine.py     # 阈值告警引擎 -> 落库 t_alert (隔离真机上下文中的仿真帧)
+    │       ├── alert_engine.py     # 阈值告警引擎 -> 落库 t_alert (未解决告警周期去重、升级新建、来源流隔离)
     │       ├── broker.py           # WebSocket 实时消息广播
     │       └── analytics.py        # O(1) 持久化游标增量梯形 LACS 累计释药积分 (乱序/切源精准重算，断采封顶 4h) + ZFMs 推演 -> 落库 t_kinetics_assessment
     ├── rag/                        # 独立完整医学知识检索模块 (可零改造拆分为独立微服务)
