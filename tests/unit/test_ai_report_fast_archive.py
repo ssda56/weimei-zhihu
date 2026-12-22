@@ -1,5 +1,6 @@
 """Fast formal-report archival from same-run verified snapshots."""
 
+import asyncio
 import json
 import time
 from datetime import datetime
@@ -15,9 +16,14 @@ from app.core.database import DatabaseManager
 from app.core.security import UserRole
 from app.main import create_app
 from app.models import AiMessage, AiReport, AiSession, User, Wound
+from app.schemas.common import VerificationStatus
 from app.services.ai import orchestrator
 from app.services.ai.intent_router import ALL_CLINICAL_TASKS, route_intent
-from app.services.ai.schemas import ReportArchiveSnapshot, ReportRiskScoreMeta
+from app.services.ai.schemas import (
+    ReportArchiveSnapshot,
+    ReportRiskScoreMeta,
+    VerificationResult,
+)
 from app.services.seed_service import seed_demo_data_if_empty
 
 
@@ -229,6 +235,10 @@ async def test_targeted_answer_prepares_complete_verified_report_and_archives_fa
             ALL_CLINICAL_TASKS
         )
         assert prepared["model_used"] == "local-deterministic-v1"
+        assert prepared["citations"]
+        assert {"microenv_trend", "lacs_kinetics", "area_healing"}.issubset(
+            {chart["chart_type"] for chart in prepared["charts"]}
+        )
 
         # Internal archival payloads stay out of normal chat-history responses.
         history = await client.get(f"/api/v1/ai/sessions?wound_id={wound_id}", headers=doctor)
@@ -338,6 +348,74 @@ async def test_fast_archive_enforces_ownership_and_regenerates_legacy_locally(
         assert repeat.json()["id"] == report["id"]
         async with db_manager.sessionmaker() as session:
             assert (await session.scalar(select(func.count(AiReport.id)))) == 1
+
+
+@pytest.mark.parametrize(
+    ("status", "markdown"),
+    [
+        (VerificationStatus.FAILED, ""),
+        (VerificationStatus.PASSED, "   "),
+    ],
+)
+async def test_fast_legacy_archive_rejects_failed_or_empty_verification(
+    db_manager: DatabaseManager,
+    test_settings: Settings,
+    monkeypatch: pytest.MonkeyPatch,
+    status: VerificationStatus,
+    markdown: str,
+) -> None:
+    doctor_id, _, wound_id, _ = await _seed_context(db_manager, test_settings)
+    legacy_id, _ = await _create_message(
+        db_manager, user_id=doctor_id, wound_id=wound_id, with_snapshot=False
+    )
+    app = create_app(settings=test_settings, db=db_manager)
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        doctor = await _login(client)
+
+        def failed_verifier(*args: Any, **kwargs: Any) -> VerificationResult:
+            return VerificationResult(
+                status=status,
+                label="not archivable",
+                layers=[],
+                missing_data=[],
+                verified_markdown=markdown,
+            )
+
+        monkeypatch.setattr(orchestrator, "verify_clinical_draft", failed_verifier)
+        response = await client.post(
+            f"/api/v1/ai/reports/{wound_id}/archive",
+            headers=doctor,
+            json={"message_id": legacy_id},
+        )
+        assert response.status_code == 409, response.text
+        assert "snapshot is unavailable" in response.json()["detail"]
+        async with db_manager.sessionmaker() as session:
+            assert (await session.scalar(select(func.count(AiReport.id)))) == 0
+
+
+async def test_concurrent_archives_of_same_legacy_message_create_one_report(
+    db_manager: DatabaseManager, test_settings: Settings
+) -> None:
+    doctor_id, _, wound_id, _ = await _seed_context(db_manager, test_settings)
+    legacy_id, _ = await _create_message(
+        db_manager, user_id=doctor_id, wound_id=wound_id, with_snapshot=False
+    )
+    app = create_app(settings=test_settings, db=db_manager)
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        doctor = await _login(client)
+        url = f"/api/v1/ai/reports/{wound_id}/archive"
+        responses = await asyncio.gather(
+            *(client.post(url, headers=doctor, json={"message_id": legacy_id}) for _ in range(2))
+        )
+        assert [response.status_code for response in responses] == [201, 201], [
+            response.text for response in responses
+        ]
+        ids = {response.json()["id"] for response in responses}
+        assert len(ids) == 1
+        async with db_manager.sessionmaker() as session:
+            rows = list((await session.scalars(select(AiReport))).all())
+            assert len(rows) == 1 and rows[0].id in ids
+            assert rows[0].verification_json.count("source_ai_message_id") == 1
 
 
 async def test_online_intent_keeps_every_task_for_explicit_complete_report(

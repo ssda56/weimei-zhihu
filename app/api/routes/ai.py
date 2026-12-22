@@ -29,7 +29,7 @@ from app.services.ai.orchestrator import (
     AiMessageNotFoundError,
     AiSessionNotFoundError,
     AiSessionWoundMismatchError,
-    archive_verified_chat_message,
+    archive_report_for_message,
     delete_user_ai_session,
     generate_and_persist_report,
     list_user_ai_sessions,
@@ -179,11 +179,14 @@ async def post_ai_report_archive(
 ) -> AiReportResponse:
     """Fast archive of an owned verified report: prepared snapshot or local complete fallback."""
     wound = await authorize_wound_access(wound_id, doctor, session)
+    db: DatabaseManager = request.app.state.db
     try:
-        archived = await archive_verified_chat_message(
+        return await archive_report_for_message(
+            db,
             session,
             wound=wound,
             doctor=doctor,
+            settings=settings,
             message_id=payload.message_id,
         )
     except AiMessageNotFoundError:
@@ -196,19 +199,6 @@ async def post_ai_report_archive(
             status_code=status.HTTP_409_CONFLICT,
             detail=str(exc),
         ) from None
-    if archived is not None:
-        return archived
-    # Legacy/incomplete snapshots: build and verify a complete report locally without online LLMs.
-    db: DatabaseManager = request.app.state.db
-    return await generate_and_persist_report(
-        db,
-        session,
-        wound=wound,
-        doctor=doctor,
-        settings=settings,
-        fast_local=True,
-        source_ai_message_id=payload.message_id,
-    )
 
 
 @router.get("/reports/{wound_id}", response_model=list[AiReportResponse])

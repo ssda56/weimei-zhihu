@@ -8,6 +8,7 @@ from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
+from weakref import WeakValueDictionary
 
 import httpx
 from pydantic import ValidationError
@@ -80,6 +81,16 @@ class AiMessageArchiveUnavailableError(ValueError):
 _ARCHIVABLE_REPORT_STATUSES = frozenset(
     {VerificationStatus.PASSED, VerificationStatus.PARTIAL, VerificationStatus.CORRECTED}
 )
+_ARCHIVE_WOUND_LOCKS: WeakValueDictionary[int, asyncio.Lock] = WeakValueDictionary()
+
+
+def _archive_wound_lock(wound_id: int) -> asyncio.Lock:
+    """Serialize fast-archive preparation per wound inside each SQLite/app process."""
+    lock = _ARCHIVE_WOUND_LOCKS.get(wound_id)
+    if lock is None:
+        lock = asyncio.Lock()
+        _ARCHIVE_WOUND_LOCKS[wound_id] = lock
+    return lock
 
 
 async def validate_ai_session_binding(
@@ -1674,12 +1685,40 @@ async def generate_and_persist_report(
             settings=settings,
             transport=transport,
         )
+    if fast_local and (
+        bundle.verification.status not in _ARCHIVABLE_REPORT_STATUSES
+        or not bundle.verification.verified_markdown.strip()
+    ):
+        raise AiMessageArchiveUnavailableError("AI message archive snapshot is unavailable")
     snapshot = _build_report_archive_snapshot(bundle.ground_truth.healing)
     risk_meta = snapshot.risk_score_meta
     ver_dict = bundle.verification.model_dump(mode="json")
     ver_dict["risk_score_meta"] = risk_meta.model_dump(mode="json")
     if source_ai_message_id is not None:
         ver_dict["source_ai_message_id"] = source_ai_message_id
+        # MySQL multi-worker safety: recheck under the wound row lock before inserting.
+        await session.scalar(select(Wound.id).where(Wound.id == wound.id).with_for_update())
+        existing_reports = list(
+            (
+                await session.scalars(
+                    select(AiReport)
+                    .where(AiReport.wound_id == wound.id)
+                    .order_by(AiReport.id.asc())
+                    .with_for_update()
+                )
+            ).all()
+        )
+        for existing in existing_reports:
+            if (
+                _load_json_object(existing.verification_json).get("source_ai_message_id")
+                == source_ai_message_id
+            ):
+                await session.commit()
+                reports = await list_wound_reports(session, wound.id)
+                match = next((row for row in reports if row.id == existing.id), None)
+                if match is not None:
+                    return match
+                raise AiMessageArchiveUnavailableError("AI message archive snapshot is unavailable")
     cites_list = [ev.model_dump(mode="json") for ev in bundle.citations]
 
     report = AiReport(
@@ -1833,6 +1872,36 @@ async def archive_verified_chat_message(
         citations=citations_payload,
         risk_meta=snapshot.risk_score_meta,
     )
+
+
+async def archive_report_for_message(
+    db: DatabaseManager,
+    session: AsyncSession,
+    *,
+    wound: Wound,
+    doctor: TokenPayload,
+    settings: Settings,
+    message_id: int,
+) -> AiReportResponse:
+    """Serialize archive per wound, reusing prepared reports or locally regenerating legacy ones."""
+    async with _archive_wound_lock(wound.id):
+        archived = await archive_verified_chat_message(
+            session,
+            wound=wound,
+            doctor=doctor,
+            message_id=message_id,
+        )
+        if archived is not None:
+            return archived
+        return await generate_and_persist_report(
+            db,
+            session,
+            wound=wound,
+            doctor=doctor,
+            settings=settings,
+            fast_local=True,
+            source_ai_message_id=message_id,
+        )
 
 
 async def _annotate_citation_availability(session: AsyncSession, citation_lists: list[Any]) -> None:
