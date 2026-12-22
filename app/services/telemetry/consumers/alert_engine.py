@@ -2,7 +2,7 @@
 
 from datetime import timedelta
 
-from sqlalchemy import select
+from sqlalchemy import and_, case, desc, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.logging import get_logger
@@ -12,7 +12,10 @@ from app.models.base import now_mysql_naive
 
 logger = get_logger(__name__)
 
+# Applied only after an episode is explicitly RESOLVED; unresolved episodes never repeat.
 ALERT_COOLDOWN_SECONDS = 60
+_SEVERITY_RANK: dict[str, int] = {"INFO": 0, "WARNING": 1, "CRITICAL": 2}
+_UNRESOLVED_STATUSES = ("OPEN", "ACKNOWLEDGED")
 
 METRIC_ATTR_MAP: dict[str, str] = {
     "ph": "ph_value",
@@ -69,18 +72,45 @@ async def evaluate_alerts(
             continue
 
         severity, threshold_desc = breach
-        recent_open = await session.scalar(
-            select(Alert)
+        current_rank = _SEVERITY_RANK.get(severity, 0)
+        # One clinical episode spans readings, acknowledgement and monitoring-session rotation.
+        # Keep source streams isolated so simulator alarms can never suppress real clinical alarms.
+        blocking_severity = await session.scalar(
+            select(Alert.severity)
+            .join(MonitoringSession, Alert.session_id == MonitoringSession.id)
+            .join(SensorReading, Alert.reading_id == SensorReading.id)
             .where(
-                Alert.session_id == monitoring_session.id,
+                MonitoringSession.wound_id == monitoring_session.wound_id,
+                SensorReading.source_stream == reading.source_stream,
+                Alert.alert_type == "THRESHOLD",
                 Alert.metric_name == key,
-                Alert.severity == severity,
-                Alert.status == "OPEN",
-                Alert.created_at >= cooldown_cutoff,
+                or_(
+                    Alert.status.in_(_UNRESOLVED_STATUSES),
+                    and_(
+                        Alert.status == "RESOLVED",
+                        func.coalesce(Alert.resolved_at, Alert.created_at) >= cooldown_cutoff,
+                    ),
+                ),
             )
+            .order_by(
+                desc(
+                    case(
+                        (Alert.severity == "CRITICAL", 2),
+                        (Alert.severity == "WARNING", 1),
+                        else_=0,
+                    )
+                ),
+                desc(Alert.id),
+            )
+            # Only the highest-priority current/cooling episode is needed; never load history.
             .limit(1)
         )
-        if recent_open is not None:
+        # Suppress repeats/de-escalation while unresolved, and repeats during resolved cooldown.
+        # Only a strictly higher severity (e.g. WARNING -> CRITICAL) starts a new escalation alert.
+        if (
+            blocking_severity is not None
+            and _SEVERITY_RANK.get(blocking_severity, 0) >= current_rank
+        ):
             continue
 
         formatted_val = f"{value:.{spec.precision}f} {spec.unit}".strip()
