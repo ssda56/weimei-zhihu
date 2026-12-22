@@ -29,7 +29,7 @@ from app.services.ai.orchestrator import (
     AiMessageNotFoundError,
     AiSessionNotFoundError,
     AiSessionWoundMismatchError,
-    archive_verified_chat_message,
+    archive_report_for_message,
     delete_user_ai_session,
     generate_and_persist_report,
     list_user_ai_sessions,
@@ -171,17 +171,22 @@ async def post_ai_report(
 )
 async def post_ai_report_archive(
     wound_id: int,
+    request: Request,
     payload: AiReportArchiveRequest,
     doctor: Annotated[TokenPayload, Depends(require_doctor)],
     session: Annotated[AsyncSession, Depends(get_db_session)],
+    settings: Annotated[Settings, Depends(get_app_settings)],
 ) -> AiReportResponse:
-    """Archive a complete verified report message from this doctor's own session (DOCTOR only)."""
+    """Fast archive of an owned verified report: prepared snapshot or local complete fallback."""
     wound = await authorize_wound_access(wound_id, doctor, session)
+    db: DatabaseManager = request.app.state.db
     try:
-        return await archive_verified_chat_message(
+        return await archive_report_for_message(
+            db,
             session,
             wound=wound,
             doctor=doctor,
+            settings=settings,
             message_id=payload.message_id,
         )
     except AiMessageNotFoundError:
