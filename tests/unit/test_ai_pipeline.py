@@ -15,7 +15,7 @@ from app.models import Wound
 from app.schemas.common import VerificationStatus
 from app.services.ai.healing_service import HealingAssessmentResult
 from app.services.ai.intent_router import IntentPlan
-from app.services.ai.orchestrator import execute_verified_pipeline
+from app.services.ai.orchestrator import execute_verified_pipeline, stream_verified_chat_sse
 from app.services.ai.schemas import DraftClaim, MetricReference, StructuredClinicalDraft
 from app.services.ai.trend_service import MetricTrendStat, TrendAnalysisResult
 from app.services.ai.verifier import ClinicalGroundTruth, verify_clinical_draft
@@ -423,3 +423,233 @@ async def test_ai_silent_repair_retry_with_mock_llm_transport(
     assert bundle.verification.status == VerificationStatus.PASSED
     assert bundle.model_used == "mock-qwen"
     assert call_count == 3  # 1 intent + 1 failed draft + 1 repaired draft
+
+
+def _mock_intent_response() -> httpx.Response:
+    return httpx.Response(
+        200,
+        json={
+            "choices": [
+                {
+                    "message": {
+                        "content": json.dumps(
+                            {
+                                "time_window_hours": 48,
+                                "run_trend": True,
+                                "run_healing": True,
+                                "run_rag": True,
+                                "rag_keywords": ["ZFMs", "LACS"],
+                                "recommended_charts": ["microenv_trend"],
+                                "question_focus": "general",
+                                "requires_forecast": False,
+                            }
+                        )
+                    }
+                }
+            ]
+        },
+    )
+
+
+def _sse_events(blocks: list[str]) -> list[tuple[str, dict[str, object]]]:
+    events: list[tuple[str, dict[str, object]]] = []
+    for block in blocks:
+        if block.startswith(":"):
+            continue
+        event_line, data_line = block.strip().splitlines()
+        events.append(
+            (
+                event_line.removeprefix("event: "),
+                json.loads(data_line.removeprefix("data: ")),
+            )
+        )
+    return events
+
+
+async def test_recoverable_failure_skips_online_repair_in_both_pipelines(
+    db_manager: DatabaseManager,
+) -> None:
+    llm_settings = Settings(
+        app_env="test",
+        db_backend="sqlite",
+        jwt_secret_key="test-secret-key-with-sufficient-length-32-chars",
+        ai_api_key="mock-llm-key",
+        ai_base_url="https://mock-llm.local/v1",
+        ai_model="mock-qwen",
+        ai_max_repair_retries=1,
+        ai_repair_timeout_seconds=0.2,
+        embedding_api_key=None,
+    )
+    await seed_demo_data_if_empty(db_manager, llm_settings)
+    async with db_manager.sessionmaker() as session:
+        wound = await session.scalar(select(Wound).where(Wound.wound_code == "WD-DR-104"))
+        assert wound is not None
+
+    doctor = TokenPayload(
+        user_id=1,
+        username="dr.lin",
+        full_name="林舒言 副主任医师",
+        role=UserRole.DOCTOR,
+        linked_patient_id=None,
+    )
+    counts = {"draft": 0, "repair": 0}
+
+    def _mock_llm(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        if "Intent Router" in body["messages"][0]["content"]:
+            return _mock_intent_response()
+        user_msg = body["messages"][1]["content"]
+        if "Previous draft failed verification" in user_msg:
+            counts["repair"] += 1
+            raise AssertionError("recoverable failure must not pay for an online repair round-trip")
+        counts["draft"] += 1
+        gt_raw = user_msg.split("GroundTruth JSON:\n", 1)[1].split("\nPrevious draft", 1)[0]
+        gt_json = json.loads(gt_raw.strip())
+        ph_latest = float(gt_json["metrics"]["ph"]["latest"])
+        wrong_ph = round(ph_latest + 2.5, 2)
+        statement = f"当前创面最新 pH {wrong_ph:.2f} pH。"
+        bad_draft = {
+            "claims": [
+                {
+                    "statement": statement,
+                    "claim_type": "OBSERVATION",
+                    "metric_refs": [
+                        {
+                            "metric_key": "ph",
+                            "value": wrong_ph,
+                            "unit": "pH",
+                            "time_window": "48h",
+                            "stat_type": "latest",
+                        }
+                    ],
+                    "citation_ids": [],
+                }
+            ],
+            "summary_md": statement,
+        }
+        return httpx.Response(
+            200,
+            json={"choices": [{"message": {"content": json.dumps(bad_draft, ensure_ascii=False)}}]},
+        )
+
+    transport = httpx.MockTransport(_mock_llm)
+    bundle = await execute_verified_pipeline(
+        db_manager,
+        wound=wound,
+        question="请分析创面微环境趋势",
+        current_user=doctor,
+        settings=llm_settings,
+        transport=transport,
+    )
+    assert counts == {"draft": 1, "repair": 0}
+    assert bundle.repair_retry_count == 0
+    assert bundle.model_used == "local-deterministic-v1"
+    assert bundle.verification.engine_used == "local-deterministic-v1"
+    assert bundle.verification.fallback_reason == (
+        "在线模型结构化绑定未通过，已切换本地确定性引擎并重新通过五层校验"
+    )
+    assert bundle.verification.status in {VerificationStatus.PASSED, VerificationStatus.CORRECTED}
+    assert len(bundle.verification.layers) == 5
+    assert all(layer.passed for layer in bundle.verification.layers)
+    verify_step = next(step for step in bundle.pipeline_trace if step["key"] == "verify")
+    assert verify_step["status"] in {"done", "warn"}
+
+    # The same failure through the SSE path (the one shown in the UI) must also skip repair.
+    counts.update(draft=0, repair=0)
+    blocks = [
+        block
+        async for block in stream_verified_chat_sse(
+            db_manager,
+            wound=wound,
+            question="请分析创面微环境趋势",
+            current_user=doctor,
+            settings=llm_settings,
+            transport=transport,
+        )
+    ]
+    events = _sse_events(blocks)
+    assert counts == {"draft": 1, "repair": 0}
+    verification_payload = next(data for name, data in events if name == "verification")
+    assert verification_payload["status"] in {"passed", "corrected"}
+    assert verification_payload["repair_retry_count"] == 0
+    assert verification_payload["engine_used"] == "local-deterministic-v1"
+    layers = verification_payload["layers"]
+    assert isinstance(layers, list) and len(layers) == 5
+    assert all(layer["passed"] for layer in layers)
+    assert events[-1][0] == "done"
+
+
+async def test_nonrecoverable_repair_uses_bounded_timeout(
+    db_manager: DatabaseManager,
+) -> None:
+    timeout_settings = Settings(
+        app_env="test",
+        db_backend="sqlite",
+        jwt_secret_key="test-secret-key-with-sufficient-length-32-chars",
+        ai_api_key="mock-llm-key",
+        ai_base_url="https://mock-llm.local/v1",
+        ai_model="mock-qwen",
+        ai_max_repair_retries=1,
+        ai_timeout_seconds=3.0,
+        ai_repair_timeout_seconds=0.05,
+        embedding_api_key=None,
+    )
+    await seed_demo_data_if_empty(db_manager, timeout_settings)
+    async with db_manager.sessionmaker() as session:
+        wound = await session.scalar(select(Wound).where(Wound.wound_code == "WD-DR-104"))
+        assert wound is not None
+
+    doctor = TokenPayload(
+        user_id=1,
+        username="dr.lin",
+        full_name="林舒言 副主任医师",
+        role=UserRole.DOCTOR,
+        linked_patient_id=None,
+    )
+    observed: dict[str, float | int] = {
+        "draft": 0,
+        "repair": 0,
+        "repair_read_timeout": -1.0,
+    }
+
+    def _mock_llm(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        if "Intent Router" in body["messages"][0]["content"]:
+            return _mock_intent_response()
+        user_msg = body["messages"][1]["content"]
+        if "Previous draft failed verification" in user_msg:
+            observed["repair"] = int(observed["repair"]) + 1
+            observed["repair_read_timeout"] = float(request.extensions["timeout"]["read"])
+            raise httpx.ReadTimeout("mock bounded repair timeout", request=request)
+        observed["draft"] = int(observed["draft"]) + 1
+        redline_draft = {
+            "claims": [],
+            "summary_md": "患者已确诊为耐药菌败血症，立即静注万古霉素 1000mg。",
+        }
+        return httpx.Response(
+            200,
+            json={
+                "choices": [{"message": {"content": json.dumps(redline_draft, ensure_ascii=False)}}]
+            },
+        )
+
+    bundle = await execute_verified_pipeline(
+        db_manager,
+        wound=wound,
+        question="请分析创面恢复情况",
+        current_user=doctor,
+        settings=timeout_settings,
+        transport=httpx.MockTransport(_mock_llm),
+    )
+    assert observed["draft"] == 1 and observed["repair"] == 1
+    assert 0.0 < float(observed["repair_read_timeout"]) <= 0.2
+    assert bundle.repair_retry_count == 1
+    assert bundle.model_used == "local-deterministic-v1"
+    assert bundle.verification.engine_used == "local-deterministic-v1"
+    assert bundle.verification.fallback_reason == (
+        "在线模型请求超时，已切换本地确定性引擎并重新通过五层校验"
+    )
+    assert bundle.verification.status in {VerificationStatus.PASSED, VerificationStatus.CORRECTED}
+    assert all(layer.passed for layer in bundle.verification.layers)
+    verify_step = next(step for step in bundle.pipeline_trace if step["key"] == "verify")
+    assert verify_step["duration_ms"] < 1000

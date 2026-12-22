@@ -251,6 +251,8 @@ class VerificationStatus(StrEnum):
     UNVERIFIED = "unverified"                       # 校验器内部异常/超时 -> 显式安全降级标识，绝不伪装为 PASSED
 ```
 
+**失败分类与校验阶段耗时边界**：五层校验均为进程内纯确定性检查，不调用 LLM、网络或数据库。首轮校验因 `FORMAT_ERROR` / `NUMERIC_BINDING` 失败时，不再等待在线 Repair Retry，直接以同一 GroundTruth 生成确定性本地草稿并完整重跑五层校验（仍记录 `engine_used` / `fallback_reason`）；`CITATION_ERROR` / `CLINICAL_SCOPE` 保留最多 1 次在线静默修复，该次调用受独立 `AI_REPAIR_TIMEOUT_SECONDS`（默认 8 秒，且不超过 `AI_TIMEOUT_SECONDS`）约束，超时或再次失败则按既有规则回退本地确定性引擎或受限事实摘要，绝不跳过五层门禁。
+
 ### 4.2.1 独立医学 RAG 模块设计 (`app/services/rag/`)
 
 迁移 `0008_rag_doc_lifecycle` 将 is_deleted、deleted_at、deleted_by_user_id、deleted_by_name、vector_cleanup_pending 与索引状态分离。仅检索在库且 INDEXED 的文献。API 与 AI 分支使用独立检索会话，在 MySQL 上以 READ COMMITTED 开启检索事务，确保重排后的分块复查可见期间已提交的删除及升级。回收站保留分块，无自动清空。永久删除级联清理分块，空间由存储引擎复用。SQLite 文献及分块 ID 单调分配，避免历史引用和向量补偿误指。历史报告和消息只在响应中标记来源移除。

@@ -618,6 +618,7 @@ async def _synthesize_draft_via_llm(
     repair_feedback: str | None = None,
     transport: httpx.AsyncBaseTransport | None = None,
     diagnostics: dict[str, str] | None = None,
+    timeout_seconds: float | None = None,
 ) -> tuple[StructuredClinicalDraft, str]:
     """Buffer a `StructuredClinicalDraft` from LLM, falling back seamlessly to local engine."""
     if not settings.ai_llm_enabled:
@@ -762,9 +763,12 @@ async def _synthesize_draft_via_llm(
         "Authorization": f"Bearer {settings.ai_api_key}",
         "Content-Type": "application/json",
     }
+    effective_timeout = (
+        timeout_seconds if timeout_seconds is not None else settings.ai_timeout_seconds
+    )
     try:
         async with httpx.AsyncClient(
-            timeout=settings.ai_timeout_seconds,
+            timeout=effective_timeout,
             transport=transport,
         ) as client:
             resp = await client.post(
@@ -971,6 +975,84 @@ def _try_local_deterministic_fallback(
     return verification, model_used, fallback_reason
 
 
+async def _verify_with_bounded_repair(
+    *,
+    question: str,
+    draft: StructuredClinicalDraft,
+    gt: ClinicalGroundTruth,
+    settings: Settings,
+    model_used: str,
+    fallback_reason: str | None,
+    transport: httpx.AsyncBaseTransport | None = None,
+    simulate_internal_error: bool = False,
+) -> tuple[VerificationResult, str, int]:
+    """Run the 5-layer gate with a failure-aware, latency-bounded repair policy."""
+    started = time.perf_counter()
+    verification = verify_clinical_draft(draft, gt, simulate_internal_error=simulate_internal_error)
+    initial_status = verification.status
+    initial_failure = verification.failure_category
+
+    # Recoverable output failures already have a complete deterministic replacement
+    # path. Run it before the online-repair branch so it never pays for an extra LLM
+    # round-trip that the existing fallback would discard anyway.
+    verification, model_used, fallback_reason = _try_local_deterministic_fallback(
+        verification,
+        question=question,
+        gt=gt,
+        model_used=model_used,
+        fallback_reason=fallback_reason,
+    )
+
+    repair_retries = 0
+    repair_ms = 0
+    if (
+        verification.status == VerificationStatus.FAILED
+        and settings.ai_max_repair_retries > 0
+        and settings.ai_llm_enabled
+        and model_used != LOCAL_ENGINE
+    ):
+        repair_retries = 1
+        failed_feedback = "；".join(
+            layer.message for layer in verification.layers if not layer.passed
+        )
+        repair_diagnostics: dict[str, str] = {}
+        repair_started = time.perf_counter()
+        repaired_draft, model_used = await _synthesize_draft_via_llm(
+            question,
+            gt,
+            settings,
+            repair_feedback=failed_feedback,
+            transport=transport,
+            diagnostics=repair_diagnostics,
+            timeout_seconds=min(settings.ai_repair_timeout_seconds, settings.ai_timeout_seconds),
+        )
+        repair_ms = max(1, int((time.perf_counter() - repair_started) * 1000))
+        fallback_reason = repair_diagnostics.get("fallback_reason")
+        verification = verify_clinical_draft(repaired_draft, gt)
+        verification, model_used, fallback_reason = _try_local_deterministic_fallback(
+            verification,
+            question=question,
+            gt=gt,
+            model_used=model_used,
+            fallback_reason=fallback_reason,
+        )
+
+    verification = _verification_with_engine(
+        verification, engine_used=model_used, fallback_reason=fallback_reason
+    )
+    logger.info(
+        "ai_verification_completed",
+        initial_status=initial_status.value,
+        initial_failure_category=initial_failure,
+        repair_retry_count=repair_retries,
+        repair_ms=repair_ms,
+        total_ms=max(1, int((time.perf_counter() - started) * 1000)),
+        final_status=verification.status.value,
+        engine_used=model_used,
+    )
+    return verification, model_used, repair_retries
+
+
 async def execute_verified_pipeline(
     db: DatabaseManager,
     *,
@@ -1056,41 +1138,17 @@ async def execute_verified_pipeline(
         fallback_reason = diagnostics.get("fallback_reason")
     _record_step("draft", "done", max(1, int((time.perf_counter() - t3) * 1000)))
 
-    # Node 6: 5-Layer Verifier + up to 1 silent Repair Retry on FAILED
+    # Node 6: 5-Layer Verifier + failure-aware, bounded repair policy
     t4 = time.perf_counter()
-    verification = verify_clinical_draft(draft, gt, simulate_internal_error=simulate_verifier_error)
-    repair_retries = 0
-    if (
-        verification.status == VerificationStatus.FAILED
-        and settings.ai_max_repair_retries > 0
-        and settings.ai_llm_enabled
-        and model_used != LOCAL_ENGINE
-    ):
-        repair_retries = 1
-        failed_feedback = "；".join(
-            layer.message for layer in verification.layers if not layer.passed
-        )
-        repair_diagnostics: dict[str, str] = {}
-        repaired_draft, model_used = await _synthesize_draft_via_llm(
-            question,
-            gt,
-            settings,
-            repair_feedback=failed_feedback,
-            transport=transport,
-            diagnostics=repair_diagnostics,
-        )
-        fallback_reason = repair_diagnostics.get("fallback_reason")
-        verification = verify_clinical_draft(repaired_draft, gt)
-
-    verification, model_used, fallback_reason = _try_local_deterministic_fallback(
-        verification,
+    verification, model_used, repair_retries = await _verify_with_bounded_repair(
         question=question,
         gt=gt,
+        draft=draft,
+        settings=settings,
         model_used=model_used,
         fallback_reason=fallback_reason,
-    )
-    verification = _verification_with_engine(
-        verification, engine_used=model_used, fallback_reason=fallback_reason
+        transport=transport,
+        simulate_internal_error=simulate_verifier_error,
     )
 
     verify_step_status = (
@@ -1266,47 +1324,24 @@ async def stream_verified_chat_sse(
         fallback_reason = draft_diagnostics.get("fallback_reason")
         yield _step_event(3, "done", max(1, int((time.perf_counter() - t3) * 1000)))
 
-        # Stage 4: 5-Layer Deterministic Verification + max 1 silent Repair Retry
+        # Stage 4: 5-Layer Deterministic Verification + failure-aware, bounded repair
         yield _step_event(4, "running")
         t4 = time.perf_counter()
-        verification = verify_clinical_draft(draft, gt)
-        repair_retry_count = 0
-        if (
-            verification.status == VerificationStatus.FAILED
-            and settings.ai_max_repair_retries > 0
-            and settings.ai_llm_enabled
-        ):
-            repair_retry_count = 1
-            failed_feedback = "；".join(
-                layer.message for layer in verification.layers if not layer.passed
+        code = "verification_error"
+        verify_task = asyncio.create_task(
+            _verify_with_bounded_repair(
+                question=question,
+                gt=gt,
+                draft=draft,
+                settings=settings,
+                model_used=model_used,
+                fallback_reason=fallback_reason,
+                transport=transport,
             )
-            repair_diagnostics: dict[str, str] = {}
-            repair_task = asyncio.create_task(
-                _synthesize_draft_via_llm(
-                    question,
-                    gt,
-                    settings,
-                    repair_feedback=failed_feedback,
-                    transport=transport,
-                    diagnostics=repair_diagnostics,
-                )
-            )
-            async for heartbeat in _heartbeats(repair_task):
-                yield heartbeat
-            repaired_draft, model_used = repair_task.result()
-            fallback_reason = repair_diagnostics.get("fallback_reason")
-            verification = verify_clinical_draft(repaired_draft, gt)
-
-        verification, model_used, fallback_reason = _try_local_deterministic_fallback(
-            verification,
-            question=question,
-            gt=gt,
-            model_used=model_used,
-            fallback_reason=fallback_reason,
         )
-        verification = _verification_with_engine(
-            verification, engine_used=model_used, fallback_reason=fallback_reason
-        )
+        async for heartbeat in _heartbeats(verify_task):
+            yield heartbeat
+        verification, model_used, repair_retry_count = verify_task.result()
 
         verify_step_status = (
             "done"
