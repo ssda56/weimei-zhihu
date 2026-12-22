@@ -200,8 +200,10 @@ async def test_complete_verified_answer_archives_from_snapshot_without_rerunning
             assert count == 1
 
 
-async def test_targeted_answer_has_no_formal_snapshot_and_returns_409(
-    db_manager: DatabaseManager, test_settings: Settings
+async def test_targeted_answer_prepares_complete_verified_report_and_archives_fast(
+    db_manager: DatabaseManager,
+    test_settings: Settings,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     _, _, wound_id, _ = await _seed_context(db_manager, test_settings)
     app = create_app(settings=test_settings, db=db_manager)
@@ -209,24 +211,64 @@ async def test_targeted_answer_has_no_formal_snapshot_and_returns_409(
         doctor = await _login(client)
         done = await _chat(client, doctor, wound_id, "评估近 24h 感染风险趋势与关键微环境拐点")
         message_id = int(done["message_id"])
+        assert done["verification_status"] in {"passed", "partial", "corrected"}
         async with db_manager.sessionmaker() as session:
             stored = await session.get(AiMessage, message_id)
             assert stored is not None
             verification = json.loads(stored.verification_json)
-            assert "report_archive" not in verification
+            snapshot = verification["report_archive"]
+            assert snapshot["version"] == 2
+            prepared = snapshot["prepared_report"]
+            original_content = stored.content
+        assert prepared["summary_md"] != original_content
+        assert "微环境与监测观测" in prepared["summary_md"]
+        assert "动力学推演与愈合随访评估" in prepared["summary_md"]
+        assert prepared["verification"]["status"] in {"passed", "partial", "corrected"}
+        assert prepared["verification"]["verified_markdown"] == prepared["summary_md"]
+        assert {check["task_key"] for check in prepared["verification"]["task_checks"]} == set(
+            ALL_CLINICAL_TASKS
+        )
+        assert prepared["model_used"] == "local-deterministic-v1"
+
+        # Internal archival payloads stay out of normal chat-history responses.
+        history = await client.get(f"/api/v1/ai/sessions?wound_id={wound_id}", headers=doctor)
+        assert history.status_code == 200
+        assistant = next(
+            msg for row in history.json() for msg in row["messages"] if msg["id"] == message_id
+        )
+        assert "report_archive" not in assistant["verification"]
+
+        async def forbidden_pipeline(*args: Any, **kwargs: Any) -> Any:
+            raise AssertionError("prepared formal report archive must not rerun LLM/RAG pipeline")
+
+        monkeypatch.setattr(orchestrator, "execute_verified_pipeline", forbidden_pipeline)
+        started = time.perf_counter()
         response = await client.post(
             f"/api/v1/ai/reports/{wound_id}/archive",
             headers=doctor,
             json={"message_id": message_id},
         )
-        assert response.status_code == 409, response.text
-        assert "snapshot is unavailable" in response.json()["detail"]
+        elapsed = time.perf_counter() - started
+        assert response.status_code == 201, response.text
+        assert elapsed < 2.0
+        report = response.json()
+        assert report["summary_md"] == prepared["summary_md"]
+        assert report["charts"] == prepared["charts"]
+        assert report["citations"] == prepared["citations"]
+        assert report["model_used"] == "local-deterministic-v1"
+        assert report["verification_status"] == prepared["verification"]["status"]
+        assert report["verification"]["verified_markdown"] == prepared["summary_md"]
+        assert report["verification"]["engine_used"] == "local-deterministic-v1"
+        assert report["verification"]["source_ai_message_id"] == message_id
+        assert "report_archive" not in report["verification"]
         async with db_manager.sessionmaker() as session:
-            assert (await session.scalar(select(func.count(AiReport.id)))) == 0
+            assert (await session.scalar(select(func.count(AiReport.id)))) == 1
 
 
-async def test_fast_archive_enforces_ownership_wound_role_status_and_snapshot(
-    db_manager: DatabaseManager, test_settings: Settings
+async def test_fast_archive_enforces_ownership_and_regenerates_legacy_locally(
+    db_manager: DatabaseManager,
+    test_settings: Settings,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     doctor_id, patient_id, wound_a, wound_b = await _seed_context(db_manager, test_settings)
     valid_id, _ = await _create_message(
@@ -254,9 +296,6 @@ async def test_fast_archive_enforces_ownership_wound_role_status_and_snapshot(
         failed = await client.post(url, headers=doctor, json={"message_id": failed_id})
         assert failed.status_code == 409
         assert failed.json()["detail"] == "AI message is not eligible for archival"
-        legacy = await client.post(url, headers=doctor, json={"message_id": legacy_id})
-        assert legacy.status_code == 409
-        assert "snapshot is unavailable" in legacy.json()["detail"]
         invalid = await client.post(url, headers=doctor, json={"message_id": 0})
         assert invalid.status_code == 422
         patient = await _login(client, "patient.li")
@@ -273,6 +312,32 @@ async def test_fast_archive_enforces_ownership_wound_role_status_and_snapshot(
                 legacy_id,
             ):
                 assert await session.get(AiMessage, message_id) is not None
+
+        async def forbidden_online(*args: Any, **kwargs: Any) -> Any:
+            raise AssertionError("legacy fast archive must not call online LLM routing or drafting")
+
+        monkeypatch.setattr(orchestrator, "route_intent", forbidden_online)
+        monkeypatch.setattr(orchestrator, "_synthesize_draft_via_llm", forbidden_online)
+        started = time.perf_counter()
+        legacy = await client.post(url, headers=doctor, json={"message_id": legacy_id})
+        elapsed = time.perf_counter() - started
+        assert legacy.status_code == 201, legacy.text
+        assert elapsed < 2.0
+        report = legacy.json()
+        assert report["model_used"] == "local-deterministic-v1"
+        assert report["verification"]["engine_used"] == "local-deterministic-v1"
+        assert report["verification"]["verified_markdown"] == report["summary_md"]
+        assert report["verification"]["source_ai_message_id"] == legacy_id
+        assert report["verification_status"] in {"passed", "partial", "corrected"}
+        assert "微环境与监测观测" in report["summary_md"]
+        assert {check["task_key"] for check in report["verification"]["task_checks"]} == set(
+            ALL_CLINICAL_TASKS
+        )
+        repeat = await client.post(url, headers=doctor, json={"message_id": legacy_id})
+        assert repeat.status_code == 201, repeat.text
+        assert repeat.json()["id"] == report["id"]
+        async with db_manager.sessionmaker() as session:
+            assert (await session.scalar(select(func.count(AiReport.id)))) == 1
 
 
 async def test_online_intent_keeps_every_task_for_explicit_complete_report(

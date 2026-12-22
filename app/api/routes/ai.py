@@ -171,14 +171,16 @@ async def post_ai_report(
 )
 async def post_ai_report_archive(
     wound_id: int,
+    request: Request,
     payload: AiReportArchiveRequest,
     doctor: Annotated[TokenPayload, Depends(require_doctor)],
     session: Annotated[AsyncSession, Depends(get_db_session)],
+    settings: Annotated[Settings, Depends(get_app_settings)],
 ) -> AiReportResponse:
-    """Archive a complete verified report message from this doctor's own session (DOCTOR only)."""
+    """Fast archive of an owned verified report: prepared snapshot or local complete fallback."""
     wound = await authorize_wound_access(wound_id, doctor, session)
     try:
-        return await archive_verified_chat_message(
+        archived = await archive_verified_chat_message(
             session,
             wound=wound,
             doctor=doctor,
@@ -194,6 +196,19 @@ async def post_ai_report_archive(
             status_code=status.HTTP_409_CONFLICT,
             detail=str(exc),
         ) from None
+    if archived is not None:
+        return archived
+    # Legacy/incomplete snapshots: build and verify a complete report locally without online LLMs.
+    db: DatabaseManager = request.app.state.db
+    return await generate_and_persist_report(
+        db,
+        session,
+        wound=wound,
+        doctor=doctor,
+        settings=settings,
+        fast_local=True,
+        source_ai_message_id=payload.message_id,
+    )
 
 
 @router.get("/reports/{wound_id}", response_model=list[AiReportResponse])

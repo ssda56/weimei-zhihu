@@ -1,7 +1,7 @@
 """Typed contracts for StructuredClinicalDraft and 5-layer Verify-Before-Emit verification."""
 
 from datetime import datetime
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
@@ -112,12 +112,23 @@ class ReportRiskScoreMeta(BaseModel):
     unavailable_reason: str | None = None
 
 
+class PreparedReportSnapshot(BaseModel):
+    """A complete formal report synthesized and verified from the same chat-run evidence."""
+
+    summary_md: str
+    verification: VerificationResult
+    charts: list[dict[str, Any]] = Field(default_factory=list)
+    citations: list[dict[str, Any]] = Field(default_factory=list)
+    model_used: str
+
+
 class ReportArchiveSnapshot(BaseModel):
     """Same-run structured fields required to archive a verified answer as a formal report."""
 
-    version: Literal[1] = 1
+    version: Literal[1, 2] = 1
     wound_stage: str
     infection_risk_score: int | None = None
     predicted_healing_days: float | None = None
     lacs_release_advice: str = ""
     risk_score_meta: ReportRiskScoreMeta = Field(default_factory=ReportRiskScoreMeta)
+    prepared_report: PreparedReportSnapshot | None = None

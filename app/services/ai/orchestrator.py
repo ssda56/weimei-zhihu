@@ -40,6 +40,7 @@ from app.services.ai.intent_router import ALL_CLINICAL_TASKS, IntentPlan, route_
 from app.services.ai.schemas import (
     DraftClaim,
     MetricReference,
+    PreparedReportSnapshot,
     ReportArchiveSnapshot,
     ReportRiskScoreMeta,
     StructuredClinicalDraft,
@@ -799,6 +800,7 @@ async def _gather_three_way_evidence(
     settings: Settings,
     source_policy: SourcePolicy = "auto",
     transport: httpx.AsyncBaseTransport | None = None,
+    rag_mode_override: str | None = None,
 ) -> tuple[TrendAnalysisResult, HealingAssessmentResult, list[LiteratureEvidence]]:
     """Collect all three evidence branches and drain siblings on failure or cancellation."""
     effective_source_policy = source_policy
@@ -861,6 +863,7 @@ async def _gather_three_way_evidence(
                 wound_type=wound.wound_type,
                 top_k=4,
                 settings=settings,
+                mode_override=rag_mode_override,
                 transport=transport,
             )
 
@@ -964,6 +967,9 @@ async def execute_verified_pipeline(
     source_policy: SourcePolicy = "auto",
     transport: httpx.AsyncBaseTransport | None = None,
     simulate_verifier_error: bool = False,
+    intent_override: IntentPlan | None = None,
+    force_local_draft: bool = False,
+    rag_mode_override: str | None = None,
 ) -> PipelineExecutionBundle:
     """Execute the full Verify-Before-Emit pipeline and return the verified bundle."""
     started = time.perf_counter()
@@ -983,7 +989,7 @@ async def execute_verified_pipeline(
 
     # Node 1: Intent Router
     t0 = time.perf_counter()
-    intent = await route_intent(
+    intent = intent_override or await route_intent(
         question=question,
         wound_type=wound.wound_type,
         role=current_user.role,
@@ -1002,6 +1008,7 @@ async def execute_verified_pipeline(
         settings=settings,
         source_policy=source_policy,
         transport=transport,
+        rag_mode_override=rag_mode_override,
     )
     _record_step("parallel_evidence", "done", max(1, int((time.perf_counter() - t1) * 1000)))
 
@@ -1023,10 +1030,15 @@ async def execute_verified_pipeline(
     # Node 5: Buffered StructuredClinicalDraft Synthesis
     t3 = time.perf_counter()
     diagnostics: dict[str, str] = {}
-    draft, model_used = await _synthesize_draft_via_llm(
-        question, gt, settings, transport=transport, diagnostics=diagnostics
-    )
-    fallback_reason = diagnostics.get("fallback_reason")
+    if force_local_draft:
+        draft = _build_local_clinical_draft(question, gt)
+        model_used = LOCAL_ENGINE
+        fallback_reason = None
+    else:
+        draft, model_used = await _synthesize_draft_via_llm(
+            question, gt, settings, transport=transport, diagnostics=diagnostics
+        )
+        fallback_reason = diagnostics.get("fallback_reason")
     _record_step("draft", "done", max(1, int((time.perf_counter() - t3) * 1000)))
 
     # Node 6: 5-Layer Verifier + up to 1 silent Repair Retry on FAILED
@@ -1037,6 +1049,7 @@ async def execute_verified_pipeline(
         verification.status == VerificationStatus.FAILED
         and settings.ai_max_repair_retries > 0
         and settings.ai_llm_enabled
+        and model_used != LOCAL_ENGINE
     ):
         repair_retries = 1
         failed_feedback = "；".join(
@@ -1472,17 +1485,48 @@ def _build_report_archive_snapshot(healing: HealingAssessmentResult) -> ReportAr
     )
 
 
+def _build_prepared_formal_report(gt: ClinicalGroundTruth) -> PreparedReportSnapshot:
+    """Complete every formal-report task locally on the same evidence, then verify it."""
+    report_intent = gt.intent.model_copy(
+        update={
+            "requested_tasks": list(ALL_CLINICAL_TASKS),
+            "recommended_charts": ["microenv_trend", "lacs_kinetics", "area_healing"],
+            "requires_forecast": True,
+        }
+    )
+    formal_gt = gt.model_copy(update={"intent": report_intent})
+    draft = _build_local_clinical_draft("生成完整结构化 AI 临床诊断报告", formal_gt)
+    verification = verify_clinical_draft(draft, formal_gt)
+    verification = _verification_with_engine(
+        verification, engine_used=LOCAL_ENGINE, fallback_reason=None
+    )
+    return PreparedReportSnapshot(
+        summary_md=verification.verified_markdown,
+        verification=verification,
+        charts=build_whitelisted_charts(formal_gt),
+        citations=[ev.model_dump(mode="json") for ev in formal_gt.evidences],
+        model_used=LOCAL_ENGINE,
+    )
+
+
 def _archive_snapshot_for_turn(
     gt: ClinicalGroundTruth, verification: VerificationResult
 ) -> ReportArchiveSnapshot | None:
-    """Only a complete, eligible, verified report answer may be archived without rerunning AI."""
-    if verification.status not in _ARCHIVABLE_REPORT_STATUSES:
+    """Prepare a verified formal report snapshot for every eligible doctor answer."""
+    if gt.role != UserRole.DOCTOR or verification.status not in _ARCHIVABLE_REPORT_STATUSES:
         return None
     if not verification.verified_markdown.strip():
         return None
-    if not set(ALL_CLINICAL_TASKS).issubset(gt.intent.requested_tasks):
+    snapshot = _build_report_archive_snapshot(gt.healing)
+    if set(ALL_CLINICAL_TASKS).issubset(gt.intent.requested_tasks):
+        return snapshot
+    prepared = _build_prepared_formal_report(gt)
+    if (
+        prepared.verification.status not in _ARCHIVABLE_REPORT_STATUSES
+        or not prepared.summary_md.strip()
+    ):
         return None
-    return _build_report_archive_snapshot(gt.healing)
+    return snapshot.model_copy(update={"version": 2, "prepared_report": prepared})
 
 
 def _load_json_object(raw: str | None) -> dict[str, Any]:
@@ -1491,6 +1535,13 @@ def _load_json_object(raw: str | None) -> dict[str, Any]:
     except (TypeError, ValueError):
         return {}
     return parsed if isinstance(parsed, dict) else {}
+
+
+def _message_verification_for_read(raw: str | None) -> dict[str, Any]:
+    """Never expose internal archival snapshots in chat-history API payloads."""
+    payload = _load_json_object(raw)
+    payload.pop("report_archive", None)
+    return payload
 
 
 def _report_response_from_row(
@@ -1548,6 +1599,44 @@ def _extract_risk_score_meta(
     return model_version, assessed_at, unavailable_reason
 
 
+_FAST_REPORT_RAG_KEYWORDS: dict[str, tuple[str, ...]] = {
+    "DIABETIC_FOOT": (
+        "diabetic foot ulcer",
+        "wound infection",
+        "wound healing",
+        "antimicrobial",
+    ),
+    "POST_OP_SSI": ("surgical site infection", "wound healing", "antimicrobial"),
+    "PRESSURE_ULCER": ("pressure ulcer", "wound healing", "wound infection"),
+    "DRUG_RESISTANT": (
+        "wound infection",
+        "MRSA",
+        "antibacterial",
+        "wound healing",
+        "biomaterials",
+    ),
+}
+
+
+def _local_formal_report_intent(wound_type: str) -> IntentPlan:
+    """Deterministic complete-report intent with ASCII keywords to skip routing/translation LLMs."""
+    return IntentPlan(
+        time_window_hours=48,
+        run_trend=True,
+        run_healing=True,
+        run_rag=True,
+        rag_keywords=list(
+            _FAST_REPORT_RAG_KEYWORDS.get(
+                wound_type, ("wound healing", "wound infection", "antimicrobial")
+            )
+        ),
+        recommended_charts=["microenv_trend", "lacs_kinetics", "area_healing"],
+        question_focus="general",
+        requires_forecast=True,
+        requested_tasks=list(ALL_CLINICAL_TASKS),
+    )
+
+
 async def generate_and_persist_report(
     db: DatabaseManager,
     session: AsyncSession,
@@ -1556,23 +1645,41 @@ async def generate_and_persist_report(
     doctor: TokenPayload,
     settings: Settings,
     transport: httpx.AsyncBaseTransport | None = None,
+    fast_local: bool = False,
+    source_ai_message_id: int | None = None,
 ) -> AiReportResponse:
     """Run the Verify-Before-Emit pipeline and persist a structured `t_ai_report` (DOCTOR only)."""
-    bundle = await execute_verified_pipeline(
-        db,
-        wound=wound,
-        question=(
-            f"请生成创面 {wound.wound_code}（{wound.wound_site}）的综合微环境评估、"
-            "4% LACS/ZFMs 动力学分析与愈合随访报告。"
-        ),
-        current_user=doctor,
-        settings=settings,
-        transport=transport,
+    report_question = (
+        f"请生成创面 {wound.wound_code}（{wound.wound_site}）的综合微环境评估、"
+        "4% LACS/ZFMs 动力学分析与愈合随访报告。"
     )
+    if fast_local:
+        bundle = await execute_verified_pipeline(
+            db,
+            wound=wound,
+            question=report_question,
+            current_user=doctor,
+            settings=settings,
+            transport=transport,
+            intent_override=_local_formal_report_intent(wound.wound_type),
+            force_local_draft=True,
+            rag_mode_override="BM25_ONLY",
+        )
+    else:
+        bundle = await execute_verified_pipeline(
+            db,
+            wound=wound,
+            question=report_question,
+            current_user=doctor,
+            settings=settings,
+            transport=transport,
+        )
     snapshot = _build_report_archive_snapshot(bundle.ground_truth.healing)
     risk_meta = snapshot.risk_score_meta
     ver_dict = bundle.verification.model_dump(mode="json")
     ver_dict["risk_score_meta"] = risk_meta.model_dump(mode="json")
+    if source_ai_message_id is not None:
+        ver_dict["source_ai_message_id"] = source_ai_message_id
     cites_list = [ev.model_dump(mode="json") for ev in bundle.citations]
 
     report = AiReport(
@@ -1595,7 +1702,7 @@ async def generate_and_persist_report(
 
     return _report_response_from_row(
         report,
-        verification=bundle.verification,
+        verification=ver_dict,
         charts=bundle.charts,
         citations=bundle.citations,
         risk_meta=risk_meta,
@@ -1608,8 +1715,8 @@ async def archive_verified_chat_message(
     wound: Wound,
     doctor: TokenPayload,
     message_id: int,
-) -> AiReportResponse:
-    """Archive one same-run verified report snapshot without rerunning LLM or RAG."""
+) -> AiReportResponse | None:
+    """Archive a prepared verified report, or return None so eligible legacy data is regenerated."""
     message_row = (
         await session.execute(
             select(AiMessage, AiSession.id)
@@ -1631,40 +1738,8 @@ async def archive_verified_chat_message(
         raise AiMessageArchiveUnavailableError("AI message is not eligible for archival") from None
     if verified_status not in _ARCHIVABLE_REPORT_STATUSES or not message.content.strip():
         raise AiMessageArchiveUnavailableError("AI message is not eligible for archival")
-    try:
-        verification_payload = json.loads(message.verification_json or "{}")
-    except (TypeError, ValueError):
-        raise AiMessageArchiveUnavailableError(
-            "AI message archive snapshot is unavailable"
-        ) from None
-    if not isinstance(verification_payload, dict):
-        raise AiMessageArchiveUnavailableError("AI message archive snapshot is unavailable")
-    snapshot_raw = verification_payload.pop("report_archive", None)
-    if not isinstance(snapshot_raw, dict):
-        raise AiMessageArchiveUnavailableError("AI message archive snapshot is unavailable")
-    try:
-        snapshot = ReportArchiveSnapshot.model_validate(snapshot_raw)
-    except (ValidationError, TypeError, ValueError):
-        raise AiMessageArchiveUnavailableError(
-            "AI message archive snapshot is unavailable"
-        ) from None
-    try:
-        charts = json.loads(message.charts_json or "[]")
-        citations = json.loads(message.citations_json or "[]")
-    except (TypeError, ValueError):
-        raise AiMessageArchiveUnavailableError(
-            "AI message archive snapshot is unavailable"
-        ) from None
-    if not isinstance(charts, list) or not isinstance(citations, list):
-        raise AiMessageArchiveUnavailableError("AI message archive snapshot is unavailable")
 
-    charts_payload: list[dict[str, Any]] = charts
-    citations_payload: list[dict[str, Any]] = citations
-    verification_payload["risk_score_meta"] = snapshot.risk_score_meta.model_dump(mode="json")
-    verification_payload["source_ai_message_id"] = message.id
-    verification_payload["source_ai_session_id"] = ai_session_id
-
-    # Serialize archive retries per wound so the same verified source message maps to one report.
+    # Serialize archive retries per wound so one source message maps to exactly one report.
     await session.scalar(select(Wound.id).where(Wound.id == wound.id).with_for_update())
     existing_reports = list(
         (
@@ -1679,14 +1754,61 @@ async def archive_verified_chat_message(
     for existing in existing_reports:
         if _load_json_object(existing.verification_json).get("source_ai_message_id") == message.id:
             await session.commit()
-            return _report_response_from_row(
-                existing,
-                verification=verification_payload,
-                charts=charts_payload,
-                citations=citations_payload,
-                risk_meta=snapshot.risk_score_meta,
-            )
+            reports = await list_wound_reports(session, wound.id)
+            match = next((row for row in reports if row.id == existing.id), None)
+            if match is not None:
+                return match
+            raise AiMessageArchiveUnavailableError("AI message archive snapshot is unavailable")
 
+    verification_payload = _load_json_object(message.verification_json)
+    snapshot_raw = verification_payload.pop("report_archive", None)
+    snapshot: ReportArchiveSnapshot | None = None
+    if isinstance(snapshot_raw, dict):
+        try:
+            snapshot = ReportArchiveSnapshot.model_validate(snapshot_raw)
+        except (ValidationError, TypeError, ValueError):
+            snapshot = None
+    if snapshot is None:
+        # Commit the lock before the route performs local deterministic regeneration.
+        await session.commit()
+        return None
+
+    charts_payload: list[dict[str, Any]]
+    citations_payload: list[dict[str, Any]]
+    if snapshot.prepared_report is not None:
+        prepared = snapshot.prepared_report
+        if (
+            prepared.verification.status not in _ARCHIVABLE_REPORT_STATUSES
+            or not prepared.summary_md.strip()
+        ):
+            await session.commit()
+            return None
+        report_verification = prepared.verification.model_dump(mode="json")
+        report_status = prepared.verification.status
+        summary_md = prepared.summary_md
+        charts_payload = prepared.charts
+        citations_payload = prepared.citations
+        report_model_used = prepared.model_used
+    else:
+        try:
+            charts = json.loads(message.charts_json or "[]")
+            citations = json.loads(message.citations_json or "[]")
+        except (TypeError, ValueError):
+            await session.commit()
+            return None
+        if not isinstance(charts, list) or not isinstance(citations, list):
+            await session.commit()
+            return None
+        charts_payload = charts
+        citations_payload = citations
+        report_verification = verification_payload
+        report_status = verified_status
+        summary_md = message.content
+        report_model_used = message.model_used
+
+    report_verification["risk_score_meta"] = snapshot.risk_score_meta.model_dump(mode="json")
+    report_verification["source_ai_message_id"] = message.id
+    report_verification["source_ai_session_id"] = ai_session_id
     report = AiReport(
         wound_id=wound.id,
         session_id=snapshot.risk_score_meta.session_id,
@@ -1694,19 +1816,19 @@ async def archive_verified_chat_message(
         infection_risk_score=snapshot.infection_risk_score,
         predicted_healing_days=snapshot.predicted_healing_days,
         lacs_release_advice=snapshot.lacs_release_advice,
-        verification_status=verified_status.value,
-        summary_md=message.content,
+        verification_status=report_status.value,
+        summary_md=summary_md,
         charts_json=json.dumps(charts_payload, ensure_ascii=False),
-        verification_json=json.dumps(verification_payload, ensure_ascii=False),
+        verification_json=json.dumps(report_verification, ensure_ascii=False),
         citations_json=json.dumps(citations_payload, ensure_ascii=False),
-        model_used=message.model_used,
+        model_used=report_model_used,
     )
     session.add(report)
     await session.commit()
     await session.refresh(report)
     return _report_response_from_row(
         report,
-        verification=verification_payload,
+        verification=report_verification,
         charts=charts_payload,
         citations=citations_payload,
         risk_meta=snapshot.risk_score_meta,
@@ -1862,9 +1984,7 @@ async def list_user_ai_sessions(
                             json.loads(m.pipeline_trace_json) if m.pipeline_trace_json else []
                         ),
                         charts=json.loads(m.charts_json) if m.charts_json else [],
-                        verification=(
-                            json.loads(m.verification_json) if m.verification_json else {}
-                        ),
+                        verification=_message_verification_for_read(m.verification_json),
                         citations=json.loads(m.citations_json) if m.citations_json else [],
                         model_used=m.model_used,
                         created_at=m.created_at,
