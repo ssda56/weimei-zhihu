@@ -296,7 +296,7 @@ function WoundDetail({ wound }: { wound: WoundRecord }) {
         // Already deleted in another tab: reconcile the local list instead of keeping a ghost.
         reconcileLocalDeletion(`报告 #${target.id} 已不存在，已从当前列表移除。`);
       } else {
-        setReportDeleteError("删除失败，报告仍保留。请检查网络连接后重试。");
+        setReportDeleteError("未能确认删除结果，请刷新 AI 报告列表核对后重试。");
       }
     } finally {
       reportDeleteLock.current = false;
