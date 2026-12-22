@@ -201,6 +201,7 @@ interface TelemetryState {
   replacePatchSession: (woundId: number, patchId: number, detail?: string) => Promise<void>;
   refreshPatchEvents: (woundId: number, sessionId: number) => Promise<void>;
   addAiReport: (woundId: number, report: AiReport) => void;
+  removeAiReport: (woundId: number, reportId: number) => void;
 }
 
 function initialClinicalData() {
@@ -1261,6 +1262,19 @@ export const useTelemetryStore = create<TelemetryState>((set, get) => ({
         aiReportsByWound: {
           ...state.aiReportsByWound,
           [woundId]: next,
+        },
+      };
+    });
+  },
+
+  removeAiReport: (woundId, reportId) => {
+    set((state) => {
+      const existing = state.aiReportsByWound[woundId];
+      if (!existing) return state;
+      return {
+        aiReportsByWound: {
+          ...state.aiReportsByWound,
+          [woundId]: existing.filter((item) => item.id !== reportId),
         },
       };
     });

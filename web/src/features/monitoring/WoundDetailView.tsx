@@ -1,6 +1,6 @@
 import { PatchLifecycleBadge } from "@/components/shared/PatchLifecycleBadge";
 import { buildWoundRoute, useRouteWoundContext, WoundSelectionPrompt } from "@/components/shared/WoundRoute";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import type { EChartsOption } from "echarts";
 import {
@@ -16,9 +16,11 @@ import {
   RefreshCw,
   Ruler,
   Sparkles,
+  Trash2,
 } from "lucide-react";
 import {
   limitedScopeLabel,
+  type AiReport,
   type WoundRecord,
   type MonitoringSession,
   CARE_EVENT_LABELS,
@@ -29,6 +31,7 @@ import {
   WOUND_TYPE_LABELS,
 } from "@/api/types";
 import { MODEL_VERSION } from "@/api/mockData";
+import { deleteAiReportApi } from "@/api/service";
 import { DataProvenanceBadge } from "@/components/shared/DataProvenanceBadge";
 import type { ProvenanceKind } from "@/components/shared/DataProvenanceBadge";
 import {
@@ -38,7 +41,7 @@ import {
 import type { LiteratureCitation } from "@/api/types";
 import { CitationDrawer } from "@/features/ai/CitationDrawer";
 import { SafeMarkdown } from "@/components/shared/SafeMarkdown";
-import { Button, SegmentedTabs } from "@/components/ui/Primitives";
+import { Button, Dialog, SegmentedTabs } from "@/components/ui/Primitives";
 import {
   formatMetricValue,
   METRIC_KEYS,
@@ -123,6 +126,7 @@ function WoundDetail({ wound }: { wound: WoundRecord }) {
   const measurementsByWound = useTelemetryStore((s) => s.measurementsByWound);
   const careEventsByWound = useTelemetryStore((s) => s.careEventsByWound);
   const aiReportsByWound = useTelemetryStore((s) => s.aiReportsByWound);
+  const removeAiReport = useTelemetryStore((s) => s.removeAiReport);
   const liveTick = useTelemetryStore((s) => s.liveTick);
 
   const readingsBySession = useTelemetryStore((s) => s.readingsBySession);
@@ -223,6 +227,14 @@ function WoundDetail({ wound }: { wound: WoundRecord }) {
   const [measureOpen, setMeasureOpen] = useState(false);
   const [eventOpen, setEventOpen] = useState(false);
   const [patchOpen, setPatchOpen] = useState(false);
+  const [pendingReportDelete, setPendingReportDelete] = useState<AiReport | null>(null);
+  const [deletingReport, setDeletingReport] = useState(false);
+  const [reportDeleteError, setReportDeleteError] = useState<string | null>(null);
+  const [reportNotice, setReportNotice] = useState<{
+    tone: "success" | "warning";
+    text: string;
+  } | null>(null);
+  const reportDeleteLock = useRef(false);
 
   const toggleMetric = (key: MetricKey) => {
     setActiveMetrics((prev) => {
@@ -236,6 +248,60 @@ function WoundDetail({ wound }: { wound: WoundRecord }) {
       }
       return [...prev, key];
     });
+  };
+
+  const handleOpenReportDelete = (report: AiReport) => {
+    if (deletingReport) return;
+    setReportDeleteError(null);
+    setReportNotice(null);
+    setPendingReportDelete(report);
+  };
+
+  const handleCancelReportDelete = () => {
+    if (deletingReport) return;
+    setPendingReportDelete(null);
+    setReportDeleteError(null);
+  };
+
+  const handleConfirmReportDelete = async () => {
+    const target = pendingReportDelete;
+    if (!target || deletingReport || reportDeleteLock.current) return;
+    const requestWoundId = wound.id;
+    reportDeleteLock.current = true;
+    setDeletingReport(true);
+    setReportDeleteError(null);
+    setReportNotice(null);
+    const reconcileLocalDeletion = (warning?: string) => {
+      removeAiReport(requestWoundId, target.id);
+      const remaining = aiReports.filter((report) => report.id !== target.id);
+      setExpandedReportId((current) =>
+        current === target.id ? remaining[0]?.id ?? null : current,
+      );
+      if (expandedReportId === target.id) setCitation(null);
+      setPendingReportDelete(null);
+      setReportNotice({
+        tone: warning ? "warning" : "success",
+        text: warning ?? `已删除 AI 临床分析报告 #${target.id}。`,
+      });
+    };
+    try {
+      await deleteAiReportApi(requestWoundId, target.id);
+      reconcileLocalDeletion();
+    } catch (error) {
+      if (
+        error instanceof Error &&
+        error.message.startsWith("API 404:") &&
+        error.message.includes("AI report not found")
+      ) {
+        // Already deleted in another tab: reconcile the local list instead of keeping a ghost.
+        reconcileLocalDeletion(`报告 #${target.id} 已不存在，已从当前列表移除。`);
+      } else {
+        setReportDeleteError("未能确认删除结果，请刷新 AI 报告列表核对后重试。");
+      }
+    } finally {
+      reportDeleteLock.current = false;
+      setDeletingReport(false);
+    }
   };
 
   // Filter readings by time window + extrema-preserving downsampling
@@ -1290,6 +1356,24 @@ function WoundDetail({ wound }: { wound: WoundRecord }) {
         {/* Tab 4: Persisted AI Reports */}
         {bottomTab === "reports" ? (
           <div className="space-y-3">
+            {reportNotice ? (
+              <div
+                role="status"
+                className={cn(
+                  "rounded-xl border px-3.5 py-2 text-xs font-medium",
+                  reportNotice.tone === "success"
+                    ? "bg-emerald-50 border-emerald-200 text-emerald-800"
+                    : "bg-amber-50 border-amber-200 text-amber-800",
+                )}
+              >
+                {reportNotice.text}
+              </div>
+            ) : null}
+            {aiReports.length === 0 ? (
+              <p className="py-4 text-center text-xs text-ink-secondary">
+                暂无已归档 AI 临床分析报告。
+              </p>
+            ) : null}
             {aiReports.map((rep) => {
               const expanded = expandedReportId === rep.id;
               const vMeta = VERIFICATION_META[rep.verification.status];
@@ -1331,7 +1415,7 @@ function WoundDetail({ wound }: { wound: WoundRecord }) {
                         {rep.modelUsed}
                       </span>
                     </div>
-                    <div className="flex items-center gap-2">
+                    <div className="flex flex-wrap items-center gap-2">
                       <span className="text-[11px] text-ink-secondary tabular-nums">
                         {formatFullDateTime(rep.createdAt)}
                       </span>
@@ -1343,6 +1427,17 @@ function WoundDetail({ wound }: { wound: WoundRecord }) {
                         }
                       >
                         {expanded ? "收起明细" : "展开完整报告与五层校验"}
+                      </Button>
+                      <Button
+                        size="xs"
+                        variant="outline"
+                        className="border-red-200 text-red-600 hover:bg-red-50"
+                        disabled={deletingReport}
+                        onClick={() => handleOpenReportDelete(rep)}
+                        aria-label={`删除 AI 临床分析报告 #${rep.id}`}
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                        <span>删除</span>
                       </Button>
                     </div>
                   </div>
@@ -1410,6 +1505,51 @@ function WoundDetail({ wound }: { wound: WoundRecord }) {
         onClose={() => setPatchOpen(false)}
         woundId={wound.id}
       />
+
+      {pendingReportDelete ? (
+        <Dialog
+          open
+          closeDisabled={deletingReport}
+          onClose={handleCancelReportDelete}
+          title="删除已归档 AI 报告？"
+          description={`AI 临床分析报告 #${pendingReportDelete.id}`}
+        >
+          <div className="space-y-3 text-sm leading-relaxed">
+            <p>
+              将永久删除该份已归档报告
+              <strong className="break-words">
+                《{pendingReportDelete.summaryMd.split("\n")[0]?.replace(/[#*`]/g, "").trim() || `报告 #${pendingReportDelete.id}`}》。
+              </strong>
+            </p>
+            <p className="rounded-xl p-3 bg-red-50 text-red-800">
+              <strong>删除后无法恢复。</strong>仅删除这条已归档报告，不改动原始 AI 会话消息及其他报告。
+            </p>
+            {reportDeleteError ? (
+              <p role="alert" className="rounded-xl p-3 bg-red-50 text-red-800">
+                {reportDeleteError}
+              </p>
+            ) : null}
+            <div className="flex justify-end gap-2">
+              <Button
+                variant="secondary"
+                disabled={deletingReport}
+                onClick={handleCancelReportDelete}
+              >
+                取消
+              </Button>
+              <Button
+                variant="outline"
+                className="border-red-200 text-red-600 hover:bg-red-50"
+                disabled={deletingReport}
+                onClick={() => void handleConfirmReportDelete()}
+              >
+                <Trash2 className="w-4 h-4" />
+                {deletingReport ? "正在删除…" : "确认删除报告"}
+              </Button>
+            </div>
+          </div>
+        </Dialog>
+      ) : null}
     </div>
   );
 }

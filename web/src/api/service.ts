@@ -705,6 +705,20 @@ export async function createMonitoringSessionApi(payload: {
   return { ...mapSession(raw), patchSn: String(raw.patch_sn ?? "") };
 }
 
+export async function deleteAiReportApi(woundId: number, reportId: number): Promise<void> {
+  if (!Number.isInteger(woundId) || woundId <= 0 || !Number.isInteger(reportId) || reportId <= 0) {
+    throw new Error("无效的 AI 报告。");
+  }
+  if (USE_MOCK_DATA) return;
+  const raw = await apiFetch<Record<string, unknown>>(`/ai/reports/${woundId}/${reportId}`, {
+    method: "DELETE",
+    token: currentToken(),
+  });
+  if (positiveInt(raw?.id) !== reportId || raw?.deleted !== true) {
+    throw new Error("无法确认报告删除结果，请刷新 AI 报告列表核对。");
+  }
+}
+
 export async function generateAiReportApi(woundId: number): Promise<AiReport> {
   const raw = await apiFetch<Record<string, unknown>>(`/ai/reports/${woundId}`, {
     method: "POST",
