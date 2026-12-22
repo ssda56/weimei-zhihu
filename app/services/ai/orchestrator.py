@@ -78,6 +78,10 @@ class AiMessageArchiveUnavailableError(ValueError):
     """Message is not an eligible, complete, snapshot-backed formal report."""
 
 
+class AiReportNotFoundError(LookupError):
+    """Archived AI report does not exist under the requested wound."""
+
+
 _ARCHIVABLE_REPORT_STATUSES = frozenset(
     {VerificationStatus.PASSED, VerificationStatus.PARTIAL, VerificationStatus.CORRECTED}
 )
@@ -1902,6 +1906,27 @@ async def archive_report_for_message(
             fast_local=True,
             source_ai_message_id=message_id,
         )
+
+
+async def delete_wound_ai_report(
+    session: AsyncSession,
+    *,
+    wound_id: int,
+    report_id: int,
+) -> None:
+    """Permanently delete one archived report inside the specified wound; keep source chats."""
+    try:
+        result = await session.execute(
+            delete(AiReport)
+            .where(AiReport.id == report_id, AiReport.wound_id == wound_id)
+            .execution_options(synchronize_session=False)
+        )
+        if not isinstance(result, CursorResult) or result.rowcount != 1:
+            raise AiReportNotFoundError("AI report not found")
+        await session.commit()
+    except Exception:
+        await session.rollback()
+        raise
 
 
 async def _annotate_citation_availability(session: AsyncSession, citation_lists: list[Any]) -> None:

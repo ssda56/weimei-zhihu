@@ -19,6 +19,7 @@ from app.core.security import TokenPayload
 from app.schemas.ai import (
     AiChatStreamRequest,
     AiReportArchiveRequest,
+    AiReportDeleteResponse,
     AiReportResponse,
     AiSessionDeleteResponse,
     AiSessionResponse,
@@ -27,10 +28,12 @@ from app.schemas.ai import (
 from app.services.ai.orchestrator import (
     AiMessageArchiveUnavailableError,
     AiMessageNotFoundError,
+    AiReportNotFoundError,
     AiSessionNotFoundError,
     AiSessionWoundMismatchError,
     archive_report_for_message,
     delete_user_ai_session,
+    delete_wound_ai_report,
     generate_and_persist_report,
     list_user_ai_sessions,
     list_wound_reports,
@@ -199,6 +202,25 @@ async def post_ai_report_archive(
             status_code=status.HTTP_409_CONFLICT,
             detail=str(exc),
         ) from None
+
+
+@router.delete("/reports/{wound_id}/{report_id}", response_model=AiReportDeleteResponse)
+async def delete_ai_report(
+    wound_id: int,
+    report_id: Annotated[int, Path(gt=0)],
+    doctor: Annotated[TokenPayload, Depends(require_doctor)],
+    session: Annotated[AsyncSession, Depends(get_db_session)],
+) -> AiReportDeleteResponse:
+    """Permanently delete one archived report under this wound (DOCTOR only)."""
+    wound = await authorize_wound_access(wound_id, doctor, session)
+    try:
+        await delete_wound_ai_report(session, wound_id=wound.id, report_id=report_id)
+    except AiReportNotFoundError:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="AI report not found",
+        ) from None
+    return AiReportDeleteResponse(id=report_id, deleted=True)
 
 
 @router.get("/reports/{wound_id}", response_model=list[AiReportResponse])

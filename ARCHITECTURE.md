@@ -416,6 +416,7 @@ class VerificationStatus(StrEnum):
 | | `POST /api/v1/ai/reports/{wound_id}` | `DOCTOR` | 常规完整在线生成并持久化经过五层校验的结构化 AI 临床诊断与愈合预测报告 |
 | | `POST /api/v1/ai/reports/{wound_id}/archive` | `DOCTOR`（仅源会话所有者） | 快速归档：优先复用该回答落库时预准备并通过五层校验的完整正式报告快照；专项回答由同次运行 GroundTruth 本地确定性合成完整报告并独立校验，不直接把专项文本冒充正式报告；无快照旧消息以完整确定性意图 + 本地 BM25 + 本地确定性草稿快速生成并五层校验，不调用在线意图/草稿 LLM。会话归属、创面、角色、核验状态全部校验，缺失/越权 404、不可归档 409，同一源消息重复归档幂等 |
 | | `GET /api/v1/ai/reports/{wound_id}` | 授权用户 | 查看指定创面的历史 AI 诊断报告列表 |
+| | `DELETE /api/v1/ai/reports/{wound_id}/{report_id}` | `DOCTOR` | 永久删除指定创面下一份已归档 AI 报告；校验路径创面与报告归属，缺失/跨创面统一 404；仅删除 `t_ai_report`，不改动源会话消息及其他报告 |
 
 ---
 

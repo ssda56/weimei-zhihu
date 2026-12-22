@@ -72,6 +72,13 @@ class AiReportArchiveRequest(BaseModel):
     message_id: int = Field(gt=0)
 
 
+class AiReportDeleteResponse(BaseModel):
+    """Acknowledgement for a permanently deleted archived AI report."""
+
+    id: int
+    deleted: bool = True
+
+
 class AiReportResponse(BaseModel):
     """Persisted 5-layer verified clinical wound assessment report."""
 
