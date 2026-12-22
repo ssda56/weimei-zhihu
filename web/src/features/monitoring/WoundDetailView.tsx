@@ -332,6 +332,7 @@ function WoundDetail({ wound }: { wound: WoundRecord }) {
         type: "value" as const,
         name: `${spec.shortLabel} (${spec.unit})`,
         position: idx === 0 ? ("left" as const) : ("right" as const),
+        nameGap: 16,
         nameTextStyle: { color: "#4A655D", fontSize: 11 },
         axisLabel: { color: "#4A655D", fontSize: 11 },
         splitLine: {
@@ -350,12 +351,30 @@ function WoundDetail({ wound }: { wound: WoundRecord }) {
         yAxis: number;
         name: string;
         lineStyle: { color: string; type: "dashed" };
+        label: {
+          position: "insideStartTop" | "insideStartBottom";
+          formatter: string;
+          fontSize: number;
+          color: string;
+          backgroundColor: string;
+          padding: [number, number];
+          borderRadius: number;
+        };
       }> = [];
       if (spec.warningHigh !== undefined) {
         markLineData.push({
           yAxis: spec.warningHigh,
           name: "预警上限",
           lineStyle: { color: "#D97706", type: "dashed" },
+          label: {
+            position: "insideStartBottom",
+            formatter: "预警上限 {c}",
+            fontSize: 10,
+            color: "#B45309",
+            backgroundColor: "rgba(255,255,255,0.92)",
+            padding: [2, 4],
+            borderRadius: 3,
+          },
         });
       }
       if (spec.criticalHigh !== undefined) {
@@ -363,6 +382,15 @@ function WoundDetail({ wound }: { wound: WoundRecord }) {
           yAxis: spec.criticalHigh,
           name: "高危阈值",
           lineStyle: { color: "#DC2626", type: "dashed" },
+          label: {
+            position: "insideStartTop",
+            formatter: "高危阈值 {c}",
+            fontSize: 10,
+            color: "#DC2626",
+            backgroundColor: "rgba(255,255,255,0.92)",
+            padding: [2, 4],
+            borderRadius: 3,
+          },
         });
       }
 
@@ -397,11 +425,6 @@ function WoundDetail({ wound }: { wound: WoundRecord }) {
             ? {
                 silent: true,
                 symbol: "none",
-                label: {
-                  formatter: "{b}: {c}",
-                  fontSize: 10,
-                  color: "#4A655D",
-                },
                 data: markLineData,
               }
             : undefined,
@@ -419,9 +442,13 @@ function WoundDetail({ wound }: { wound: WoundRecord }) {
       legend: {
         top: 0,
         left: 0,
+        itemWidth: 22,
+        itemHeight: 10,
+        itemGap: 18,
         textStyle: { color: "#4A655D", fontSize: 11 },
       },
-      grid: { left: 56, right: activeMetrics.length > 1 ? 56 : 24, top: 38, bottom: 52 },
+      // Reserve a dedicated top band for legend above both axis names and inside-plot threshold tags.
+      grid: { left: 56, right: activeMetrics.length > 1 ? 56 : 24, top: 68, bottom: 52 },
       xAxis: {
         type: "category",
         data: xLabels,
