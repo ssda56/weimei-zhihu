@@ -73,6 +73,12 @@ async def evaluate_alerts(
 
         severity, threshold_desc = breach
         current_rank = _SEVERITY_RANK.get(severity, 0)
+        # Two-sided metrics (pH/temp/humidity) treat low and high breaches as distinct problems.
+        direction_filter = (
+            Alert.threshold_desc.like("≤%")
+            if threshold_desc.startswith("≤")
+            else Alert.threshold_desc.like("≥%")
+        )
         # One clinical episode spans readings, acknowledgement and monitoring-session rotation.
         # Keep source streams isolated so simulator alarms can never suppress real clinical alarms.
         blocking_severity = await session.scalar(
@@ -84,6 +90,7 @@ async def evaluate_alerts(
                 SensorReading.source_stream == reading.source_stream,
                 Alert.alert_type == "THRESHOLD",
                 Alert.metric_name == key,
+                direction_filter,
                 or_(
                     Alert.status.in_(_UNRESOLVED_STATUSES),
                     and_(

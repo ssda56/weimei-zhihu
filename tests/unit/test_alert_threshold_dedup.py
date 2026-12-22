@@ -197,6 +197,50 @@ async def test_only_severity_escalation_creates_new_alert_and_deescalation_is_si
         ]
 
 
+async def test_opposite_directions_on_two_sided_metric_are_distinct_episodes(
+    db_manager: DatabaseManager, test_settings: Settings
+) -> None:
+    session_ids = await _clean_session_ids(db_manager, test_settings)
+    now = now_mysql_naive().replace(microsecond=0)
+    async with db_manager.sessionmaker() as session:
+        monitoring = await session.get(MonitoringSession, session_ids[0])
+        assert monitoring is not None
+        low, _ = await _evaluate(session, monitoring, seq_no=1, recorded_at=now, ph_value=5.4)
+        assert [(item.metric_name, item.severity) for item in low] == [("ph", "CRITICAL")]
+        assert low[0].threshold_desc.startswith("≤")
+
+        high, _ = await _evaluate(
+            session,
+            monitoring,
+            seq_no=2,
+            recorded_at=now + timedelta(minutes=1),
+            ph_value=8.2,
+        )
+        assert [(item.metric_name, item.severity) for item in high] == [("ph", "CRITICAL")]
+        assert high[0].threshold_desc.startswith("≥")
+
+        repeat_low, _ = await _evaluate(
+            session,
+            monitoring,
+            seq_no=3,
+            recorded_at=now + timedelta(minutes=2),
+            ph_value=5.35,
+        )
+        repeat_high, _ = await _evaluate(
+            session,
+            monitoring,
+            seq_no=4,
+            recorded_at=now + timedelta(minutes=3),
+            ph_value=8.3,
+        )
+        assert repeat_low == [] and repeat_high == []
+        rows = list(
+            (await session.scalars(select(Alert).where(Alert.session_id == monitoring.id))).all()
+        )
+        assert len(rows) == 2
+        assert {row.threshold_desc[0] for row in rows} == {"≤", "≥"}
+
+
 async def test_different_breaching_metrics_remain_independent(
     db_manager: DatabaseManager, test_settings: Settings
 ) -> None:
