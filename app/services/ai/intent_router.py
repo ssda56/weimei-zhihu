@@ -30,7 +30,7 @@ class IntentPlan(BaseModel):
     requested_tasks: list[str] = Field(default_factory=list)
 
 
-_ALL_TASKS = [
+ALL_CLINICAL_TASKS: tuple[str, ...] = (
     "microenv_interpretation",
     "infection_trend",
     "area_change",
@@ -39,7 +39,7 @@ _ALL_TASKS = [
     "zfms_activity",
     "intervention_association",
     "literature_assist",
-]
+)
 
 
 def _detect_requested_tasks(question: str, requires_forecast: bool) -> list[str]:
@@ -53,7 +53,7 @@ def _detect_requested_tasks(question: str, requires_forecast: bool) -> list[str]
                 tasks.append(key)
 
     if ("完整" in q or "全面" in q) and any(k in q for k in ("报告", "评估", "诊断")):
-        add(*_ALL_TASKS)
+        add(*ALL_CLINICAL_TASKS)
     if any(k in q for k in ("微环境", "microenvironment", "拐点", "ph", "ph值")):
         add("microenv_interpretation")
     if any(k in q for k in ("感染", "infection", "mrsa", "耐药", "炎症", "红肿")):
@@ -228,6 +228,12 @@ async def route_intent(
                 parsed.time_window_hours = explicit_hours
             if not parsed.requested_tasks:
                 parsed.requested_tasks = fallback.requested_tasks
+            elif set(fallback.requested_tasks) == set(ALL_CLINICAL_TASKS):
+                # Explicit requests for a complete report must never lose a task just
+                # because the routing model returned a shorter list.
+                parsed.requested_tasks = list(
+                    dict.fromkeys([*parsed.requested_tasks, *fallback.requested_tasks])
+                )
             return parsed
     except Exception as exc:
         logger.warning("intent_router_fallback_to_rules", error=str(exc))

@@ -1252,12 +1252,18 @@ export const useTelemetryStore = create<TelemetryState>((set, get) => ({
   },
 
   addAiReport: (woundId, report) => {
-    set((state) => ({
-      aiReportsByWound: {
-        ...state.aiReportsByWound,
-        [woundId]: [report, ...(state.aiReportsByWound[woundId] ?? [])],
-      },
-    }));
+    set((state) => {
+      const existing = state.aiReportsByWound[woundId] ?? [];
+      const next = existing.some((item) => item.id === report.id)
+        ? existing.map((item) => (item.id === report.id ? report : item))
+        : [report, ...existing];
+      return {
+        aiReportsByWound: {
+          ...state.aiReportsByWound,
+          [woundId]: next,
+        },
+      };
+    });
   },
 }));
 

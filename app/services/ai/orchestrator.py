@@ -10,6 +10,7 @@ from datetime import datetime
 from typing import Any
 
 import httpx
+from pydantic import ValidationError
 from sqlalchemy import delete, desc, select
 from sqlalchemy.engine import CursorResult
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -35,10 +36,12 @@ from app.schemas.ai import AiMessageResponse, AiReportResponse, AiSessionRespons
 from app.schemas.common import VerificationStatus
 from app.services.ai.chart_builder import build_whitelisted_charts
 from app.services.ai.healing_service import HealingAssessmentResult, analyze_wound_healing
-from app.services.ai.intent_router import IntentPlan, route_intent
+from app.services.ai.intent_router import ALL_CLINICAL_TASKS, IntentPlan, route_intent
 from app.services.ai.schemas import (
     DraftClaim,
     MetricReference,
+    ReportArchiveSnapshot,
+    ReportRiskScoreMeta,
     StructuredClinicalDraft,
     VerificationResult,
 )
@@ -63,6 +66,19 @@ class AiSessionNotFoundError(LookupError):
 
 class AiSessionWoundMismatchError(ValueError):
     """Requested AI conversation belongs to a different wound."""
+
+
+class AiMessageNotFoundError(LookupError):
+    """Requested verified assistant message is not owned by this doctor and wound."""
+
+
+class AiMessageArchiveUnavailableError(ValueError):
+    """Message is not an eligible, complete, snapshot-backed formal report."""
+
+
+_ARCHIVABLE_REPORT_STATUSES = frozenset(
+    {VerificationStatus.PASSED, VerificationStatus.PARTIAL, VerificationStatus.CORRECTED}
+)
 
 
 async def validate_ai_session_binding(
@@ -1313,6 +1329,7 @@ async def stream_verified_chat_sse(
         steps[5] = {**steps[5], "status": "done", "duration_ms": max(1, total_ms // 10)}
         code = "persistence_error"
         try:
+            archive_snapshot = _archive_snapshot_for_turn(gt, verification)
             session_id_out, assistant_msg_id = await _persist_chat_turn(
                 db,
                 user_id=current_user.user_id,
@@ -1324,6 +1341,7 @@ async def stream_verified_chat_sse(
                 charts=charts,
                 citations=citations_payload,
                 model_used=model_used,
+                archive_snapshot=archive_snapshot,
             )
         except (AiSessionNotFoundError, AiSessionWoundMismatchError):
             code = "session_mismatch"
@@ -1377,6 +1395,7 @@ async def _persist_chat_turn(
     charts: list[dict[str, Any]],
     citations: list[dict[str, Any]],
     model_used: str,
+    archive_snapshot: ReportArchiveSnapshot | None = None,
 ) -> tuple[int, int]:
     async with db.sessionmaker() as session:
         ai_sess: AiSession | None = None
@@ -1408,6 +1427,10 @@ async def _persist_chat_turn(
         )
         session.add(user_msg)
 
+        verification_payload = verification.model_dump(mode="json")
+        if archive_snapshot is not None:
+            # Same-run report fields; internal archival metadata is stripped before a report row.
+            verification_payload["report_archive"] = archive_snapshot.model_dump(mode="json")
         assistant_msg = AiMessage(
             ai_session_id=ai_sess.id,
             role="assistant",
@@ -1415,7 +1438,7 @@ async def _persist_chat_turn(
             verification_status=verification.status.value,
             pipeline_trace_json=json.dumps(pipeline_trace, ensure_ascii=False),
             charts_json=json.dumps(charts, ensure_ascii=False),
-            verification_json=json.dumps(verification.model_dump(mode="json"), ensure_ascii=False),
+            verification_json=json.dumps(verification_payload, ensure_ascii=False),
             citations_json=json.dumps(citations, ensure_ascii=False),
             model_used=model_used,
         )
@@ -1430,6 +1453,73 @@ async def _persist_chat_turn(
 RISK_SCORE_UNAVAILABLE_REASON = (
     "当前监测会话暂无符合数据来源与质控要求的有效动力学评估，感染风险暂不可用"
 )
+
+
+def _build_report_archive_snapshot(healing: HealingAssessmentResult) -> ReportArchiveSnapshot:
+    """Capture the same-run structured fields needed to archive a formal report."""
+    risk_score = healing.latest_risk_score
+    return ReportArchiveSnapshot(
+        wound_stage=healing.current_stage,
+        infection_risk_score=risk_score,
+        predicted_healing_days=healing.predicted_healing_days,
+        lacs_release_advice=healing.lacs_release_advice[:255],
+        risk_score_meta=ReportRiskScoreMeta(
+            model_version=healing.model_version if risk_score is not None else None,
+            assessed_at=healing.latest_kinetics_assessed_at if risk_score is not None else None,
+            session_id=healing.active_session_id,
+            unavailable_reason=(None if risk_score is not None else RISK_SCORE_UNAVAILABLE_REASON),
+        ),
+    )
+
+
+def _archive_snapshot_for_turn(
+    gt: ClinicalGroundTruth, verification: VerificationResult
+) -> ReportArchiveSnapshot | None:
+    """Only a complete, eligible, verified report answer may be archived without rerunning AI."""
+    if verification.status not in _ARCHIVABLE_REPORT_STATUSES:
+        return None
+    if not verification.verified_markdown.strip():
+        return None
+    if not set(ALL_CLINICAL_TASKS).issubset(gt.intent.requested_tasks):
+        return None
+    return _build_report_archive_snapshot(gt.healing)
+
+
+def _load_json_object(raw: str | None) -> dict[str, Any]:
+    try:
+        parsed = json.loads(raw or "{}")
+    except (TypeError, ValueError):
+        return {}
+    return parsed if isinstance(parsed, dict) else {}
+
+
+def _report_response_from_row(
+    report: AiReport,
+    *,
+    verification: VerificationResult | dict[str, Any],
+    charts: list[dict[str, Any]],
+    citations: list[Any],
+    risk_meta: ReportRiskScoreMeta,
+) -> AiReportResponse:
+    return AiReportResponse(
+        id=report.id,
+        wound_id=report.wound_id,
+        session_id=report.session_id,
+        wound_stage=report.wound_stage,
+        infection_risk_score=report.infection_risk_score,
+        risk_score_model_version=risk_meta.model_version,
+        risk_score_assessed_at=risk_meta.assessed_at,
+        risk_score_unavailable_reason=risk_meta.unavailable_reason,
+        predicted_healing_days=report.predicted_healing_days,
+        lacs_release_advice=report.lacs_release_advice,
+        verification_status=VerificationStatus(report.verification_status),
+        summary_md=report.summary_md,
+        charts=charts,
+        verification=verification,
+        citations=citations,
+        model_used=report.model_used,
+        created_at=report.created_at,
+    )
 
 
 def _extract_risk_score_meta(
@@ -1479,33 +1569,19 @@ async def generate_and_persist_report(
         settings=settings,
         transport=transport,
     )
-    healing = bundle.ground_truth.healing
-    risk_score: int | None = healing.latest_risk_score
-    if risk_score is not None:
-        risk_model_version: str | None = healing.model_version
-        risk_assessed_at: datetime | None = healing.latest_kinetics_assessed_at
-        unavailable_reason: str | None = None
-    else:
-        risk_model_version = None
-        risk_assessed_at = None
-        unavailable_reason = RISK_SCORE_UNAVAILABLE_REASON
-
+    snapshot = _build_report_archive_snapshot(bundle.ground_truth.healing)
+    risk_meta = snapshot.risk_score_meta
     ver_dict = bundle.verification.model_dump(mode="json")
-    ver_dict["risk_score_meta"] = {
-        "model_version": risk_model_version,
-        "assessed_at": risk_assessed_at.isoformat() if risk_assessed_at is not None else None,
-        "session_id": healing.active_session_id,
-        "unavailable_reason": unavailable_reason,
-    }
+    ver_dict["risk_score_meta"] = risk_meta.model_dump(mode="json")
     cites_list = [ev.model_dump(mode="json") for ev in bundle.citations]
 
     report = AiReport(
         wound_id=wound.id,
-        session_id=healing.active_session_id,
-        wound_stage=healing.current_stage,
-        infection_risk_score=risk_score,
-        predicted_healing_days=healing.predicted_healing_days,
-        lacs_release_advice=healing.lacs_release_advice[:255],
+        session_id=risk_meta.session_id,
+        wound_stage=snapshot.wound_stage,
+        infection_risk_score=snapshot.infection_risk_score,
+        predicted_healing_days=snapshot.predicted_healing_days,
+        lacs_release_advice=snapshot.lacs_release_advice,
         verification_status=bundle.verification.status.value,
         summary_md=bundle.verification.verified_markdown,
         charts_json=json.dumps(bundle.charts, ensure_ascii=False),
@@ -1517,24 +1593,123 @@ async def generate_and_persist_report(
     await session.commit()
     await session.refresh(report)
 
-    return AiReportResponse(
-        id=report.id,
-        wound_id=report.wound_id,
-        session_id=report.session_id,
-        wound_stage=report.wound_stage,
-        infection_risk_score=report.infection_risk_score,
-        risk_score_model_version=risk_model_version,
-        risk_score_assessed_at=risk_assessed_at,
-        risk_score_unavailable_reason=unavailable_reason,
-        predicted_healing_days=report.predicted_healing_days,
-        lacs_release_advice=report.lacs_release_advice,
-        verification_status=VerificationStatus(report.verification_status),
-        summary_md=report.summary_md,
-        charts=bundle.charts,
+    return _report_response_from_row(
+        report,
         verification=bundle.verification,
+        charts=bundle.charts,
         citations=bundle.citations,
-        model_used=report.model_used,
-        created_at=report.created_at,
+        risk_meta=risk_meta,
+    )
+
+
+async def archive_verified_chat_message(
+    session: AsyncSession,
+    *,
+    wound: Wound,
+    doctor: TokenPayload,
+    message_id: int,
+) -> AiReportResponse:
+    """Archive one same-run verified report snapshot without rerunning LLM or RAG."""
+    message_row = (
+        await session.execute(
+            select(AiMessage, AiSession.id)
+            .join(AiSession, AiSession.id == AiMessage.ai_session_id)
+            .where(
+                AiMessage.id == message_id,
+                AiMessage.role == "assistant",
+                AiSession.user_id == doctor.user_id,
+                AiSession.wound_id == wound.id,
+            )
+        )
+    ).first()
+    if message_row is None:
+        raise AiMessageNotFoundError("Verified AI message not found")
+    message, ai_session_id = message_row
+    try:
+        verified_status = VerificationStatus(message.verification_status)
+    except ValueError:
+        raise AiMessageArchiveUnavailableError("AI message is not eligible for archival") from None
+    if verified_status not in _ARCHIVABLE_REPORT_STATUSES or not message.content.strip():
+        raise AiMessageArchiveUnavailableError("AI message is not eligible for archival")
+    try:
+        verification_payload = json.loads(message.verification_json or "{}")
+    except (TypeError, ValueError):
+        raise AiMessageArchiveUnavailableError(
+            "AI message archive snapshot is unavailable"
+        ) from None
+    if not isinstance(verification_payload, dict):
+        raise AiMessageArchiveUnavailableError("AI message archive snapshot is unavailable")
+    snapshot_raw = verification_payload.pop("report_archive", None)
+    if not isinstance(snapshot_raw, dict):
+        raise AiMessageArchiveUnavailableError("AI message archive snapshot is unavailable")
+    try:
+        snapshot = ReportArchiveSnapshot.model_validate(snapshot_raw)
+    except (ValidationError, TypeError, ValueError):
+        raise AiMessageArchiveUnavailableError(
+            "AI message archive snapshot is unavailable"
+        ) from None
+    try:
+        charts = json.loads(message.charts_json or "[]")
+        citations = json.loads(message.citations_json or "[]")
+    except (TypeError, ValueError):
+        raise AiMessageArchiveUnavailableError(
+            "AI message archive snapshot is unavailable"
+        ) from None
+    if not isinstance(charts, list) or not isinstance(citations, list):
+        raise AiMessageArchiveUnavailableError("AI message archive snapshot is unavailable")
+
+    charts_payload: list[dict[str, Any]] = charts
+    citations_payload: list[dict[str, Any]] = citations
+    verification_payload["risk_score_meta"] = snapshot.risk_score_meta.model_dump(mode="json")
+    verification_payload["source_ai_message_id"] = message.id
+    verification_payload["source_ai_session_id"] = ai_session_id
+
+    # Serialize archive retries per wound so the same verified source message maps to one report.
+    await session.scalar(select(Wound.id).where(Wound.id == wound.id).with_for_update())
+    existing_reports = list(
+        (
+            await session.scalars(
+                select(AiReport)
+                .where(AiReport.wound_id == wound.id)
+                .order_by(AiReport.id.asc())
+                .with_for_update()
+            )
+        ).all()
+    )
+    for existing in existing_reports:
+        if _load_json_object(existing.verification_json).get("source_ai_message_id") == message.id:
+            await session.commit()
+            return _report_response_from_row(
+                existing,
+                verification=verification_payload,
+                charts=charts_payload,
+                citations=citations_payload,
+                risk_meta=snapshot.risk_score_meta,
+            )
+
+    report = AiReport(
+        wound_id=wound.id,
+        session_id=snapshot.risk_score_meta.session_id,
+        wound_stage=snapshot.wound_stage,
+        infection_risk_score=snapshot.infection_risk_score,
+        predicted_healing_days=snapshot.predicted_healing_days,
+        lacs_release_advice=snapshot.lacs_release_advice,
+        verification_status=verified_status.value,
+        summary_md=message.content,
+        charts_json=json.dumps(charts_payload, ensure_ascii=False),
+        verification_json=json.dumps(verification_payload, ensure_ascii=False),
+        citations_json=json.dumps(citations_payload, ensure_ascii=False),
+        model_used=message.model_used,
+    )
+    session.add(report)
+    await session.commit()
+    await session.refresh(report)
+    return _report_response_from_row(
+        report,
+        verification=verification_payload,
+        charts=charts_payload,
+        citations=citations_payload,
+        risk_meta=snapshot.risk_score_meta,
     )
 
 

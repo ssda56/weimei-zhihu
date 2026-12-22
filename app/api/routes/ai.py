@@ -18,14 +18,18 @@ from app.core.database import DatabaseManager
 from app.core.security import TokenPayload
 from app.schemas.ai import (
     AiChatStreamRequest,
+    AiReportArchiveRequest,
     AiReportResponse,
     AiSessionDeleteResponse,
     AiSessionResponse,
     AiStatusResponse,
 )
 from app.services.ai.orchestrator import (
+    AiMessageArchiveUnavailableError,
+    AiMessageNotFoundError,
     AiSessionNotFoundError,
     AiSessionWoundMismatchError,
+    archive_verified_chat_message,
     delete_user_ai_session,
     generate_and_persist_report,
     list_user_ai_sessions,
@@ -158,6 +162,38 @@ async def post_ai_report(
         doctor=doctor,
         settings=settings,
     )
+
+
+@router.post(
+    "/reports/{wound_id}/archive",
+    response_model=AiReportResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+async def post_ai_report_archive(
+    wound_id: int,
+    payload: AiReportArchiveRequest,
+    doctor: Annotated[TokenPayload, Depends(require_doctor)],
+    session: Annotated[AsyncSession, Depends(get_db_session)],
+) -> AiReportResponse:
+    """Archive a complete verified report message from this doctor's own session (DOCTOR only)."""
+    wound = await authorize_wound_access(wound_id, doctor, session)
+    try:
+        return await archive_verified_chat_message(
+            session,
+            wound=wound,
+            doctor=doctor,
+            message_id=payload.message_id,
+        )
+    except AiMessageNotFoundError:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Verified AI message not found",
+        ) from None
+    except AiMessageArchiveUnavailableError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=str(exc),
+        ) from None
 
 
 @router.get("/reports/{wound_id}", response_model=list[AiReportResponse])

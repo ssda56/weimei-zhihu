@@ -413,7 +413,8 @@ class VerificationStatus(StrEnum):
 | | `GET /api/v1/ai/sessions` | 登录用户 | 获取当前用户的历史 AI 会话列表 (`t_ai_session`)；支持可选 `wound_id` 参数（经 `authorize_wound_access` 鉴权后按创面严格过滤） |
 | | `DELETE /api/v1/ai/sessions/{ai_session_id}` | 登录用户（仅会话所有者） | 永久删除本人指定 AI 会话及其全部消息（单事务，缺失或非本人统一 404）；不影响其他会话及正式 AI 报告 |
 | | `POST /api/v1/ai/chat/stream` | 授权用户 | **Verify-Before-Emit SSE 接口**（携带 `wound_id` 与可选 `ai_session_id > 0`），SSE 启动前强制核验 `(user_id, wound_id, ai_session_id)` 三元归属（不存在/非本人 404，跨创面或历史空创面 409），流入口与持久化阶段再次双保险校验；LLM 等待期每 3s 发送 `: keepalive` 心跳防断流，严格按序推送：`stage` → `verification` → `verified_chunk` → `charts` → `citations` → `done`；任一环节失败发送 `error` 终止事件并回收后台任务，严禁伪装完成 |
-| | `POST /api/v1/ai/reports/{wound_id}` | `DOCTOR` | 一键生成并持久化经过五层校验的结构化 AI 临床诊断与愈合预测报告 |
+| | `POST /api/v1/ai/reports/{wound_id}` | `DOCTOR` | 一键生成并持久化经过五层校验的结构化 AI 临床诊断与愈合预测报告（无同次运行快照时仍完整生成） |
+| | `POST /api/v1/ai/reports/{wound_id}/archive` | `DOCTOR`（仅源会话所有者） | 将完整报告类且可归档的已校验会话快照直接归档为正式报告，不重复调用意图/草稿 LLM 或 RAG；会话归属、创面、角色、核验状态及快照完整性全部校验，缺失/越权 404、不可归档 409，同一源消息重复归档幂等 |
 | | `GET /api/v1/ai/reports/{wound_id}` | 授权用户 | 查看指定创面的历史 AI 诊断报告列表 |
 
 ---

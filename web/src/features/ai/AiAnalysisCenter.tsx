@@ -16,6 +16,7 @@ import {
   Trash2,
 } from "lucide-react";
 import {
+  archiveAiReportFromMessageApi,
   deleteAiSessionApi,
   fetchAiSessionsApi,
   generateAiReportApi,
@@ -28,6 +29,7 @@ import {
   WOUND_STAGE_LABELS,
   WOUND_TYPE_LABELS,
   type AiMessage,
+  type AiReport,
   type AiSessionRecord,
   type WoundRecord,
   type LiteratureCitation,
@@ -63,7 +65,7 @@ function hasEligibleStatus(msg: WorkspaceMessage) {
 
 function canArchive(msg: WorkspaceMessage) {
   return !USE_MOCK_DATA && !msg.archived && hasEligibleStatus(msg)
-    && msg.totalDurationMs != null && !!msg.content.trim();
+    && (msg.serverMessageId != null || msg.totalDurationMs != null) && !!msg.content.trim();
 }
 
 const QUICK_PROMPTS = [
@@ -316,7 +318,7 @@ function WoundAiWorkspace({ wound, patientName }: { wound: WoundRecord; patientN
         onDone: (totalDurationMs, meta) => {
           // The hook delivers callbacks only for the current wound and the current request.
           if (!isStillCurrent(requestWoundId)) return;
-          updateAnswer({ totalDurationMs });
+          updateAnswer({ totalDurationMs, serverMessageId: meta?.messageId });
           const nextSessionId = meta?.aiSessionId;
           if (nextSessionId) setActiveAiSessionId(nextSessionId);
           // Keep the session list (titles, order, stored turns) in step with the server.
@@ -449,7 +451,23 @@ function WoundAiWorkspace({ wound, patientName }: { wound: WoundRecord; patientN
     setArchivingMsgId(msg.id);
     setSavedNotice(null);
     try {
-      const report = await generateAiReportApi(targetId);
+      let report: AiReport;
+      if (msg.serverMessageId != null) {
+        try {
+          report = await archiveAiReportFromMessageApi(targetId, msg.serverMessageId);
+        } catch (error) {
+          // Only a non-archivable/legacy snapshot triggers the slower full report generation.
+          if (!(error instanceof Error && error.message.startsWith("API 409:"))) throw error;
+          setSavedNotice({
+            error: false,
+            text: "该会话不包含完整正式报告快照，正在生成完整报告，请稍候…",
+          });
+          report = await generateAiReportApi(targetId);
+        }
+      } else {
+        setSavedNotice({ error: false, text: "正在生成完整正式报告，请稍候…" });
+        report = await generateAiReportApi(targetId);
+      }
       // A late response must never touch another wound's UI after a switch or unmount.
       if (!isStillCurrent(requestWoundId)) return;
       if (report.woundId !== targetId || !report.id) {
@@ -745,7 +763,7 @@ function WoundAiWorkspace({ wound, patientName }: { wound: WoundRecord; patientN
                             : msg.totalDurationMs != null
                               ? `分析耗时 ${(msg.totalDurationMs / 1000).toFixed(1)} 秒`
                               : msg.serverMessageId != null
-                                ? "历史会话记录（重新提问后可生成报告）"
+                                ? "已校验会话记录，可归档为正式报告。"
                                 : "分析完成后可生成报告。"}
                         </span>
                         <Button
