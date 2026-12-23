@@ -148,6 +148,8 @@ erDiagram
 
 **告警实时推送契约**：`GET /api/v1/alerts`、`PATCH /api/v1/alerts/{id}` 的响应及 WebSocket 的 `alert` / `sos` / `alert_updated` 事件 `data` 均使用同一个 `AlertResponse` 结构（必含正整数 `id`、`wound_id`、`patient_id`、`patient_name`、`wound_site`、`session_id`、`threshold_desc` 与状态/确认字段）。实时 `alert` 必须由落库后的同一告警对象序列化，前端不得把缺少身份字段的推送当作可操作告警插入队列。
 
+**多患者排序冻结提示**：冻结顺序与实时风险排序不一致时才显示待重排提示，数量为当前相对冻结顺序位置发生变化的患者数；仅数值刷新但排序未变（以及告警等其他 `liveTick` 来源）不得累加提示，排序恢复原样或手动重排后归零。
+
 **关键业务不变量**：
 - **单一活跃会话与并发换片约束**：同一台 `DEVICE` 同一时刻仅允许 1 个 `ACTIVE` 的 `t_monitoring_session`；同一处 `WOUND` 同一时刻最多 1 个 `ACTIVE` 会话。换贴片在单事务内按固定顺序加 `FOR UPDATE` 行锁（`t_wound → t_device → t_monitoring_session`），同步校验新 `t_patch` 满足 `status='UNUSED'` 且库存有效期未过期（`expires_at > now`）并通过条件更新原子占用，同时由 `uq_active_session_wound` / `uq_active_session_device` 及严格防 `UNKNOWN` 穿透的 `ck_session_active_flag`（迁移 `0002` + `0006`）兜底，关闭旧会话、将旧 `t_patch.status` 置为 `REPLACED`、开启新会话并写入 `t_care_event(event_type='PATCH_CHANGE')`；事务提交后立即清理已关闭旧会话的 Kalman 内存状态。
 - **实测与推演分离、来源隔离与乱序保护**：`t_sensor_reading` 一经写入即为不可变观测事实（Immutable Fact），禁止因算法升级而覆盖修改；所有模型推演写入 `t_kinetics_assessment` 并附带 `model_version`，支持无损重算。`data_provenance.py` 统一区分真实临床来源（`HARDWARE_WIFI` / `HARDWARE_BLE` / `MANUAL`；测量源 `CLINICIAN_ENTRY`）与仿真演示来源（`SIMULATOR`），真实监测会话收到仿真数据时严格隔离实时 Kalman、累计释药、动力学分期、趋势样本与临床告警，同时完整保留纯仿真演示/路演模式；乱序或历史补传帧仅落库不回退最新设备状态或创面分期。

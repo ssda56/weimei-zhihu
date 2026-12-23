@@ -30,6 +30,7 @@ import {
   getMetricSeverity,
   resolveQualityBadge,
 } from "@/lib/formatters";
+import { pendingSortUpdateCount } from "@/lib/monitorOrder";
 import {
   resolveSessionProvenance,
   selectSessionTelemetry,
@@ -121,17 +122,15 @@ export function MultiPatientMonitor() {
 
     if (liveTick !== lastLiveTickRef.current) {
       lastLiveTickRef.current = liveTick;
-      const orderChanged =
-        liveRiskOrder.length !== frozenOrder.length ||
-        liveRiskOrder.some((id, idx) => frozenOrder[idx] !== id);
-      if (orderChanged) {
-        const diffPositions = liveRiskOrder.filter(
-          (id, idx) => frozenOrder[idx] !== id,
-        ).length;
-        setPendingUpdatesCount((prev) => Math.max(prev + 1, diffPositions));
+      if (frozenOrder.length === 0 && liveRiskOrder.length > 0) {
+        // First data load establishes the baseline; it is not a pending reorder.
+        setFrozenOrder(liveRiskOrder);
+        setPendingUpdatesCount(0);
       } else {
-        // Also indicate live status update count gently so user can see sort-freeze working
-        setPendingUpdatesCount((prev) => prev + 1);
+        // The badge represents the current displaced rows, not a lifetime event count.
+        // Repeated telemetry ticks within the same ranking keep this value stable, and
+        // a ranking that returns to the frozen order clears the badge automatically.
+        setPendingUpdatesCount(pendingSortUpdateCount(frozenOrder, liveRiskOrder));
       }
     }
   }, [liveTick, liveRiskOrder, frozenOrder, autoSort]);
