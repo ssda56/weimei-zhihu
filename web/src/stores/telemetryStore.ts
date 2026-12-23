@@ -597,13 +597,33 @@ export const useTelemetryStore = create<TelemetryState>((set, get) => ({
             const deviceUid = String(msg.data.device_uid ?? "设备编号未提供");
             set((state) => appendReading(state, wid, mapped, deviceUid));
           } else if (msg.event === "alert" || msg.event === "sos") {
-            const alert = mapAlert(msg.data);
+            const alert = mapAlert({
+              ...msg.data,
+              wound_id: msg.data.wound_id ?? msg.wound_id,
+              patient_id: msg.data.patient_id ?? msg.patient_id,
+            });
+            // Never insert a phantom id=0 alert that cannot be acknowledged.
+            if (
+              !isValidAlertRecord(alert) ||
+              (msg.wound_id != null && alert.woundId !== msg.wound_id)
+            ) return;
+            const knownWound = get().wounds.find((wound) => wound.id === alert.woundId);
+            if (msg.patient_id != null && knownWound && knownWound.patientId !== msg.patient_id) return;
+            const knownPatient = knownWound
+              ? get().patients.find((patient) => patient.id === knownWound.patientId)
+              : undefined;
+            if (knownWound && knownPatient) {
+              alert.patientName ||= knownPatient.name;
+              alert.patientCode ||= knownPatient.patientCode;
+              alert.woundSite ||= knownWound.woundSite;
+            }
             set((state) => ({
               alerts: [alert, ...state.alerts.filter((a) => a.id !== alert.id)],
               liveTick: state.liveTick + 1,
             }));
           } else if (msg.event === "alert_updated") {
             const updated = mapAlert(msg.data);
+            if (!isValidAlertRecord(updated)) return;
             // The broker can echo our own update before the PATCH response arrives.
             if (get().pendingAlerts[updated.id] === updated.status) return;
             set((state) => ({
@@ -1286,7 +1306,13 @@ async function changeAlertStatus(alertId: number, status: "ACKNOWLEDGED" | "RESO
   const { alerts, pendingAlerts } = getState();
   const current = alerts.find((a) => a.id === alertId);
   const user = useAuthStore.getState().user;
-  if (!current || current.status === "RESOLVED" || pendingAlerts[alertId] || user?.role !== "DOCTOR") {
+  if (
+    !current ||
+    !isValidAlertRecord(current) ||
+    current.status === "RESOLVED" ||
+    pendingAlerts[alertId] ||
+    user?.role !== "DOCTOR"
+  ) {
     throw new Error("当前无法处理此告警");
   }
 
@@ -1317,6 +1343,17 @@ async function changeAlertStatus(alertId: number, status: "ACKNOWLEDGED" | "RESO
       setState({ pendingAlerts: pending });
     }
   }
+}
+
+function isValidAlertRecord(alert: AlertRecord): boolean {
+  return (
+    Number.isSafeInteger(alert.id) &&
+    alert.id > 0 &&
+    Number.isSafeInteger(alert.woundId) &&
+    alert.woundId > 0 &&
+    Number.isSafeInteger(alert.sessionId) &&
+    alert.sessionId > 0
+  );
 }
 
 // Reset synchronously, before React can render a new account with the old records.

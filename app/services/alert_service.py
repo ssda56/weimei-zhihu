@@ -48,30 +48,15 @@ def _derive_alert_provenance(alert: Alert, reading_source: str | None) -> tuple[
     return SIMULATOR_SOURCE, True
 
 
-async def _serialize_alert(
-    session: AsyncSession,
+def build_alert_response(
     alert: Alert,
+    *,
+    wound: Wound | None,
+    patient: Patient | None,
+    reading_source: str | None,
 ) -> AlertResponse:
-    mon_sess = await session.scalar(
-        select(MonitoringSession).where(MonitoringSession.id == alert.session_id)
-    )
-    wound = (
-        await session.scalar(select(Wound).where(Wound.id == mon_sess.wound_id))
-        if mon_sess is not None
-        else None
-    )
-    patient = (
-        await session.scalar(select(Patient).where(Patient.id == wound.patient_id))
-        if wound is not None
-        else None
-    )
-    reading_source: str | None = None
-    if alert.reading_id is not None:
-        reading_source = await session.scalar(
-            select(SensorReading.data_source).where(SensorReading.id == alert.reading_id)
-        )
+    """Build the single REST/WebSocket alert contract from loaded clinical context."""
     data_source, is_simulated = _derive_alert_provenance(alert, reading_source)
-
     return AlertResponse(
         id=alert.id,
         wound_id=wound.id if wound else 0,
@@ -96,6 +81,36 @@ async def _serialize_alert(
         acknowledged_at=alert.acknowledged_at,
         created_at=alert.created_at,
         resolved_at=alert.resolved_at,
+    )
+
+
+async def _serialize_alert(
+    session: AsyncSession,
+    alert: Alert,
+) -> AlertResponse:
+    mon_sess = await session.scalar(
+        select(MonitoringSession).where(MonitoringSession.id == alert.session_id)
+    )
+    wound = (
+        await session.scalar(select(Wound).where(Wound.id == mon_sess.wound_id))
+        if mon_sess is not None
+        else None
+    )
+    patient = (
+        await session.scalar(select(Patient).where(Patient.id == wound.patient_id))
+        if wound is not None
+        else None
+    )
+    reading_source: str | None = None
+    if alert.reading_id is not None:
+        reading_source = await session.scalar(
+            select(SensorReading.data_source).where(SensorReading.id == alert.reading_id)
+        )
+    return build_alert_response(
+        alert,
+        wound=wound,
+        patient=patient,
+        reading_source=reading_source,
     )
 
 

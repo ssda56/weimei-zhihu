@@ -28,10 +28,13 @@ export function LiveTriageQueue({ compact = false, onNavigate }: LiveTriageQueue
     try {
       if (action === "ack") await acknowledgeAlert(id);
       else await resolveAlert(id);
-    } catch {
-      setError(action === "ack"
-        ? "告警确认失败，请检查网络连接后重试。"
-        : "告警解除失败，请检查网络连接后重试。");
+    } catch (caught) {
+      const serverRejected = caught instanceof Error && /^API \d{3}:/.test(caught.message);
+      setError(serverRejected
+        ? "告警状态未能确认，可能已发生变化，请刷新列表后重试。"
+        : action === "ack"
+          ? "告警确认失败，请检查网络连接后重试。"
+          : "告警解除失败，请检查网络连接后重试。");
     }
   };
 
