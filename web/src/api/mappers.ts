@@ -297,7 +297,9 @@ export function mapAlert(raw: RawObj): AlertRecord {
       ? raw.is_simulated
       : alertSource.toUpperCase() === "SIMULATOR";
   return {
-    id: asNum(raw.id),
+    // Older telemetry pushes named the identifier `alert_id`; keep accepting them
+    // while the backend and UI converge on the canonical AlertResponse contract.
+    id: asNum(raw.id ?? raw.alert_id),
     woundId: asNum(raw.wound_id),
     patientName: asStr(raw.patient_name),
     patientCode: asStr(raw.patient_code),

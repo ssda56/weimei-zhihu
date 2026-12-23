@@ -14,13 +14,23 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.logging import get_logger
-from app.models import Alert, Device, KineticsAssessment, MonitoringSession, SensorReading, Wound
-from app.schemas.common import DataSource, QualityStatus
+from app.models import (
+    Alert,
+    Device,
+    KineticsAssessment,
+    MonitoringSession,
+    Patient,
+    SensorReading,
+    Wound,
+)
+from app.schemas.common import QualityStatus
 from app.schemas.telemetry import (
+    AlertResponse,
     KineticsResponse,
     SensorReadingResponse,
     TelemetryIngestResponse,
 )
+from app.services.alert_service import build_alert_response
 from app.services.data_provenance import telemetry_source_stream
 from app.services.telemetry.consumers.alert_engine import evaluate_alerts
 from app.services.telemetry.consumers.analytics import run_kinetics_assessment
@@ -103,7 +113,7 @@ class _BroadcastPayload:
     patient_id: int
     wound_id: int
     reading_resp: SensorReadingResponse
-    alerts: list[Alert]
+    alerts: list[AlertResponse]
 
 
 @dataclass(slots=True)
@@ -222,6 +232,7 @@ class TelemetryPipeline:
         reading: SensorReading | None = None
         kinetics: KineticsAssessment | None = None
         alerts: list[Alert] = []
+        alert_responses: list[AlertResponse] = []
         reading_resp: SensorReadingResponse | None = None
         broadcast_payload: _BroadcastPayload | None = None
         committed_cum_release = 0.0
@@ -353,6 +364,17 @@ class TelemetryPipeline:
                     if is_live_latest
                     else []
                 )
+                if alerts:
+                    patient = await session.get(Patient, wound.patient_id)
+                    alert_responses = [
+                        build_alert_response(
+                            alert,
+                            wound=wound,
+                            patient=patient,
+                            reading_source=reading.data_source,
+                        )
+                        for alert in alerts
+                    ]
                 await session.commit()
             except IntegrityError:
                 await session.rollback()
@@ -397,7 +419,7 @@ class TelemetryPipeline:
                     patient_id=wound.patient_id,
                     wound_id=wound.id,
                     reading_resp=reading_resp,
-                    alerts=alerts,
+                    alerts=alert_responses,
                 )
 
         assert reading is not None and reading_resp is not None
@@ -479,22 +501,9 @@ class TelemetryPipeline:
             },
         )
         for alert in bundle.alerts:
-            alert_source = bundle.reading_resp.data_source
             await self.broker.broadcast_event(
                 event_type="alert",
                 patient_id=bundle.patient_id,
                 wound_id=bundle.wound_id,
-                payload={
-                    "alert_id": alert.id,
-                    "session_id": alert.session_id,
-                    "alert_type": alert.alert_type,
-                    "severity": alert.severity,
-                    "metric_name": alert.metric_name,
-                    "metric_value": alert.metric_value,
-                    "title": alert.title,
-                    "status": alert.status,
-                    "data_source": alert_source,
-                    "is_simulated": alert_source == DataSource.SIMULATOR.value,
-                    "created_at": alert.created_at.isoformat(),
-                },
+                payload=alert.model_dump(mode="json"),
             )
