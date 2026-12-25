@@ -57,7 +57,8 @@ class DemoItem(BaseModel):
     next_sample_at: datetime | None
     last_sample_error: str | None
     demo_scenario_mode: Literal["STANDARD", "INSUFFICIENT_DEMO"]
-    ai_readiness: DemoAIReadiness
+    # Omitted only by internal lifecycle-only snapshots; public overview fills it.
+    ai_readiness: DemoAIReadiness | None = None
 
 
 class DemoLifecycleOverviewResponse(BaseModel):

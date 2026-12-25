@@ -424,6 +424,8 @@ class VerificationStatus(StrEnum):
 | | `GET /api/v1/ai/reports/{wound_id}` | 授权用户 | 查看指定创面的历史 AI 诊断报告列表 |
 | | `DELETE /api/v1/ai/reports/{wound_id}/{report_id}` | `DOCTOR` | 永久删除指定创面下一份已归档 AI 报告；校验路径创面与报告归属，缺失/跨创面统一 404；仅删除 `t_ai_report`，不改动源会话消息及其他报告 |
 
+**演示管理概览加载边界**：公共 `GET /api/v1/demo/patch-lifecycle` 的 `ai_readiness` 只汇总判定所需字段（遥测有效/近 24h 计数、最新有效时间、允许来源的随访测量、最新有效动力学与证据可用性），通过 `app/services/demo_readiness.py` 轻量 SQL 查询构造摘要后仍交给共享 `evaluate_wound_readiness()` 判定，不再加载图表序列与完整动力学历史；`test_demo_readiness_parity.py` 对完整分析器与轻量路径逐字段差分。后台自动换片监控与仅需生命周期的内部目标查询必须调用 `include_readiness=False`，不得每 30 秒重算 AI 就绪度。前端弹窗仅在打开/账号变化时加载一次，不依赖会话数组；变更接口已返回最新概览，操作后直接采用响应，仅显式“刷新核对”再发起 GET。
+
 ---
 
 ## 6. 前端视觉设计与信息架构 (`web/`)
