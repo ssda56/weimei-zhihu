@@ -160,9 +160,10 @@ export function DemoDataManagerDialog({ onClose }: { onClose: () => void }) {
   const [expanded, setExpanded] = useState<number[]>([]);
   const lock = useRef(false);
   const generation = useRef(0);
-  const sessions = useTelemetryStore((s) => s.sessions);
   const refresh = useTelemetryStore((s) => s.refreshActiveSessions);
 
+  // Load once when the dialog opens. Session synchronization after patch
+  // rotation must not invalidate this request and start another heavy overview.
   useEffect(() => {
     if (!doctor || lock.current) return;
     const version = ++generation.current;
@@ -180,7 +181,7 @@ export function DemoDataManagerDialog({ onClose }: { onClose: () => void }) {
     return () => {
       generation.current++;
     };
-  }, [doctor, sessions]);
+  }, [doctor]);
 
   async function run(label: string, action?: () => Promise<DemoLifecycleOverview>) {
     if (!doctor || lock.current) return;
@@ -197,8 +198,11 @@ export function DemoDataManagerDialog({ onClose }: { onClose: () => void }) {
         accepted = true;
       }
       await refresh();
-      const overview = await fetchDemoPatchLifecycleApi();
-      setData(overview);
+      // Mutation endpoints already return the refreshed overview. Avoid a second
+      // expensive readiness read; only an explicit refresh performs a new GET.
+      if (!action) {
+        setData(await fetchDemoPatchLifecycleApi());
+      }
       setNotice(action ? "操作已确认，演示数据与贴片状态已同步。" : "已同步最新演示数据。");
     } catch {
       setError(

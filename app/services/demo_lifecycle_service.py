@@ -45,6 +45,7 @@ from app.services.clinical_service import (
     create_monitoring_session,
 )
 from app.services.data_provenance import REAL_TELEMETRY_SOURCES, SourcePolicy
+from app.services.demo_readiness import readiness_for_wound_fast
 from app.services.rag import retrieve_evidence
 from app.services.rag.schemas import LiteratureEvidence
 from app.services.telemetry.adapters.sim_adapter import SimulatorAdapter
@@ -167,7 +168,11 @@ async def _global_telemetry_settings(session: AsyncSession, settings: Settings) 
 async def _readiness_for_wound(
     db: DatabaseManager, wound_id: int, wound_type: str, settings: Settings
 ) -> DemoAIReadiness:
-    """Compute demo readiness through the exact shared L4 sufficiency engine."""
+    """Full-reference analyzer retained for parity checks.
+
+    The public overview uses `readiness_for_wound_fast`; this version remains the
+    oracle in differential tests so lightweight SQL projections cannot drift.
+    """
     policy: SourcePolicy = "auto"
     async with db.sessionmaker() as session:
         patient_is_simulated = await session.scalar(
@@ -243,6 +248,7 @@ async def overview(
     *,
     settings: Settings | None = None,
     simulator: SimulatorAdapter | None = None,
+    include_readiness: bool = True,
 ) -> DemoLifecycleOverviewResponse:
     now = now or now_mysql_naive()
     monitor = _monitors.get(id(db))
@@ -269,7 +275,11 @@ async def overview(
             next_sample = now
             if policy.last_sampled_at is not None:
                 next_sample = max(now, policy.last_sampled_at + timedelta(minutes=interval))
-        readiness = await _readiness_for_wound(db, w.id, w.wound_type, active_settings)
+        readiness = (
+            await readiness_for_wound_fast(db, w.id, w.wound_type, active_settings)
+            if include_readiness
+            else None
+        )
         items.append(
             DemoItem(
                 patient_id=p.id,
@@ -407,7 +417,9 @@ async def check_and_rotate_expired_demo_sessions(
         switch = await session.get(Config, DEMO_SWITCH)
         if not switch or switch.config_value != "true":
             return rotated
-    for item in (await overview(db, now)).items:
+    # Rotation only needs lifecycle fields. Never recompute AI readiness on this
+    # background path, which runs every 30 seconds and would compete with the UI.
+    for item in (await overview(db, now, include_readiness=False)).items:
         if wound_id is not None and item.wound_id != wound_id:
             continue
         if item.auto_rotate_enabled and not item.hold_expired and item.remaining_seconds == 0:
@@ -423,7 +435,7 @@ async def check_and_rotate_expired_demo_sessions(
 
 
 async def _targets(db: DatabaseManager, wound_id: int | None) -> list[DemoItem]:
-    items = (await overview(db)).items
+    items = (await overview(db, include_readiness=False)).items
     if wound_id is None:
         return [i for i in items if i.patient_code in PRESETS]
     for item in items:
