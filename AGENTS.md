@@ -21,7 +21,7 @@ Standing operating orders and code-review gates for AI coding assistants and con
 
 ## Core Rules
 
-- **Database isolation**: ONLY target `weimei_db` when `DB_BACKEND=mysql` (enforced by `ALLOWED_DATABASES` in `app/core/config.py`). Never touch `shop_db`, `coupon_db_*`, or `rag_hub_*`.
+- **Database isolation**: ONLY target `weimei_db` when `DB_BACKEND=mysql` (enforced by `ALLOWED_DATABASES` in `app/core/config.py`). Never touch any unrelated databases on a shared MySQL instance.
 - **Secrets & config hygiene**: Never hardcode DB passwords, JWT secrets, or LLM/Embedding API keys in tracked files, tests, or docs. Load all config through `app/core/config.py` using split `DB_*` fields + `URL.create()`, and keep `.env.example` synchronized.
 - **No bare `print()` in `app/`**: Enforced by `ruff` rule `T20`; always use `structlog` (`app/core/logging.py`).
 - **Real-SQL offline tests**: Write backend unit tests against an in-memory `aiosqlite` database with `PRAGMA foreign_keys=ON` (real SQLAlchemy ORM queries, FK/unique/CHECK constraints, Alembic migration chain parity tests, and transactions) plus `httpx.MockTransport` for external LLM/Embedding calls. Explicitly document SQLite vs MySQL 8.4 verification boundaries (e.g., strict-mode VARCHAR rejection and multi-connection InnoDB `FOR UPDATE` locking).

@@ -13,3 +13,4 @@ data/qdrant/
 web/node_modules/
 web/dist/
 *.tsbuildinfo
+docs/HANDOFF.md
