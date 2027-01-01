@@ -17,7 +17,7 @@ import type {
   MonitoringSession,
   SensorReading,
 } from "@/api/types";
-import type { ProvenanceKind } from "@/components/shared/DataProvenanceBadge";
+import type { ProvenanceKind } from "@/types";
 import { resolveSourceProvenance } from "@/lib/formatters";
 
 /** Same set as backend REAL_TELEMETRY_SOURCES. */
