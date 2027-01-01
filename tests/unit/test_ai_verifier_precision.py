@@ -376,3 +376,305 @@ def test_p0_05_reasonable_rounding_still_corrects(gt: ClinicalGroundTruth) -> No
     result = check(gt, "pH 6.81。", ref("ph", 6.81, "pH"))
     assert result.status == Status.CORRECTED
     assert "6.80 pH" in result.verified_markdown
+
+
+def _set_trend_stat(
+    gt: ClinicalGroundTruth,
+    key: str,
+    *,
+    latest: float,
+    mean: float,
+    min_val: float | None = None,
+    max_val: float | None = None,
+) -> None:
+    spec = METRIC_REGISTRY[key]
+    lo = min(latest, mean) if min_val is None else min_val
+    hi = max(latest, mean) if max_val is None else max_val
+    gt.trend.metrics[key] = MetricTrendStat(
+        metric_key=key,
+        label=spec.label,
+        unit=spec.unit,
+        latest=latest,
+        mean=mean,
+        min_val=lo,
+        max_val=hi,
+        std_dev=round(abs(hi - lo) / 2.0, spec.precision),
+        slope_per_hour=0.0,
+        direction="stable",
+        abnormal_level="normal",
+    )
+
+
+def test_phase_e_latest_close_to_mean_control(gt: ClinicalGroundTruth) -> None:
+    """Latest and mean differing by 0.01 (or <= 0.005 unrounded) must pass when accurately bound
+    and fail when stat_type or body stat label is swapped."""
+    _set_trend_stat(gt, "ph", latest=7.06, mean=7.05, min_val=7.04, max_val=7.07)
+
+    # Positive control: accurate latest + mean pair passes cleanly
+    ok = check(
+        gt,
+        "创面 pH **7.06 pH**（均值 7.05 pH，趋势平稳）。",
+        MetricReference(
+            metric_key="ph", value=7.06, unit="pH", time_window="48h", stat_type="latest"
+        ),
+        MetricReference(
+            metric_key="ph", value=7.05, unit="pH", time_window="48h", stat_type="mean"
+        ),
+    )
+    assert ok.status == Status.PASSED
+
+    # Positive control: unrounded latest=7.065 (displays 7.07) and mean=7.061 (displays 7.06)
+    # where |7.06 - 7.065| == 0.005 <= tolerance must not falsely flag "均值 7.06" against latest.
+    close_gt = gt.model_copy(deep=True)
+    _set_trend_stat(close_gt, "ph", latest=7.065, mean=7.061, min_val=7.060, max_val=7.070)
+    close_ok = check(
+        close_gt,
+        "创面 pH **7.07 pH**（均值 7.06 pH，趋势平稳）。",
+        MetricReference(
+            metric_key="ph", value=7.065, unit="pH", time_window="48h", stat_type="latest"
+        ),
+        MetricReference(
+            metric_key="ph", value=7.061, unit="pH", time_window="48h", stat_type="mean"
+        ),
+    )
+    assert close_ok.status == Status.PASSED
+
+    # Negative control 1: ref.value equals mean (7.05) while stat_type="latest" (7.06) -> FAILED
+    swapped_ref = check(
+        gt,
+        "创面 pH 最新 7.05 pH。",
+        MetricReference(
+            metric_key="ph", value=7.05, unit="pH", time_window="48h", stat_type="latest"
+        ),
+    )
+    assert swapped_ref.status == Status.FAILED
+    assert not swapped_ref.layers[0].passed
+    assert "统计口径冲突" in swapped_ref.layers[0].message
+
+    # Negative control 2: body labels latest (7.06) as "均值" -> FAILED
+    swapped_label = check(
+        gt,
+        "创面 pH 均值 7.06 pH。",
+        MetricReference(
+            metric_key="ph", value=7.06, unit="pH", time_window="48h", stat_type="latest"
+        ),
+    )
+    assert swapped_label.status == Status.FAILED
+    assert not swapped_label.layers[0].passed
+    assert "统计口径表述冲突" in swapped_label.layers[0].message
+
+
+def test_phase_e_multi_metric_equal_value_control(gt: ClinicalGroundTruth) -> None:
+    """Equal numbers across distinct metrics must not cross-trigger stat-label conflicts,
+    while true same-metric conflicts and unbound duplicates still fail."""
+    _set_trend_stat(gt, "ph", latest=7.06, mean=7.05, min_val=7.04, max_val=7.07)
+    _set_trend_stat(gt, "conductivity", latest=7.06, mean=7.06, min_val=7.04, max_val=7.08)
+    _set_trend_stat(gt, "glucose", latest=7.13, mean=7.13, min_val=7.07, max_val=7.17)
+
+    # Positive control 1: cross-unit equal values (pH latest=7.06 vs conductivity mean=7.06)
+    cross_unit = check(
+        gt,
+        "创面 pH **7.06 pH**（均值 7.05 pH，趋势平稳）；"
+        "渗出液电导率 **7.06 mS/cm**（均值 7.06 mS/cm，趋势平稳）。",
+        MetricReference(
+            metric_key="ph", value=7.06, unit="pH", time_window="48h", stat_type="latest"
+        ),
+        MetricReference(
+            metric_key="ph", value=7.05, unit="pH", time_window="48h", stat_type="mean"
+        ),
+        MetricReference(
+            metric_key="conductivity",
+            value=7.06,
+            unit="mS/cm",
+            time_window="48h",
+            stat_type="latest",
+        ),
+        MetricReference(
+            metric_key="conductivity", value=7.06, unit="mS/cm", time_window="48h", stat_type="mean"
+        ),
+    )
+    assert cross_unit.status == Status.PASSED
+
+    # Positive control 2: same-unit (%) equal values across humidity and LACS release rate
+    _set_trend_stat(gt, "humidity", latest=68.2, mean=68.0, min_val=67.8, max_val=68.4)
+    gt.healing.latest_lacs_release_rate_pct = 68.2
+    same_unit = check(
+        gt,
+        "渗出液湿润度 **68.2 %**（均值 68.0 %）；4% LACS 瞬时释药速率 **68.2%**。",
+        MetricReference(
+            metric_key="humidity", value=68.2, unit="%", time_window="48h", stat_type="latest"
+        ),
+        MetricReference(
+            metric_key="humidity", value=68.0, unit="%", time_window="48h", stat_type="mean"
+        ),
+        MetricReference(
+            metric_key="lacs_release_rate_pct",
+            value=68.2,
+            unit="%",
+            time_window="48h",
+            stat_type="latest",
+            model_version=gt.healing.model_version,
+        ),
+    )
+    assert same_unit.status == Status.PASSED
+
+    # Negative control 1: real pH stat-label conflict still fails even when conductivity=7.06
+    bad_ph_label = check(
+        gt,
+        "创面 pH 均值 7.06 pH；渗出液电导率 **7.06 mS/cm**（均值 7.06 mS/cm）。",
+        MetricReference(
+            metric_key="ph", value=7.06, unit="pH", time_window="48h", stat_type="latest"
+        ),
+        MetricReference(
+            metric_key="conductivity",
+            value=7.06,
+            unit="mS/cm",
+            time_window="48h",
+            stat_type="latest",
+        ),
+        MetricReference(
+            metric_key="conductivity", value=7.06, unit="mS/cm", time_window="48h", stat_type="mean"
+        ),
+    )
+    assert bad_ph_label.status == Status.FAILED
+    assert not bad_ph_label.layers[0].passed
+    assert "统计口径表述冲突" in bad_ph_label.layers[0].message
+
+    # Negative control 2: binding only pH 7.06 cannot silently cover conductivity 7.06 mS/cm
+    unbound_other = check(
+        gt,
+        "创面 pH 7.06 pH；渗出液电导率 7.06 mS/cm。",
+        MetricReference(
+            metric_key="ph", value=7.06, unit="pH", time_window="48h", stat_type="latest"
+        ),
+    )
+    assert unbound_other.status == Status.FAILED
+    assert not unbound_other.layers[0].passed
+
+
+@pytest.mark.parametrize(
+    ("metric_key", "value", "alias_unit", "canonical_unit", "statement"),
+    [
+        ("temp", 36.5, "℃", "°C", "创面温度 36.5 ℃。"),
+        ("ros", 36.5, "µM", "μmol/L", "活性氧 ROS 36.5 µM。"),
+        ("glucose", 6.82, "mM", "mmol/L", "局部葡萄糖 6.82 mM。"),
+        ("conductivity", 7.12, "毫西门子/厘米", "mS/cm", "渗出液电导率 7.12 毫西门子/厘米。"),
+    ],
+)
+def test_phase_e_unit_alias_control(
+    gt: ClinicalGroundTruth,
+    metric_key: str,
+    value: float,
+    alias_unit: str,
+    canonical_unit: str,
+    statement: str,
+) -> None:
+    """Known unit aliases normalize cleanly to canonical units; incompatible units still fail."""
+    if metric_key not in gt.trend.metrics:
+        _add_trend_metric(gt, metric_key, value)
+    normalized = check(gt, statement, ref(metric_key, value, alias_unit))
+    assert normalized.status == Status.CORRECTED
+    body = normalized.verified_markdown.split("> **校验自动修正记录**", 1)[0]
+    assert canonical_unit in body
+    assert alias_unit not in body
+
+    incompatible = check(gt, "局部葡萄糖 6.82 mg/dL。", ref("glucose", 6.82, "mg/dL"))
+    assert incompatible.status == Status.FAILED
+    assert not incompatible.layers[0].passed
+
+
+def test_phase_e_time_window_conflict_control(gt: ClinicalGroundTruth) -> None:
+    """Matching/alignable windows pass or correct; conflicting or invalid windows fail."""
+    ok = check(gt, "近 48h 监测显示创面 pH 6.80 pH。", ref("ph", 6.80, "pH", "48h"))
+    assert ok.status == Status.PASSED
+
+    aligned = check(gt, "近 24h 监测显示创面 pH 6.80 pH。", ref("ph", 6.80, "pH", "24h"))
+    assert aligned.status == Status.CORRECTED
+    assert "48h" in aligned.verified_markdown.split("> **校验自动修正记录**", 1)[0]
+
+    body_conflict = check(gt, "近 24h 监测显示创面 pH 6.80 pH。", ref("ph", 6.80, "pH", "48h"))
+    assert body_conflict.status == Status.FAILED
+    assert not body_conflict.layers[0].passed
+    assert "时间窗" in body_conflict.layers[0].message
+
+    invalid_meta = check(gt, "创面 pH 6.80 pH。", ref("ph", 6.80, "pH", "30min"))
+    assert invalid_meta.status == Status.FAILED
+    assert not invalid_meta.layers[0].passed
+    assert "时间窗无效" in invalid_meta.layers[0].message
+
+
+def test_phase_e_summary_unregistered_numeric_control(gt: ClinicalGroundTruth) -> None:
+    """summary_md containing numbers not backed by verified claims.metric_refs must fail."""
+    valid_claim = DraftClaim(
+        statement="创面 pH 6.80 pH。",
+        claim_type="OBSERVATION",
+        metric_refs=[ref("ph", 6.80, "pH", "48h")],
+    )
+
+    # Positive control: summary only uses registered claim value
+    clean = verify_clinical_draft(
+        StructuredClinicalDraft(claims=[valid_claim], summary_md="创面 pH 6.80 pH。"),
+        gt,
+    )
+    assert clean.status == Status.PASSED
+
+    # Negative control 1: summary smuggles an unregistered metric value (ROS)
+    smuggled_other = verify_clinical_draft(
+        StructuredClinicalDraft(
+            claims=[valid_claim],
+            summary_md="创面 pH 6.80 pH，另见活性氧 ROS 188.0 μmol/L。",
+        ),
+        gt,
+    )
+    assert smuggled_other.status == Status.FAILED
+    assert not smuggled_other.layers[0].passed
+    assert "summary_md 包含未在已校验 claims.metric_refs 中登记" in smuggled_other.layers[0].message
+
+    # Negative control 2: summary smuggles an unregistered value for the same metric (pH)
+    smuggled_same = verify_clinical_draft(
+        StructuredClinicalDraft(
+            claims=[valid_claim],
+            summary_md="创面 pH 6.80 pH，峰值达 7.99 pH。",
+        ),
+        gt,
+    )
+    assert smuggled_same.status == Status.FAILED
+    assert not smuggled_same.layers[0].passed
+    assert "summary_md 包含未在已校验 claims.metric_refs 中登记" in smuggled_same.layers[0].message
+
+
+def test_p0_comma_clause_metric_stat_label_conflict_not_masked(gt: ClinicalGroundTruth) -> None:
+    """Preceding metric before a comma must not mask a contradictory stat label on pH."""
+    ph_spec = METRIC_REGISTRY["ph"]
+    gt.trend.metrics["ph"] = MetricTrendStat(
+        metric_key="ph",
+        label=ph_spec.label,
+        unit=ph_spec.unit,
+        latest=7.06,
+        mean=7.05,
+        min_val=6.95,
+        max_val=7.18,
+        std_dev=0.04,
+        slope_per_hour=0.01,
+        direction="stable",
+        abnormal_level="normal",
+    )
+    temp_ref = ref("temp", 36.5, "°C")
+    ph_ref = ref("ph", 7.06, "pH")
+
+    # 1) Comma-separated pH mislabelled as 均值 -> must FAIL
+    res_bad_short = check(gt, "温度 36.5 °C，均值 7.06 pH。", temp_ref, ph_ref)
+    assert res_bad_short.status == Status.FAILED
+    assert not res_bad_short.layers[0].passed
+    assert "统计口径表述冲突" in res_bad_short.layers[0].message
+    assert "均值 7.06 pH" not in res_bad_short.verified_markdown
+
+    # 2) Explicit metric name with contradictory stat label -> must FAIL
+    res_bad_named = check(gt, "温度 36.5 °C，创面 pH 均值 7.06 pH。", temp_ref, ph_ref)
+    assert res_bad_named.status == Status.FAILED
+    assert not res_bad_named.layers[0].passed
+
+    # 3) Matching stat label -> must PASS
+    res_ok = check(gt, "温度 36.5 °C，最新 7.06 pH。", temp_ref, ph_ref)
+    assert res_ok.status == Status.PASSED
+    assert res_ok.layers[0].passed
