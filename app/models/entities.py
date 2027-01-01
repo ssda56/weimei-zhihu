@@ -25,8 +25,8 @@ from sqlalchemy.ext.compiler import compiles
 from sqlalchemy.orm import Mapped, mapped_column, relationship, validates
 from sqlalchemy.sql.functions import FunctionElement
 
+from app.core.telemetry_source import telemetry_source_stream
 from app.models.base import AutoBigInt, Base, now_mysql_naive
-from app.services.data_provenance import telemetry_source_stream
 
 
 class User(Base):

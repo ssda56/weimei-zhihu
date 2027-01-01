@@ -1,13 +1,68 @@
 """Pydantic v2 API schemas for AI status, sessions, Verify-Before-Emit SSE chat & reports."""
 
 from datetime import datetime
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
 from app.schemas.common import VerificationStatus
-from app.services.ai.schemas import VerificationResult
-from app.services.rag.schemas import LiteratureEvidence
+from app.schemas.rag import LiteratureEvidence
+
+
+class VerificationLayerDetail(BaseModel):
+    """Audit outcome of one of the 5 verification layers."""
+
+    layer: Literal[
+        "numeric_check",
+        "citation_check",
+        "evidence_entailment",
+        "data_sufficiency",
+        "clinical_scope",
+    ]
+    passed: bool
+    message: str
+    corrections: list[str] = Field(default_factory=list)
+
+
+TaskCheckStatus = Literal["READY", "LIMITED", "INSUFFICIENT"]
+FailureCategory = Literal[
+    "INSUFFICIENT_DATA",
+    "FORMAT_ERROR",
+    "NUMERIC_BINDING",
+    "CITATION_ERROR",
+    "CLINICAL_SCOPE",
+    "VERIFIER_ERROR",
+]
+
+
+class TaskCheck(BaseModel):
+    """Per-task Layer 4 data-sufficiency outcome (Phase 21)."""
+
+    task_key: str
+    label: str
+    status: TaskCheckStatus
+    detail: str
+
+    def __getitem__(self, key: str) -> object:
+        return getattr(self, key)
+
+    def get(self, key: str, default: object = None) -> object:
+        return getattr(self, key, default)
+
+
+class VerificationResult(BaseModel):
+    """Final 6-state verification decision emitted prior to `verified_chunk` SSE events."""
+
+    status: VerificationStatus
+    label: str
+    layers: list[VerificationLayerDetail] = Field(default_factory=list)
+    missing_data: list[str] = Field(default_factory=list)
+    verified_markdown: str
+    failure_category: FailureCategory | None = None
+    summary_reason: str | None = None
+    engine_used: str | None = None
+    fallback_reason: str | None = None
+    task_checks: list[TaskCheck] = Field(default_factory=list)
 
 
 class AiStatusResponse(BaseModel):
