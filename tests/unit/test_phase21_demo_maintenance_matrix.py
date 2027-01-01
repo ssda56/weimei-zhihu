@@ -1043,3 +1043,116 @@ async def test_phase21_measurement_threshold_and_chinese_task_labels_match_heali
     # Internal task_checks retain stable English keys and Chinese labels.
     assert readiness.task_checks[0].task_key in sufficiency.TASK_KEYS
     assert readiness.task_checks[0].label in sufficiency.TASK_LABELS.values()
+
+
+async def test_phase21_fixed_clock_16_question_matrix_deterministic_and_no_cross_metric_conflict(
+    db_manager, test_settings, monkeypatch
+):
+    """Fixed-clock regression for the historical 13/16 pH 7.06 vs 7.05 stat-label false positive.
+
+    At 2026-06-01T02:25:00, WD-SSI-102's deterministic evolved series yields pH latest=7.06 /
+    mean=7.05 alongside conductivity mean=7.06. Repeated runs on the same fixed clock must pass
+    16/16 with identical evidence snapshots, drafts, metric_refs, and verification details.
+    """
+    from datetime import datetime
+
+    from app.models import base as models_base
+    from app.services import clinical_service, demo_readiness, seed_service
+    from app.services.ai import healing_service, trend_service
+    from app.services.telemetry import validator as telemetry_validator
+    from app.services.telemetry.consumers import analytics as telemetry_analytics
+
+    fixed_now = datetime(2026, 6, 1, 2, 25, 0)
+    for mod in (
+        models_base,
+        demo,
+        demo_readiness,
+        trend_service,
+        healing_service,
+        clinical_service,
+        seed_service,
+        sim_adapter_module,
+        telemetry_validator,
+        telemetry_analytics,
+    ):
+        if hasattr(mod, "now_mysql_naive"):
+            monkeypatch.setattr(mod, "now_mysql_naive", lambda _n=fixed_now: _n)
+
+    await seed_demo_data_if_empty(db_manager, test_settings)
+    app = create_app(test_settings, db_manager)
+    app.state.telemetry_pipeline.broker.broadcast_event = AsyncMock(return_value=1)
+    async with db_manager.sessionmaker() as session:
+        user = await session.scalar(select(User).where(User.role == "DOCTOR"))
+        assert user is not None
+        doctor = TokenPayload(user.id, user.username, user.full_name, UserRole.DOCTOR, None)
+
+    try:
+        overview = await demo.initialize_demo_scenario(
+            db_manager,
+            app.state.telemetry_pipeline,
+            app.state.simulator_adapter,
+            doctor,
+            mode="STANDARD",
+            settings=test_settings,
+        )
+        async with db_manager.sessionmaker() as session:
+            wounds = {
+                wound.id: wound
+                for wound in await session.scalars(
+                    select(Wound).where(Wound.id.in_([i.wound_id for i in overview.items]))
+                )
+            }
+
+        async def _run_matrix_snapshot():
+            snapshot = []
+            for item in overview.items:
+                wound = wounds[item.wound_id]
+                for question in QUESTIONS:
+                    bundle = await orch.execute_verified_pipeline(
+                        db_manager,
+                        wound=wound,
+                        question=question,
+                        current_user=doctor,
+                        settings=test_settings,
+                    )
+                    draft = orch._build_local_clinical_draft(question, bundle.ground_truth)
+                    snapshot.append(
+                        {
+                            "wound_code": item.wound_code,
+                            "question": question,
+                            "status": bundle.verification.status.value,
+                            "engine": bundle.verification.engine_used,
+                            "fallback_reason": bundle.verification.fallback_reason,
+                            "metrics": {
+                                k: (v.latest, v.mean, v.min_val, v.max_val)
+                                for k, v in bundle.ground_truth.trend.metrics.items()
+                            },
+                            "claims": [c.model_dump() for c in draft.claims],
+                            "layers": [
+                                (layer.layer, layer.passed, layer.message, list(layer.corrections))
+                                for layer in bundle.verification.layers
+                            ],
+                        }
+                    )
+            return snapshot
+
+        first_run = await _run_matrix_snapshot()
+        second_run = await _run_matrix_snapshot()
+    finally:
+        await app.state.simulator_adapter.shutdown_all()
+
+    assert first_run == second_run
+    assert all(entry["status"] == "passed" for entry in first_run), [
+        (e["wound_code"], e["question"], e["status"], e["layers"][0])
+        for e in first_run
+        if e["status"] != "passed"
+    ]
+    assert all(entry["engine"] == "local-deterministic-v1" for entry in first_run)
+    assert all(entry["fallback_reason"] is None for entry in first_run)
+
+    # Confirm the fixed clock genuinely exercises the pH 7.06 vs 7.05 cross-metric scenario.
+    ssi_entry = next(
+        e for e in first_run if e["wound_code"] == "WD-SSI-102" and e["question"] == QUESTIONS[0]
+    )
+    ph_latest, ph_mean, _, _ = ssi_entry["metrics"]["ph"]
+    assert (ph_latest, ph_mean) == (7.06, 7.05)
