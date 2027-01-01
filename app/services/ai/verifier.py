@@ -1488,198 +1488,198 @@ def _auto_bind_unregistered_claim_refs(claim: DraftClaim, gt: ClinicalGroundTrut
     return notes
 
 
-def _check_layer1_numeric(
-    draft: StructuredClinicalDraft,
-    gt: ClinicalGroundTruth,
-) -> tuple[VerificationLayerDetail, list[DraftClaim], bool]:
-    """Layer 1: Unified fact binding, stat_type check, structural completeness & markdown gate."""
-    corrections: list[str] = []
-    fatal_errors: list[str] = []
-    verified_claims: list[DraftClaim] = [claim.model_copy(deep=True) for claim in draft.claims]
-    summary_text = draft.summary_md
+@dataclass(slots=True)
+class _NumericAudit:
+    """Per-draft L1 state. Only copied claims are edited; the summary is checked separately."""
 
-    if not verified_claims:
-        fatal_errors.append(
-            "草稿缺少结构化 claims 声明（claims 为空），无法完成正文与 GroundTruth 事实绑定"
-        )
-    if not summary_text.strip():
-        fatal_errors.append("草稿正文 summary_md 为空，无法完成正文与 GroundTruth 事实绑定")
+    summary_text: str
+    expected_hours: int
+    corrections: list[str] = field(default_factory=list)
+    fatal_errors: list[str] = field(default_factory=list)
+    summary_coverage: list[_CoveredValue] = field(default_factory=list)
+    math_multiple_fixed: bool = False
 
-    expected_hours = gt.intent.time_window_hours
-    expected_window = f"{expected_hours}h"
-    all_covered_tokens: list[_CoveredValue] = []
-    math_multiple_fixed = False
-
-    for claim in verified_claims:
-        claim_covered_tokens: list[_CoveredValue] = []
-
-        # Safe pre-L1 auto-binding: only an unambiguous GroundTruth fact may fill a
-        # missing MetricReference; the normal full L1 and second-pass checks still run.
-        corrections.extend(_auto_bind_unregistered_claim_refs(claim, gt))
-
-        if not _has_substantive_text(claim.statement):
-            fatal_errors.append(
-                f"{claim.claim_type} 论断为空白声明（去除空白与装饰符后缺少实质文本）"
-            )
-            continue
-
-        if _WRONG_STABILITY_MULTIPLE_RE.search(claim.statement):
-            claim.statement = _WRONG_STABILITY_MULTIPLE_RE.sub("4320 倍", claim.statement)
-            if not math_multiple_fixed:
-                corrections.append("修正稳定性时间倍数误算（72h / 1min = 4320 倍，非 8640 倍）")
-                math_multiple_fixed = True
-
-        for ref in claim.metric_refs:
-            fact, resolve_err = _resolve_metric_fact(ref, gt)
-            if resolve_err is not None or fact is None:
-                fatal_errors.append(resolve_err or f"未知指标键 '{ref.metric_key}'")
-                continue
-
-            orig_val = ref.value
-            orig_unit = ref.unit.strip()
-            formatted_expected = f"{fact.expected_value:.{fact.precision}f}"
-
-            # Check value against declared stat_type strictly
-            abs_diff = abs(fact.expected_value - orig_val)
-            rel_diff = abs_diff / max(abs(fact.expected_value), 1.0)
-
-            ref_fatal = False
-            if abs_diff > 1e-6:
-                # Explicitly detect cross-stat confusion (e.g. mean labeled as latest)
-                stat_precision_eps = max(1e-4, 0.5 * (10 ** (-fact.precision)))
-                confused_stat: tuple[str, float] | None = None
-                for other_name, other_val in fact.other_stats.items():
-                    if abs(other_val - fact.expected_value) <= 1e-6:
-                        continue
-                    other_diff = abs(orig_val - other_val)
-                    if other_diff <= stat_precision_eps and other_diff < abs_diff:
-                        confused_stat = (other_name, other_val)
-                        break
-
-                if confused_stat is not None:
-                    other_name, other_val = confused_stat
-                    fatal_errors.append(
+    def _check_value(self, claim: DraftClaim, ref: MetricReference, fact: _ResolvedFact) -> bool:
+        """Reject cross-stat matches before attempting a small rounding correction."""
+        orig_val = ref.value
+        formatted_expected = f"{fact.expected_value:.{fact.precision}f}"
+        abs_diff = abs(fact.expected_value - orig_val)
+        rel_diff = abs_diff / max(abs(fact.expected_value), 1.0)
+        if abs_diff > 1e-6:
+            stat_precision_eps = max(1e-4, 0.5 * (10 ** (-fact.precision)))
+            for other_name, other_val in fact.other_stats.items():
+                if abs(other_val - fact.expected_value) <= 1e-6:
+                    continue
+                other_diff = abs(orig_val - other_val)
+                if other_diff <= stat_precision_eps and other_diff < abs_diff:
+                    self.fatal_errors.append(
                         f"{fact.label} 统计口径冲突：草稿声明为 {ref.stat_type}"
                         f"（GroundTruth={formatted_expected} {fact.expected_unit}），"
                         f"但数值 {orig_val} 实际对应 {other_name}（{other_val}）"
                     )
-                    ref_fatal = True
-                elif (
-                    fact.minor_abs_tol > 0.0
-                    and abs_diff <= fact.minor_abs_tol
-                    and rel_diff <= fact.minor_rel_tol
-                ):
-                    updated, replaced = _replace_numeric_in_text(claim.statement, ref, fact)
-                    if not replaced or updated == claim.statement:
-                        fatal_errors.append(f"{fact.label} 数值未在正文中唯一定位，无法修正")
-                        continue
-                    claim.statement = updated
-                    ref.value = round(fact.expected_value, fact.precision)
-                    corrections.append(
-                        f"{fact.label} 轻微舍入偏差 "
-                        f"({orig_val} -> {formatted_expected} {fact.expected_unit}) 已修正"
-                    )
-                else:
-                    fatal_errors.append(
-                        f"{fact.label} 数值冲突：草稿为 {orig_val}，"
-                        f"GroundTruth 为 {fact.extra_context}"
-                    )
-                    ref_fatal = True
+                    return False
 
-            # Unit normalization: accept Chinese/English aliases and render canonical units.
-            if not ref_fatal:
-                expected_unit = fact.expected_unit
-                if expected_unit == "%":
-                    for percent_match in list(_PERCENT_PREFIX_RE.finditer(claim.statement)):
-                        if abs(float(percent_match.group(1)) - ref.value) <= 1e-4:
-                            claim.statement = (
-                                claim.statement[: percent_match.start()]
-                                + percent_match.group(1)
-                                + "%"
-                                + claim.statement[percent_match.end() :]
-                            )
-                            corrections.append(f"指标 {fact.label} 单位 '百分之' 规范化为 '%'")
-                            ref.unit = "%"
-                            orig_unit = "%"
-                            break
-
-                written = _written_unit_after_value(claim.statement, ref, fact)
-                written_is_alias = (
-                    written is not None
-                    and written[0] != expected_unit
-                    and _canonicalize_unit(written[0]) == expected_unit
+            if not (
+                fact.minor_abs_tol > 0.0
+                and abs_diff <= fact.minor_abs_tol
+                and rel_diff <= fact.minor_rel_tol
+            ):
+                self.fatal_errors.append(
+                    f"{fact.label} 数值冲突：草稿为 {orig_val}，GroundTruth 为 {fact.extra_context}"
                 )
-                if orig_unit != expected_unit or written_is_alias:
-                    if written is not None and (
-                        written[0] == orig_unit or _canonicalize_unit(written[0]) == expected_unit
-                    ):
-                        claim.statement = (
-                            claim.statement[: written[1]]
-                            + expected_unit
-                            + claim.statement[written[2] :]
-                        )
-                        corrections.append(
-                            f"指标 {fact.label} 单位由 '{orig_unit or written[0]}' "
-                            f"修正为标准单位 '{expected_unit}'"
-                        )
-                        ref.unit = expected_unit
-                    else:
-                        fatal_errors.append(f"{fact.label} 单位未在正文中唯一定位，无法修正")
-                        continue
+                return False
 
-            # The numeric wording itself must not contradict the declared stat_type.
-            if not ref_fatal:
-                stat_conflict = _stat_label_conflict(claim.statement, fact, ref.stat_type)
-                if stat_conflict is not None:
-                    fatal_errors.append(stat_conflict)
-                    continue
+            updated, replaced = _replace_numeric_in_text(claim.statement, ref, fact)
+            if not replaced or updated == claim.statement:
+                self.fatal_errors.append(f"{fact.label} 数值未在正文中唯一定位，无法修正")
+                return False
+            claim.statement = updated
+            ref.value = round(fact.expected_value, fact.precision)
+            self.corrections.append(
+                f"{fact.label} 轻微舍入偏差 "
+                f"({orig_val} -> {formatted_expected} {fact.expected_unit}) 已修正"
+            )
+        return True
 
-            # Time window metadata + body time-window consistency for telemetry metrics.
-            if not ref_fatal and fact.check_time_window:
-                old = (ref.time_window or "").strip()
-                if not _is_valid_window_format(old):
-                    fatal_errors.append(f"{fact.label} 时间窗无效：'{ref.time_window}'")
-                    continue
-                if old != expected_window:
-                    window_text = _align_window(claim.statement, old, expected_window)
-                    if window_text is None:
-                        fatal_errors.append(f"{fact.label} 旧时间窗未完全修正")
-                        continue
-                    changed = window_text != claim.statement
-                    claim.statement = window_text
-                    aligned_summary = _align_window(summary_text, old, expected_window)
-                    if aligned_summary is not None:
-                        summary_text = aligned_summary
-                    kind = "时间窗表述与元数据已" if changed else "结构化时间窗元数据"
-                    corrections.append(f"{fact.label} {kind}由 '{old}' 对齐至 '{expected_window}'")
-                    ref.time_window = expected_window
-
-            if not ref_fatal:
-                canon_expected_unit = _canonicalize_unit(fact.expected_unit)
-                canon_orig_unit = _canonicalize_unit(orig_unit) if orig_unit else ""
-                metric_key = ref.metric_key.strip()
-                covered_entries = [
-                    _CoveredValue(fact.expected_value, canon_expected_unit, metric_key),
-                    _CoveredValue(
-                        round(fact.expected_value, fact.precision),
-                        canon_expected_unit,
-                        metric_key,
-                    ),
-                ]
-                claim_covered_tokens.extend(covered_entries)
-                # The draft summary still contains the original tokens.
-                covered_entries.append(_CoveredValue(orig_val, canon_expected_unit, metric_key))
-                if canon_orig_unit:
-                    covered_entries.append(_CoveredValue(orig_val, canon_orig_unit, metric_key))
-                    covered_entries.append(
-                        _CoveredValue(fact.expected_value, canon_orig_unit, metric_key)
+    def _normalize_unit(
+        self, claim: DraftClaim, ref: MetricReference, fact: _ResolvedFact, orig_unit: str
+    ) -> str | None:
+        """Return the unit to cover in the original summary, or None on a binding error."""
+        expected_unit = fact.expected_unit
+        if expected_unit == "%":
+            for percent_match in list(_PERCENT_PREFIX_RE.finditer(claim.statement)):
+                if abs(float(percent_match.group(1)) - ref.value) <= 1e-4:
+                    claim.statement = (
+                        claim.statement[: percent_match.start()]
+                        + percent_match.group(1)
+                        + "%"
+                        + claim.statement[percent_match.end() :]
                     )
-                all_covered_tokens.extend(covered_entries)
+                    self.corrections.append(f"指标 {fact.label} 单位 '百分之' 规范化为 '%'")
+                    ref.unit = "%"
+                    orig_unit = "%"
+                    break
+
+        written = _written_unit_after_value(claim.statement, ref, fact)
+        written_is_alias = (
+            written is not None
+            and written[0] != expected_unit
+            and _canonicalize_unit(written[0]) == expected_unit
+        )
+        if orig_unit == expected_unit and not written_is_alias:
+            return orig_unit
+        if written is None or not (
+            written[0] == orig_unit or _canonicalize_unit(written[0]) == expected_unit
+        ):
+            self.fatal_errors.append(f"{fact.label} 单位未在正文中唯一定位，无法修正")
+            return None
+        claim.statement = (
+            claim.statement[: written[1]] + expected_unit + claim.statement[written[2] :]
+        )
+        self.corrections.append(
+            f"指标 {fact.label} 单位由 '{orig_unit or written[0]}' 修正为标准单位 '{expected_unit}'"
+        )
+        ref.unit = expected_unit
+        return orig_unit
+
+    def _align_ref_window(
+        self, claim: DraftClaim, ref: MetricReference, fact: _ResolvedFact
+    ) -> bool:
+        expected_window = f"{self.expected_hours}h"
+        old = (ref.time_window or "").strip()
+        if not _is_valid_window_format(old):
+            self.fatal_errors.append(f"{fact.label} 时间窗无效：'{ref.time_window}'")
+            return False
+        if old == expected_window:
+            return True
+        window_text = _align_window(claim.statement, old, expected_window)
+        if window_text is None:
+            self.fatal_errors.append(f"{fact.label} 旧时间窗未完全修正")
+            return False
+        changed = window_text != claim.statement
+        claim.statement = window_text
+        aligned_summary = _align_window(self.summary_text, old, expected_window)
+        if aligned_summary is not None:
+            self.summary_text = aligned_summary
+        kind = "时间窗表述与元数据已" if changed else "结构化时间窗元数据"
+        self.corrections.append(f"{fact.label} {kind}由 '{old}' 对齐至 '{expected_window}'")
+        ref.time_window = expected_window
+        return True
+
+    def _check_ref(
+        self,
+        claim: DraftClaim,
+        ref: MetricReference,
+        gt: ClinicalGroundTruth,
+        claim_coverage: list[_CoveredValue],
+    ) -> None:
+        """Only fully checked references can cover claim or summary tokens."""
+        fact, resolve_err = _resolve_metric_fact(ref, gt)
+        if resolve_err is not None or fact is None:
+            self.fatal_errors.append(resolve_err or f"未知指标键 '{ref.metric_key}'")
+            return
+
+        orig_val = ref.value
+        orig_unit = ref.unit.strip()
+        if not self._check_value(claim, ref, fact):
+            return
+        summary_unit = self._normalize_unit(claim, ref, fact, orig_unit)
+        if summary_unit is None:
+            return
+        stat_conflict = _stat_label_conflict(claim.statement, fact, ref.stat_type)
+        if stat_conflict is not None:
+            self.fatal_errors.append(stat_conflict)
+            return
+        if fact.check_time_window and not self._align_ref_window(claim, ref, fact):
+            return
+
+        canon_expected_unit = _canonicalize_unit(fact.expected_unit)
+        canon_orig_unit = _canonicalize_unit(summary_unit) if summary_unit else ""
+        metric_key = ref.metric_key.strip()
+        covered_entries = [
+            _CoveredValue(fact.expected_value, canon_expected_unit, metric_key),
+            _CoveredValue(
+                round(fact.expected_value, fact.precision),
+                canon_expected_unit,
+                metric_key,
+            ),
+        ]
+        claim_coverage.extend(covered_entries)
+        # The draft summary still contains the original tokens.
+        covered_entries.append(_CoveredValue(orig_val, canon_expected_unit, metric_key))
+        if canon_orig_unit:
+            covered_entries.append(_CoveredValue(orig_val, canon_orig_unit, metric_key))
+            covered_entries.append(_CoveredValue(fact.expected_value, canon_orig_unit, metric_key))
+        self.summary_coverage.extend(covered_entries)
+
+    def check_claim(self, claim: DraftClaim, gt: ClinicalGroundTruth) -> None:
+        claim_covered_tokens: list[_CoveredValue] = []
+
+        # Safe pre-L1 auto-binding: only an unambiguous GroundTruth fact may fill a
+        # missing MetricReference; the normal full L1 and second-pass checks still run.
+        self.corrections.extend(_auto_bind_unregistered_claim_refs(claim, gt))
+
+        if not _has_substantive_text(claim.statement):
+            self.fatal_errors.append(
+                f"{claim.claim_type} 论断为空白声明（去除空白与装饰符后缺少实质文本）"
+            )
+            return
+
+        if _WRONG_STABILITY_MULTIPLE_RE.search(claim.statement):
+            claim.statement = _WRONG_STABILITY_MULTIPLE_RE.sub("4320 倍", claim.statement)
+            if not self.math_multiple_fixed:
+                self.corrections.append(
+                    "修正稳定性时间倍数误算（72h / 1min = 4320 倍，非 8640 倍）"
+                )
+                self.math_multiple_fixed = True
+
+        for ref in claim.metric_refs:
+            self._check_ref(claim, ref, gt, claim_covered_tokens)
 
         stmt_tokens = _extract_clinical_numeric_tokens(claim.statement)
         if stmt_tokens and not claim.metric_refs:
             samples = "、".join(token.snippet for token in stmt_tokens[:3])
-            fatal_errors.append(
+            self.fatal_errors.append(
                 f"{claim.claim_type} 论断包含具体临床数值（{samples}），"
                 "但未在 metric_refs 中申报结构化绑定"
             )
@@ -1692,30 +1692,59 @@ def _check_layer1_numeric(
                 )
             ]
             if unmatched_stmt:
-                fatal_errors.append(
+                self.fatal_errors.append(
                     f"{claim.claim_type} 论断存在未在 metric_refs 登记的临床数值："
                     + "、".join(unmatched_stmt[:3])
                 )
-        fatal_errors.extend(_find_conflicting_monitoring_windows(claim.statement, expected_hours))
+        self.fatal_errors.extend(
+            _find_conflicting_monitoring_windows(claim.statement, self.expected_hours)
+        )
 
-    # Check known math-multiple error in summary_md even if absent in claims
-    if not math_multiple_fixed and _WRONG_STABILITY_MULTIPLE_RE.search(summary_text):
-        fatal_errors.append("稳定性倍数误算未在结构化论断中定位，无法核实正文修正")
-    fatal_errors.extend(_find_conflicting_monitoring_windows(summary_text, expected_hours))
+    def check_summary(self) -> None:
+        # Check known math-multiple error in summary_md even if absent in claims
+        if not self.math_multiple_fixed and _WRONG_STABILITY_MULTIPLE_RE.search(self.summary_text):
+            self.fatal_errors.append("稳定性倍数误算未在结构化论断中定位，无法核实正文修正")
+        self.fatal_errors.extend(
+            _find_conflicting_monitoring_windows(self.summary_text, self.expected_hours)
+        )
 
-    # Summary markdown numeric coverage gate: block smuggled undeclared clinical numbers
-    if summary_text.strip():
-        md_tokens = _extract_clinical_numeric_tokens(summary_text)
-        unmatched_md = [
-            token.snippet
-            for token in md_tokens
-            if not _token_covered(token.value, token.unit, all_covered_tokens, token.metric_hint)
-        ]
-        if unmatched_md:
-            fatal_errors.append(
-                "草稿正文 summary_md 包含未在已校验 claims.metric_refs 中登记的可验证临床数值："
-                + "、".join(dict.fromkeys(unmatched_md[:4]))
-            )
+        # Summary markdown numeric coverage gate: block smuggled undeclared clinical numbers
+        if self.summary_text.strip():
+            md_tokens = _extract_clinical_numeric_tokens(self.summary_text)
+            unmatched_md = [
+                token.snippet
+                for token in md_tokens
+                if not _token_covered(
+                    token.value, token.unit, self.summary_coverage, token.metric_hint
+                )
+            ]
+            if unmatched_md:
+                self.fatal_errors.append(
+                    "草稿正文 summary_md 包含未在已校验 claims.metric_refs 中登记的可验证临床数值："
+                    + "、".join(dict.fromkeys(unmatched_md[:4]))
+                )
+
+
+def _check_layer1_numeric(
+    draft: StructuredClinicalDraft,
+    gt: ClinicalGroundTruth,
+) -> tuple[VerificationLayerDetail, list[DraftClaim], bool]:
+    """Layer 1: Unified fact binding, stat_type check, structural completeness & markdown gate."""
+    verified_claims: list[DraftClaim] = [claim.model_copy(deep=True) for claim in draft.claims]
+    audit = _NumericAudit(draft.summary_md, gt.intent.time_window_hours)
+    fatal_errors = audit.fatal_errors
+    corrections = audit.corrections
+
+    if not verified_claims:
+        fatal_errors.append(
+            "草稿缺少结构化 claims 声明（claims 为空），无法完成正文与 GroundTruth 事实绑定"
+        )
+    if not audit.summary_text.strip():
+        fatal_errors.append("草稿正文 summary_md 为空，无法完成正文与 GroundTruth 事实绑定")
+
+    for claim in verified_claims:
+        audit.check_claim(claim, gt)
+    audit.check_summary()
 
     if fatal_errors:
         return (

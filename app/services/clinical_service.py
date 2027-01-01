@@ -3,6 +3,7 @@
 import contextlib
 import json
 from collections.abc import Sequence
+from dataclasses import dataclass
 from datetime import datetime, timedelta
 from uuid import uuid4
 
@@ -790,6 +791,315 @@ async def list_patches(
     ]
 
 
+@dataclass(frozen=True)
+class _SessionTargets:
+    """Rows participating in a single wound/device replacement transaction."""
+
+    wound: Wound
+    device: Device
+    active: list[MonitoringSession]
+
+
+async def _lock_session_targets(
+    session: AsyncSession,
+    req: MonitoringSessionCreateRequest,
+    *,
+    use_row_locks: bool,
+    auto_create_sim_patch: bool,
+) -> _SessionTargets:
+    """Lock wound, device, then active sessions by ID, matching telemetry ingest."""
+    if auto_create_sim_patch and not use_row_locks:
+        # SQLite ignores FOR UPDATE. Acquire its writer reservation before the snapshot.
+        await session.execute(update(Wound).where(false()).values(id=Wound.id))
+    wound_stmt = (
+        select(Wound).where(Wound.id == req.wound_id).execution_options(populate_existing=True)
+    )
+    if use_row_locks:
+        wound_stmt = wound_stmt.with_for_update()
+    wound = await session.scalar(wound_stmt)
+    if wound is None:
+        await session.rollback()
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Wound not found")
+
+    device_stmt = (
+        select(Device).where(Device.id == req.device_id).execution_options(populate_existing=True)
+    )
+    if use_row_locks:
+        device_stmt = device_stmt.with_for_update()
+    device = await session.scalar(device_stmt)
+    if device is None:
+        await session.rollback()
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Device not found")
+
+    active_stmt = (
+        select(MonitoringSession)
+        .where(
+            MonitoringSession.status == "ACTIVE",
+            or_(
+                MonitoringSession.wound_id == wound.id,
+                MonitoringSession.device_id == device.id,
+            ),
+        )
+        .order_by(MonitoringSession.id.asc())
+    )
+    if use_row_locks:
+        active_stmt = active_stmt.with_for_update()
+    existing_active = list(
+        (await session.scalars(active_stmt.execution_options(populate_existing=True))).all()
+    )
+    return _SessionTargets(wound, device, existing_active)
+
+
+async def _require_auto_rotation_due(
+    session: AsyncSession,
+    previous: MonitoringSession,
+    old: Patch,
+    policy: DemoPatchPolicy,
+    now: datetime,
+) -> None:
+    """Recheck the global switch, patient policy and expiry under the same locks."""
+    switch = await session.get(
+        DemoRuntimeConfig, DEMO_SWITCH, with_for_update=True, populate_existing=True
+    )
+    lifecycle = compute_patch_lifecycle(
+        previous.started_at,
+        old.shelf_life_hours,
+        now,
+        is_simulated=True,
+        demo_time_offset_seconds=policy.demo_time_offset_seconds,
+    )
+    if not (
+        switch
+        and switch.config_value == "true"
+        and policy.auto_rotate_enabled
+        and not policy.hold_expired
+        and lifecycle.remaining_seconds == 0
+    ):
+        raise RotationSkipped
+
+
+async def _generate_simulated_patch(
+    session: AsyncSession,
+    targets: _SessionTargets,
+    previous: MonitoringSession,
+    policy: DemoPatchPolicy,
+    now: datetime,
+    *,
+    check_expiry: bool,
+    reset_preset: bool,
+) -> tuple[int, int]:
+    """Validate the entire simulation chain before creating a replacement and its offset."""
+    wound, device = targets.wound, targets.device
+    if not (
+        len(targets.active) == 1
+        and previous.device_id == device.id
+        and previous.is_simulated
+        and device.is_simulated
+    ):
+        raise HTTPException(400, "仅允许操作模拟监测会话")
+    patient = await session.get(
+        Patient, wound.patient_id, with_for_update=True, populate_existing=True
+    )
+    old = await session.get(Patch, previous.patch_id, with_for_update=True, populate_existing=True)
+    if not (
+        patient and patient.is_simulated and old and old.is_simulated and old.status == "IN_USE"
+    ):
+        raise HTTPException(400, "模拟患者或耗材不匹配")
+    if check_expiry:
+        await _require_auto_rotation_due(session, previous, old, policy, now)
+
+    generated = Patch(
+        is_simulated=True,
+        patch_sn=f"PATCH-SIM-{wound.id}-{uuid4().hex}",
+        batch_no="DEMO-SIM-AUTO",
+        patch_model=old.patch_model,
+        shelf_life_hours=72,
+        manufactured_at=now,
+        expires_at=now + timedelta(days=365),
+    )
+    session.add(generated)
+    await session.flush()
+    policy.rotation_count += 1
+    policy.last_rotated_at = now
+    offset = 0
+    if reset_preset:
+        policy.auto_rotate_enabled = True
+        offset = int(policy.default_used_hours * 3600)
+    return generated.id, offset
+
+
+async def _prepare_session_patch(
+    session: AsyncSession,
+    targets: _SessionTargets,
+    patch_id: int,
+    now: datetime,
+    *,
+    expected_active_session_id: int | None,
+    auto_create_sim_patch: bool,
+    check_expiry: bool,
+    reset_preset: bool,
+) -> tuple[int, int]:
+    """Resolve the patch ID and demo offset for both manual and simulated changes."""
+    wound = targets.wound
+    previous = next((s for s in targets.active if s.wound_id == wound.id), None)
+    if expected_active_session_id is not None and (
+        not previous or previous.id != expected_active_session_id
+    ):
+        raise RotationSkipped
+    policy = await session.scalar(
+        select(DemoPatchPolicy)
+        .where(DemoPatchPolicy.wound_id == wound.id, DemoPatchPolicy.patient_id == wound.patient_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    offset = 0
+    if auto_create_sim_patch:
+        if not (expected_active_session_id and previous and policy):
+            raise HTTPException(400, "仅允许操作模拟监测会话")
+        patch_id, offset = await _generate_simulated_patch(
+            session,
+            targets,
+            previous,
+            policy,
+            now,
+            check_expiry=check_expiry,
+            reset_preset=reset_preset,
+        )
+    if policy and previous and previous.is_simulated:
+        policy.demo_time_offset_seconds = offset
+        policy.hold_expired = False
+    return patch_id, offset
+
+
+async def _claim_session_patch(
+    session: AsyncSession, patch_id: int, now: datetime, *, use_row_locks: bool
+) -> tuple[Patch, str, str]:
+    """Claim an unexpired patch and retain its serial and batch for the care event."""
+    patch_stmt = select(Patch).where(Patch.id == patch_id)
+    if use_row_locks:
+        patch_stmt = patch_stmt.with_for_update()
+    new_patch = await session.scalar(patch_stmt)
+    if new_patch is None:
+        await session.rollback()
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Patch not found")
+
+    new_patch_sn = new_patch.patch_sn
+    new_patch_batch_no = new_patch.batch_no
+    new_patch_status = new_patch.status
+    new_patch_expires_at = new_patch.expires_at
+
+    if new_patch_status != "UNUSED":
+        await session.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"Patch '{new_patch_sn}' is not available (status={new_patch_status})",
+        )
+
+    if new_patch_expires_at is not None and new_patch_expires_at <= now:
+        await session.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=(
+                f"贴片 '{new_patch_sn}' 已过库存有效期"
+                f"（expires_at={new_patch_expires_at.isoformat(sep=' ')}），禁止启用"
+            ),
+        )
+
+    claim = await session.execute(
+        update(Patch)
+        .where(
+            Patch.id == patch_id,
+            Patch.status == "UNUSED",
+            or_(Patch.expires_at.is_(None), Patch.expires_at > now),
+        )
+        .values(status="IN_USE")
+    )
+    claimed_rows = claim.rowcount if isinstance(claim, CursorResult) else 0
+    if claimed_rows != 1:
+        await session.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=(
+                f"Patch '{new_patch_sn}' is not available "
+                "(expired or already claimed by another concurrent session)"
+            ),
+        )
+    return new_patch, new_patch_sn, new_patch_batch_no
+
+
+async def _close_active_sessions(
+    session: AsyncSession,
+    targets: _SessionTargets,
+    new_patch: Patch,
+    end_reason: str,
+    now: datetime,
+    *,
+    use_row_locks: bool,
+) -> tuple[list[int], list[str]]:
+    """Close both wound and device conflicts before inserting their replacement."""
+    closed_ids: list[int] = []
+    replaced_patch_sns: list[str] = []
+    for old_sess in targets.active:
+        old_sess.status = "CLOSED"
+        old_sess.ended_at = now
+        if old_sess.wound_id == targets.wound.id:
+            old_sess.end_reason = end_reason
+        else:
+            old_sess.end_reason = "DEVICE_SWAP"
+        closed_ids.append(old_sess.id)
+
+        old_patch_stmt = select(Patch).where(Patch.id == old_sess.patch_id)
+        if use_row_locks:
+            old_patch_stmt = old_patch_stmt.with_for_update()
+        old_patch = await session.scalar(old_patch_stmt)
+        if old_patch is not None and old_patch.id != new_patch.id:
+            old_patch.status = "REPLACED"
+            replaced_patch_sns.append(old_patch.patch_sn)
+
+    # Ensure old ACTIVE sessions transition to CLOSED in DB before inserting
+    # the new ACTIVE session (required by DB-level active-session uniqueness).
+    if targets.active:
+        await session.flush()
+    return closed_ids, replaced_patch_sns
+
+
+async def _open_monitoring_session(
+    session: AsyncSession,
+    targets: _SessionTargets,
+    new_patch: Patch,
+    now: datetime,
+    *,
+    auto_create_sim_patch: bool,
+    is_simulated: bool | None,
+) -> MonitoringSession:
+    """Only mark a manual session simulated when its device, patch and patient agree."""
+    wound, device = targets.wound, targets.device
+    simulated = auto_create_sim_patch or bool(
+        is_simulated
+        and device.is_simulated
+        and new_patch.is_simulated
+        and await session.scalar(select(Patient.is_simulated).where(Patient.id == wound.patient_id))
+    )
+    new_session = MonitoringSession(
+        is_simulated=simulated,
+        wound_id=wound.id,
+        device_id=device.id,
+        patch_id=new_patch.id,
+        status="ACTIVE",
+        started_at=now,
+        ended_at=None,
+        end_reason=None,
+        cumulative_lacs_release_pct=0.0,
+        lacs_integral_source_mode="",
+        lacs_last_assessed_at=None,
+        lacs_last_assessment_id=None,
+        lacs_last_release_rate_pct=None,
+    )
+    session.add(new_session)
+    await session.flush()
+    return new_session
+
+
 async def create_monitoring_session(
     session: AsyncSession,
     current_user: TokenPayload | None,
@@ -818,227 +1128,39 @@ async def create_monitoring_session(
     use_row_locks = bind.dialect.name != "sqlite"
 
     try:
-        if auto_create_sim_patch and not use_row_locks:
-            # SQLite ignores FOR UPDATE. Acquire its writer reservation before the snapshot.
-            await session.execute(update(Wound).where(false()).values(id=Wound.id))
-        wound_stmt = (
-            select(Wound).where(Wound.id == req.wound_id).execution_options(populate_existing=True)
+        targets = await _lock_session_targets(
+            session,
+            req,
+            use_row_locks=use_row_locks,
+            auto_create_sim_patch=auto_create_sim_patch,
         )
-        if use_row_locks:
-            wound_stmt = wound_stmt.with_for_update()
-        wound = await session.scalar(wound_stmt)
-        if wound is None:
-            await session.rollback()
-            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Wound not found")
-
-        device_stmt = (
-            select(Device)
-            .where(Device.id == req.device_id)
-            .execution_options(populate_existing=True)
-        )
-        if use_row_locks:
-            device_stmt = device_stmt.with_for_update()
-        device = await session.scalar(device_stmt)
-        if device is None:
-            await session.rollback()
-            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Device not found")
-
-        active_stmt = (
-            select(MonitoringSession)
-            .where(
-                MonitoringSession.status == "ACTIVE",
-                or_(
-                    MonitoringSession.wound_id == wound.id,
-                    MonitoringSession.device_id == device.id,
-                ),
-            )
-            .order_by(MonitoringSession.id.asc())
-        )
-        if use_row_locks:
-            active_stmt = active_stmt.with_for_update()
-        existing_active = list(
-            (await session.scalars(active_stmt.execution_options(populate_existing=True))).all()
-        )
+        wound, device = targets.wound, targets.device
         now = now or now_mysql_naive()
-        previous = next((s for s in existing_active if s.wound_id == wound.id), None)
-        if expected_active_session_id is not None and (
-            not previous or previous.id != expected_active_session_id
-        ):
-            raise RotationSkipped
-        policy = await session.scalar(
-            select(DemoPatchPolicy)
-            .where(
-                DemoPatchPolicy.wound_id == wound.id, DemoPatchPolicy.patient_id == wound.patient_id
-            )
-            .with_for_update()
-            .execution_options(populate_existing=True)
+        patch_id, offset = await _prepare_session_patch(
+            session,
+            targets,
+            req.patch_id,
+            now,
+            expected_active_session_id=expected_active_session_id,
+            auto_create_sim_patch=auto_create_sim_patch,
+            check_expiry=check_expiry,
+            reset_preset=reset_preset,
         )
-        patch_id = req.patch_id
-        offset = 0
-        if auto_create_sim_patch:
-            if not (
-                expected_active_session_id
-                and previous
-                and policy
-                and len(existing_active) == 1
-                and previous.device_id == device.id
-                and previous.is_simulated
-                and device.is_simulated
-            ):
-                raise HTTPException(400, "仅允许操作模拟监测会话")
-            patient = await session.get(
-                Patient, wound.patient_id, with_for_update=True, populate_existing=True
-            )
-            old = await session.get(
-                Patch, previous.patch_id, with_for_update=True, populate_existing=True
-            )
-            if not (
-                patient
-                and patient.is_simulated
-                and old
-                and old.is_simulated
-                and old.status == "IN_USE"
-            ):
-                raise HTTPException(400, "模拟患者或耗材不匹配")
-            if check_expiry:
-                switch = await session.get(
-                    DemoRuntimeConfig, DEMO_SWITCH, with_for_update=True, populate_existing=True
-                )
-                lifecycle = compute_patch_lifecycle(
-                    previous.started_at,
-                    old.shelf_life_hours,
-                    now,
-                    is_simulated=True,
-                    demo_time_offset_seconds=policy.demo_time_offset_seconds,
-                )
-                if not (
-                    switch
-                    and switch.config_value == "true"
-                    and policy.auto_rotate_enabled
-                    and not policy.hold_expired
-                    and lifecycle.remaining_seconds == 0
-                ):
-                    raise RotationSkipped
-            generated = Patch(
-                is_simulated=True,
-                patch_sn=f"PATCH-SIM-{wound.id}-{uuid4().hex}",
-                batch_no="DEMO-SIM-AUTO",
-                patch_model=old.patch_model,
-                shelf_life_hours=72,
-                manufactured_at=now,
-                expires_at=now + timedelta(days=365),
-            )
-            session.add(generated)
-            await session.flush()
-            patch_id = generated.id
-            policy.rotation_count += 1
-            policy.last_rotated_at = now
-            if reset_preset:
-                policy.auto_rotate_enabled = True
-                offset = int(policy.default_used_hours * 3600)
-        if policy and previous and previous.is_simulated:
-            policy.demo_time_offset_seconds = offset
-            policy.hold_expired = False
-
-        patch_stmt = select(Patch).where(Patch.id == patch_id)
-        if use_row_locks:
-            patch_stmt = patch_stmt.with_for_update()
-        new_patch = await session.scalar(patch_stmt)
-        if new_patch is None:
-            await session.rollback()
-            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Patch not found")
-
-        new_patch_sn = new_patch.patch_sn
-        new_patch_batch_no = new_patch.batch_no
-        new_patch_status = new_patch.status
-        new_patch_expires_at = new_patch.expires_at
-
-        if new_patch_status != "UNUSED":
-            await session.rollback()
-            raise HTTPException(
-                status_code=status.HTTP_409_CONFLICT,
-                detail=f"Patch '{new_patch_sn}' is not available (status={new_patch_status})",
-            )
-
-        if new_patch_expires_at is not None and new_patch_expires_at <= now:
-            await session.rollback()
-            raise HTTPException(
-                status_code=status.HTTP_409_CONFLICT,
-                detail=(
-                    f"贴片 '{new_patch_sn}' 已过库存有效期"
-                    f"（expires_at={new_patch_expires_at.isoformat(sep=' ')}），禁止启用"
-                ),
-            )
-
-        claim = await session.execute(
-            update(Patch)
-            .where(
-                Patch.id == patch_id,
-                Patch.status == "UNUSED",
-                or_(Patch.expires_at.is_(None), Patch.expires_at > now),
-            )
-            .values(status="IN_USE")
+        new_patch, new_patch_sn, new_patch_batch_no = await _claim_session_patch(
+            session, patch_id, now, use_row_locks=use_row_locks
         )
-        claimed_rows = claim.rowcount if isinstance(claim, CursorResult) else 0
-        if claimed_rows != 1:
-            await session.rollback()
-            raise HTTPException(
-                status_code=status.HTTP_409_CONFLICT,
-                detail=(
-                    f"Patch '{new_patch_sn}' is not available "
-                    "(expired or already claimed by another concurrent session)"
-                ),
-            )
-
-        closed_ids: list[int] = []
-        replaced_patch_sns: list[str] = []
-        for old_sess in existing_active:
-            old_sess.status = "CLOSED"
-            old_sess.ended_at = now
-            if old_sess.wound_id == wound.id:
-                old_sess.end_reason = req.end_reason
-            else:
-                old_sess.end_reason = "DEVICE_SWAP"
-            closed_ids.append(old_sess.id)
-
-            old_patch_stmt = select(Patch).where(Patch.id == old_sess.patch_id)
-            if use_row_locks:
-                old_patch_stmt = old_patch_stmt.with_for_update()
-            old_patch = await session.scalar(old_patch_stmt)
-            if old_patch is not None and old_patch.id != new_patch.id:
-                old_patch.status = "REPLACED"
-                replaced_patch_sns.append(old_patch.patch_sn)
-
-        # Ensure old ACTIVE sessions transition to CLOSED in DB before inserting
-        # the new ACTIVE session (required by DB-level active-session uniqueness).
-        if existing_active:
-            await session.flush()
-
-        simulated = auto_create_sim_patch or bool(
-            is_simulated
-            and device.is_simulated
-            and new_patch.is_simulated
-            and await session.scalar(
-                select(Patient.is_simulated).where(Patient.id == wound.patient_id)
-            )
+        closed_ids, replaced_patch_sns = await _close_active_sessions(
+            session, targets, new_patch, req.end_reason, now, use_row_locks=use_row_locks
         )
-        new_session = MonitoringSession(
-            is_simulated=simulated,
-            wound_id=wound.id,
-            device_id=device.id,
-            patch_id=new_patch.id,
-            status="ACTIVE",
-            started_at=now,
-            ended_at=None,
-            end_reason=None,
-            cumulative_lacs_release_pct=0.0,
-            lacs_integral_source_mode="",
-            lacs_last_assessed_at=None,
-            lacs_last_assessment_id=None,
-            lacs_last_release_rate_pct=None,
+        new_session = await _open_monitoring_session(
+            session,
+            targets,
+            new_patch,
+            now,
+            auto_create_sim_patch=auto_create_sim_patch,
+            is_simulated=is_simulated,
         )
-        session.add(new_session)
-        await session.flush()
+        simulated = new_session.is_simulated
 
         detail_parts = [
             f"主控板 {device.device_uid} 绑定新贴片 {new_patch_sn} (批次 {new_patch_batch_no})"
