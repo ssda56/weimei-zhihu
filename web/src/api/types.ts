@@ -1,5 +1,5 @@
 import type { MetricKey } from "@/config/metrics";
-import type { UserRole } from "@/stores/authStore";
+import type { UserRole } from "@/types";
 
 export type WoundType =
   | "DIABETIC_FOOT"

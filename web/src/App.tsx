@@ -2,7 +2,9 @@ import { useEffect, type ReactNode } from "react";
 import { BrowserRouter, Navigate, Route, Routes, useLocation } from "react-router-dom";
 import { ClinicianLayout } from "@/components/layout/ClinicianLayout";
 import { AiAnalysisCenter } from "@/features/ai/AiAnalysisCenter";
+import { LiveTriageQueue } from "@/features/alerts/LiveTriageQueue";
 import { DigitalTwinPage } from "@/features/digital-twin/DigitalTwinPage";
+import { SimulatorStreamSwitch } from "@/features/digital-twin/SimulatorStreamSwitch";
 import { MultiPatientMonitor } from "@/features/monitoring/MultiPatientMonitor";
 import { WoundDetailView } from "@/features/monitoring/WoundDetailView";
 import { PatientMobileView } from "@/features/patients/PatientMobileView";
@@ -38,12 +40,21 @@ function RequireAuth({
   return <>{children}</>;
 }
 
+function ClinicianShell() {
+  return (
+    <ClinicianLayout
+      renderStatusControl={(woundId) => <SimulatorStreamSwitch woundId={woundId} />}
+      renderAlertSheetContent={(onClose) => <LiveTriageQueue onNavigate={onClose} />}
+    />
+  );
+}
+
 function PatientRouteWrapper() {
   const user = useAuthStore((s) => s.user);
   if (!user) return <LoginRedirect />;
   // DOCTOR previews inside ClinicianLayout; PATIENT gets isolated fullscreen mobile shell
   if (user.role === "DOCTOR") {
-    return <ClinicianLayout />;
+    return <ClinicianShell />;
   }
   return <PatientMobileView />;
 }
@@ -75,7 +86,7 @@ export default function App() {
         <Route
           element={
             <RequireAuth allowedRoles={["DOCTOR"]}>
-              <ClinicianLayout />
+              <ClinicianShell />
             </RequireAuth>
           }
         >

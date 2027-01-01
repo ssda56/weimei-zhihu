@@ -1,14 +1,7 @@
 import { create } from "zustand";
+import type { AuthUser, UserRole } from "@/types";
 
-export type UserRole = "DOCTOR" | "PATIENT";
-
-export interface AuthUser {
-  userId: number;
-  username: string;
-  fullName: string;
-  role: UserRole;
-  linkedPatientId: number | null;
-}
+export type { AuthUser, UserRole };
 
 interface AuthState {
   token: string | null;

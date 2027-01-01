@@ -1,16 +1,8 @@
 import { AlertTriangle, Ban, Clock, Cpu, Layers, PencilLine, WifiOff } from "lucide-react";
 import { cn } from "@/lib/utils";
+import type { ProvenanceKind } from "@/types";
 
-export type ProvenanceKind =
-  | "LIVE_DEVICE"
-  | "HISTORICAL"
-  | "SIMULATED"
-  | "MIXED"
-  | "MODEL_INFERENCE"
-  | "MANUAL_ENTRY"
-  | "QUALITY_SUSPECT"
-  | "QUALITY_INVALID"
-  | "DEVICE_OFFLINE";
+export type { ProvenanceKind };
 
 interface DataProvenanceBadgeProps {
   kind: ProvenanceKind;

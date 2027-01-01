@@ -1,5 +1,5 @@
 import type { DataSource, DeviceRecord, QualityStatus } from "@/api/types";
-import type { ProvenanceKind } from "@/components/shared/DataProvenanceBadge";
+import type { ProvenanceKind } from "@/types";
 import { METRIC_REGISTRY, type MetricKey } from "@/config/metrics";
 
 export function formatShortTime(iso: string): string {

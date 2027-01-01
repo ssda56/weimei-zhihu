@@ -1,6 +1,6 @@
 import { buildWoundRoute, useRouteWoundContext } from "@/components/shared/WoundRoute";
 import { ClinicalDataStatus } from "@/components/shared/ClinicalDataStatus";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { NavLink, Outlet, useLocation, useNavigate } from "react-router-dom";
 import { motion } from "framer-motion";
 import {
@@ -20,15 +20,23 @@ import {
 } from "lucide-react";
 import { USE_MOCK_DATA } from "@/api/service";
 import { PatchLogoMark } from "@/components/brand/BrandMotifs";
-import { SimulatorStreamSwitch } from "@/features/digital-twin/SimulatorStreamSwitch";
 import { Sheet } from "@/components/ui/Primitives";
-import { LiveTriageQueue } from "@/features/alerts/LiveTriageQueue";
 import { useAuthStore } from "@/stores/authStore";
 import { useTelemetryStore } from "@/stores/telemetryStore";
 import { useUiStore } from "@/stores/uiStore";
 import { cn } from "@/lib/utils";
 
-export function ClinicianLayout() {
+export interface ClinicianLayoutProps {
+  /** Optional status-bar slot for stream controls, given the active wound id. */
+  renderStatusControl?: (woundId: number) => ReactNode;
+  /** Optional slide-out alert sheet content, given a close callback. */
+  renderAlertSheetContent?: (onClose: () => void) => ReactNode;
+}
+
+export function ClinicianLayout({
+  renderStatusControl,
+  renderAlertSheetContent,
+}: ClinicianLayoutProps = {}) {
   const location = useLocation();
   const navigate = useNavigate();
   const user = useAuthStore((s) => s.user);
@@ -335,8 +343,12 @@ export function ClinicianLayout() {
                 )}
               />
               <span>{wsConnected ? "遥测在线" : "遥测已断开"}</span>
-              <span className="text-hairline">|</span>
-              <SimulatorStreamSwitch woundId={selectedWoundId} />
+              {renderStatusControl ? (
+                <>
+                  <span className="text-hairline">|</span>
+                  {renderStatusControl(selectedWoundId)}
+                </>
+              ) : null}
             </div>
 
             <button
@@ -367,7 +379,7 @@ export function ClinicianLayout() {
         title="临床高危告警与患者 SOS 处置中心"
         description="确认患者紧急求助后将实时同步至患者移动端"
       >
-        <LiveTriageQueue onNavigate={() => setAlertSheetOpen(false)} />
+        {renderAlertSheetContent?.(() => setAlertSheetOpen(false))}
       </Sheet>
     </div>
   );

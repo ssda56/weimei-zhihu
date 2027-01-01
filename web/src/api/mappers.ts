@@ -56,7 +56,7 @@ import {
   WOUND_TYPE_LABELS,
 } from "@/api/types";
 import type { MetricKey } from "@/config/metrics";
-import type { AuthUser, UserRole } from "@/stores/authStore";
+import type { AuthUser, UserRole } from "@/types";
 
 type RawObj = Record<string, unknown>;
 

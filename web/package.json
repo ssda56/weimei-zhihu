@@ -8,6 +8,9 @@
     "build": "tsc -b && vite build",
     "typecheck": "tsc --noEmit",
     "test:monitor-order": "node --test tests/monitorOrder.test.mjs",
+    "test:auth-isolation": "node --test tests/authSessionIsolation.test.mjs",
+    "test:wound-detail": "node --test tests/woundDetailData.test.mjs",
+    "test:telemetry-replay": "node --test tests/telemetryReplay.test.mjs",
     "preview": "vite preview"
   },
   "dependencies": {
